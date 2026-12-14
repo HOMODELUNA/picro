@@ -130,14 +130,6 @@ fn reports_not_implemented_modes_with_runtime_errors() {
         .stderr(predicate::str::contains(
             "picro: runtime: json mode is not implemented yet",
         ));
-
-    picro()
-        .arg("--list-models")
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains(
-            "picro: runtime: model listing is not implemented yet",
-        ));
 }
 
 #[test]

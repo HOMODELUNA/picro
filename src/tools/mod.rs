@@ -1,0 +1,548 @@
+//! Built-in tools: declarations, selection, and ordered parallel execution
+//! (spec sections 8.1–8.7).
+//!
+//! v1 registers four built-in tools. Only [`ReadTool`] executes in this build;
+//! `bash`, `edit`, and `write` are declared and selectable but return an
+//! `isError` result until their tickets land. There is no permission system and
+//! no sandbox: tools run with the privileges of the process user, and relative
+//! paths resolve against the session working directory (spec section 8.7).
+
+mod read;
+mod stubs;
+pub mod truncate;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use futures::future::join_all;
+use serde_json::Value;
+
+use crate::error::{AppError, ErrorCategory};
+use crate::provider::{ToolCall, ToolDeclaration};
+
+pub use read::{READ_DESCRIPTION, ReadTool};
+pub use stubs::{BASH_DESCRIPTION, EDIT_DESCRIPTION, WRITE_DESCRIPTION};
+pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH};
+
+/// Built-in tool names, in canonical declaration order (spec section 8.1).
+pub const BUILTIN_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
+
+/// Result of one tool execution.
+///
+/// The model only sees [`ToolOutput::content`]; `is_error` marks failures for
+/// the caller (print mode does not fail the process on them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    pub fn success(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            content: message.into(),
+            is_error: true,
+        }
+    }
+}
+
+/// Where tools run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolContext {
+    /// Session working directory; relative tool paths resolve against it.
+    pub cwd: PathBuf,
+}
+
+impl ToolContext {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self { cwd: cwd.into() }
+    }
+}
+
+/// Boxed tool future, so [`Tool`] stays object safe and `bash` can become
+/// asynchronous without reshaping the agent loop.
+pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
+
+/// One built-in tool.
+pub trait Tool: Send + Sync {
+    /// Name used in declarations and tool calls.
+    fn name(&self) -> &str;
+    /// Description advertised in the declaration and the `<tools>` section.
+    fn description(&self) -> &str;
+    /// JSON schema of the arguments object.
+    fn parameters(&self) -> Value;
+
+    /// Execute one call. Argument validation belongs to the tool so failures
+    /// become `isError` results instead of process errors.
+    fn execute<'a>(&'a self, context: ToolContext, arguments: Value) -> ToolFuture<'a>;
+}
+
+/// All built-in tools in canonical order.
+pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(ReadTool),
+        stubs::bash(),
+        stubs::edit(),
+        stubs::write(),
+    ]
+}
+
+/// Tool selection inputs from settings and the command line (spec section 8.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// `settings.defaultTools`; project settings already merged into it.
+    pub default_tools: Option<Vec<String>>,
+    /// `--tools`: comma-separated names and `+name`/`-name` adjustments.
+    pub cli_tools: Option<String>,
+    /// `--exclude-tools`: comma-separated names and `*` patterns.
+    pub exclude_tools: Option<String>,
+    /// `--no-tools`.
+    pub no_tools: bool,
+    /// `--no-builtin-tools`.
+    pub no_builtin_tools: bool,
+}
+
+impl Selection {
+    /// Build the selection from parsed CLI flags and loaded settings.
+    pub fn from_cli(cli: &crate::cli::Cli, default_tools: Option<&[String]>) -> Self {
+        Self {
+            default_tools: default_tools.map(<[String]>::to_vec),
+            cli_tools: cli.tools.clone(),
+            exclude_tools: cli.exclude_tools.clone(),
+            no_tools: cli.no_tools,
+            no_builtin_tools: cli.no_builtin_tools,
+        }
+    }
+}
+
+/// Resolve the selected tool names, in selection order.
+///
+/// Pure names replace the inherited selection; `+name`/`-name` entries adjust
+/// it in order. `--exclude-tools` runs last and supports `*` patterns.
+/// `--no-tools` clears everything. Unknown names are rejected.
+pub fn select_names(selection: &Selection) -> Result<Vec<String>, AppError> {
+    let mut selected = if selection.no_builtin_tools {
+        Vec::new()
+    } else {
+        BUILTIN_NAMES.map(str::to_string).to_vec()
+    };
+
+    if let Some(entries) = &selection.default_tools {
+        selected = apply_entries(selected, entries, ErrorCategory::Config)?;
+    }
+
+    if let Some(list) = &selection.cli_tools {
+        let entries = split_list(list);
+        selected = apply_entries(selected, &entries, ErrorCategory::Argument)?;
+    }
+
+    if selection.no_tools {
+        selected.clear();
+    }
+
+    if let Some(list) = &selection.exclude_tools {
+        let patterns = split_list(list);
+        selected.retain(|name| !patterns.iter().any(|pattern| glob_match(pattern, name)));
+    }
+
+    Ok(selected)
+}
+
+/// Resolve the selected tools, ordered as selected.
+pub fn select(selection: &Selection) -> Result<Vec<Arc<dyn Tool>>, AppError> {
+    let names = select_names(selection)?;
+    let mut tools = builtin_tools()
+        .into_iter()
+        .map(|tool| (tool.name().to_string(), tool))
+        .collect::<BTreeMap<_, _>>();
+    Ok(names
+        .into_iter()
+        .filter_map(|name| tools.remove(&name))
+        .collect())
+}
+
+/// The tools advertised to, and callable by, the model.
+#[derive(Clone, Default)]
+pub struct ToolSet {
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+impl ToolSet {
+    pub fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
+        Self { tools }
+    }
+
+    /// Resolve and wrap a [`Selection`].
+    pub fn from_selection(selection: &Selection) -> Result<Self, AppError> {
+        Ok(Self::new(select(selection)?))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Selected tool names, in selection order.
+    pub fn names(&self) -> Vec<&str> {
+        self.tools.iter().map(|tool| tool.name()).collect()
+    }
+
+    /// Declarations in selection order (spec appendix B).
+    pub fn declarations(&self) -> Vec<ToolDeclaration> {
+        self.tools
+            .iter()
+            .map(|tool| ToolDeclaration {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters(),
+            })
+            .collect()
+    }
+
+    /// Execute calls in parallel and return the results in call order.
+    ///
+    /// The model's results may complete out of order; the caller relies on this
+    /// ordering to append tool results in the original `toolCall` order.
+    pub async fn execute(&self, context: &ToolContext, calls: &[ToolCall]) -> Vec<ToolOutput> {
+        join_all(calls.iter().map(|call| self.execute_one(context, call))).await
+    }
+
+    /// Execute one call, turning unknown tools and non-object arguments into
+    /// `isError` results.
+    pub async fn execute_one(&self, context: &ToolContext, call: &ToolCall) -> ToolOutput {
+        let Some(tool) = self
+            .tools
+            .iter()
+            .find(|tool| tool.name() == call.name.as_str())
+        else {
+            let available = match self.names().as_slice() {
+                [] => "(none)".to_string(),
+                names => names.join(", "),
+            };
+            return ToolOutput::error(format!(
+                "Unknown tool: {}. Available tools: {available}",
+                call.name
+            ));
+        };
+
+        if !call.arguments.is_object() {
+            return ToolOutput::error(format!(
+                "Invalid arguments for tool {}: expected a JSON object",
+                call.name
+            ));
+        }
+
+        tool.execute(context.clone(), call.arguments.clone()).await
+    }
+}
+
+/// Split a comma-separated CLI list, dropping empty entries.
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Apply one tool list to an inherited selection (spec section 8.1).
+fn apply_entries(
+    inherited: Vec<String>,
+    entries: &[String],
+    category: ErrorCategory,
+) -> Result<Vec<String>, AppError> {
+    let entries = entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>();
+
+    for entry in &entries {
+        let name = entry.trim_start_matches(['+', '-']);
+        if name.is_empty() {
+            continue;
+        }
+        if !BUILTIN_NAMES.contains(&name) {
+            return Err(AppError::new(
+                category,
+                format!(
+                    "unknown tool '{name}'; built-in tools are {}",
+                    BUILTIN_NAMES.join(", ")
+                ),
+            ));
+        }
+    }
+
+    let pure = entries
+        .iter()
+        .filter(|entry| !entry.starts_with('+') && !entry.starts_with('-'))
+        .map(|entry| entry.to_string())
+        .collect::<Vec<_>>();
+
+    let mut selected = if pure.is_empty() { inherited } else { pure };
+
+    for entry in &entries {
+        if let Some(name) = entry.strip_prefix('+') {
+            if !name.is_empty() && !selected.iter().any(|item| item == name) {
+                selected.push(name.to_string());
+            }
+        } else if let Some(name) = entry.strip_prefix('-') {
+            selected.retain(|item| item != name);
+        }
+    }
+
+    let mut deduped: Vec<String> = Vec::with_capacity(selected.len());
+    for name in selected {
+        if !deduped.contains(&name) {
+            deduped.push(name);
+        }
+    }
+    Ok(deduped)
+}
+
+/// Minimal glob matcher for `--exclude-tools`: `*` matches any run of
+/// characters (including none), `?` matches one character.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    fn go(pattern: &[char], name: &[char]) -> bool {
+        match pattern.first() {
+            None => name.is_empty(),
+            Some('*') => (0..=name.len()).any(|index| go(&pattern[1..], &name[index..])),
+            Some('?') => !name.is_empty() && go(&pattern[1..], &name[1..]),
+            Some(expected) => name.first() == Some(expected) && go(&pattern[1..], &name[1..]),
+        }
+    }
+
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    let name = name.chars().collect::<Vec<_>>();
+    go(&pattern, &name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(selection: Selection) -> Vec<String> {
+        select_names(&selection).expect("selection should resolve")
+    }
+
+    fn cli_list(value: &str) -> Option<String> {
+        Some(value.to_string())
+    }
+
+    #[test]
+    fn defaults_are_all_builtin_tools_in_order() {
+        assert_eq!(
+            names(Selection::default()),
+            ["read", "bash", "edit", "write"]
+        );
+    }
+
+    #[test]
+    fn pure_names_replace_the_selection() {
+        assert_eq!(
+            names(Selection {
+                cli_tools: cli_list("write,read"),
+                ..Selection::default()
+            }),
+            ["write", "read"]
+        );
+    }
+
+    #[test]
+    fn adjustments_modify_the_inherited_selection_in_order() {
+        assert_eq!(
+            names(Selection {
+                cli_tools: cli_list("-bash,-edit"),
+                ..Selection::default()
+            }),
+            ["read", "write"]
+        );
+
+        // A pure name list followed by adjustments first replaces, then adjusts.
+        assert_eq!(
+            names(Selection {
+                cli_tools: cli_list("read,write,-write,+bash"),
+                ..Selection::default()
+            }),
+            ["read", "bash"]
+        );
+    }
+
+    #[test]
+    fn default_tools_apply_before_the_command_line() {
+        assert_eq!(
+            names(Selection {
+                default_tools: Some(vec!["read".to_string(), "+bash".to_string()]),
+                cli_tools: cli_list("-bash"),
+                ..Selection::default()
+            }),
+            ["read"]
+        );
+    }
+
+    #[test]
+    fn exclude_globs_run_last() {
+        assert_eq!(
+            names(Selection {
+                exclude_tools: cli_list("b*,?rite"),
+                ..Selection::default()
+            }),
+            ["read", "edit"]
+        );
+
+        assert_eq!(
+            names(Selection {
+                cli_tools: cli_list("read"),
+                exclude_tools: cli_list("*"),
+                ..Selection::default()
+            }),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn no_tools_clears_everything_and_no_builtin_tools_clears_the_defaults() {
+        assert_eq!(
+            names(Selection {
+                no_tools: true,
+                ..Selection::default()
+            }),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(Selection {
+                no_builtin_tools: true,
+                ..Selection::default()
+            }),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn unknown_names_are_argument_errors_on_the_command_line() {
+        let err = select_names(&Selection {
+            cli_tools: cli_list("read,bogus"),
+            ..Selection::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("unknown tool 'bogus'"));
+    }
+
+    #[test]
+    fn unknown_names_are_config_errors_in_settings() {
+        let err = select_names(&Selection {
+            default_tools: Some(vec!["bogus".to_string()]),
+            ..Selection::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("unknown tool 'bogus'"));
+    }
+
+    #[test]
+    fn selected_tools_keep_selection_order_and_declarations_match() {
+        let tools = select(&Selection {
+            cli_tools: cli_list("write,read"),
+            ..Selection::default()
+        })
+        .unwrap();
+        let set = ToolSet::new(tools);
+        assert_eq!(set.names(), ["write", "read"]);
+        let declarations = set.declarations();
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(declarations[0].name, "write");
+        assert_eq!(declarations[1].name, "read");
+        assert_eq!(
+            declarations[1].parameters["required"],
+            serde_json::json!(["path"])
+        );
+    }
+
+    #[test]
+    fn empty_selection_is_allowed() {
+        let set = ToolSet::from_selection(&Selection {
+            no_tools: true,
+            ..Selection::default()
+        })
+        .unwrap();
+        assert!(set.is_empty());
+        assert!(set.declarations().is_empty());
+    }
+
+    #[test]
+    fn glob_matches_plain_names_and_wildcards() {
+        assert!(glob_match("read", "read"));
+        assert!(!glob_match("read", "reads"));
+        assert!(glob_match("*", "read"));
+        assert!(glob_match("b*", "bash"));
+        assert!(glob_match("?rite", "write"));
+        assert!(!glob_match("?rite", "rite"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_and_bad_arguments_become_error_results() {
+        let set = ToolSet::from_selection(&Selection::default()).unwrap();
+        let context = ToolContext::new("/tmp");
+
+        let unknown = set
+            .execute_one(
+                &context,
+                &ToolCall {
+                    id: "c1".to_string(),
+                    name: "nope".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+            )
+            .await;
+        assert!(unknown.is_error);
+        assert!(unknown.content.contains("Unknown tool: nope"));
+        assert!(unknown.content.contains("read, bash, edit, write"));
+
+        let bad_arguments = set
+            .execute_one(
+                &context,
+                &ToolCall {
+                    id: "c2".to_string(),
+                    name: "read".to_string(),
+                    arguments: serde_json::json!("not an object"),
+                },
+            )
+            .await;
+        assert!(bad_arguments.is_error);
+        assert!(bad_arguments.content.contains("expected a JSON object"));
+    }
+
+    #[tokio::test]
+    async fn unimplemented_tools_report_their_name() {
+        let set = ToolSet::from_selection(&Selection::default()).unwrap();
+        let context = ToolContext::new("/tmp");
+        for name in ["bash", "edit", "write"] {
+            let output = set
+                .execute_one(
+                    &context,
+                    &ToolCall {
+                        id: "c".to_string(),
+                        name: name.to_string(),
+                        arguments: serde_json::json!({}),
+                    },
+                )
+                .await;
+            assert!(output.is_error, "{name}");
+            assert_eq!(
+                output.content,
+                format!("tool {name} is not implemented in this build")
+            );
+        }
+    }
+}

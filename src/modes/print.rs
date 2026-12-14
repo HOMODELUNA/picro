@@ -1,10 +1,10 @@
-//! Print mode: run one text-only turn and write the final assistant text
+//! Print mode: run one turn and write the final assistant text
 //! (spec sections 3.1, 4.7, and 7.1).
 //!
 //! All non-stdout behavior follows the spec's exit codes: `stop` exits 0,
 //! `length`, provider errors, and missing prompts exit 1, and `aborted` exits
-//! 130. Only assistant text ever reaches stdout; thinking, tool calls, and
-//! usage stay internal.
+//! 130. Tool calls are executed locally, so only the final assistant text ever
+//! reaches stdout.
 
 use std::io::{IsTerminal, Read, Write};
 
@@ -17,6 +17,7 @@ use crate::exit;
 use crate::model::resolve::{self, Selection};
 use crate::prompt;
 use crate::provider::{ChatRequest, HttpProvider, Message, Provider, StopReason};
+use crate::tools::{self, ToolContext, ToolSet};
 
 /// Read stdin when it is redirected, otherwise report no piped input.
 pub fn read_stdin() -> Result<Option<String>, AppError> {
@@ -76,7 +77,12 @@ pub async fn run(
     let credentials =
         auth::resolve_with_process(&selected.model, &auth_file, cli.api_key.as_deref())?;
 
-    let prompt_options = prompt::options_from_cli(cli)?;
+    let tool_selection = tools::Selection::from_cli(cli, config.settings.default_tools.as_deref());
+    let tool_set = ToolSet::from_selection(&tool_selection)?;
+    let declarations = tool_set.declarations();
+    let prompt_options = prompt::options_from_cli(cli, declarations.clone())?;
+    let tool_context = ToolContext::new(prompt_options.cwd.clone());
+
     let mut provider_messages = Vec::with_capacity(messages.len() + 1);
     provider_messages.push(Message::System {
         content: prompt::build(&prompt_options),
@@ -91,12 +97,11 @@ pub async fn run(
         model: selected.model,
         credentials,
         messages: provider_messages,
-        // Tools are declared empty for this ticket.
-        tools: Vec::new(),
+        tools: declarations,
         thinking: selected.thinking,
     };
 
-    let result = agent::run_turn(provider, &request).await?;
+    let result = agent::run(provider, &request, &tool_set, &tool_context).await?;
     finish(&result, out)
 }
 
@@ -151,7 +156,7 @@ fn finish(result: &agent::AssistantResult, out: &mut dyn Write) -> Result<i32, A
             ))
         }
         Some(StopReason::ToolUse) => Err(AppError::runtime(
-            "provider requested a tool call but no tools are registered in this build",
+            "provider requested a tool after the tool loop ended",
         )),
         Some(StopReason::Error) => Err(AppError::runtime(
             "provider reported an error without a message",

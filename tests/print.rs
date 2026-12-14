@@ -33,14 +33,20 @@ const MODELS: &str = r#"{
 }"#;
 
 struct FauxProvider {
-    events: Vec<StreamEvent>,
+    scripts: Vec<Vec<StreamEvent>>,
     requests: Mutex<Vec<ChatRequest>>,
 }
 
 impl FauxProvider {
+    /// One script reused for every request.
     fn new(events: Vec<StreamEvent>) -> Self {
+        Self::scripted(vec![events])
+    }
+
+    /// One script per request; the last script repeats after it runs out.
+    fn scripted(scripts: Vec<Vec<StreamEvent>>) -> Self {
         Self {
-            events,
+            scripts,
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -55,8 +61,18 @@ impl Provider for FauxProvider {
         &'a self,
         request: &'a ChatRequest,
     ) -> Pin<Box<dyn Future<Output = Result<EventStream, AppError>> + Send + 'a>> {
-        self.requests.lock().unwrap().push(request.clone());
-        let events = self.events.clone();
+        let index = {
+            let mut requests = self.requests.lock().unwrap();
+            let index = requests.len();
+            requests.push(request.clone());
+            index
+        };
+        let events = self
+            .scripts
+            .get(index)
+            .or_else(|| self.scripts.last())
+            .cloned()
+            .unwrap_or_default();
         Box::pin(async move { Ok(Box::pin(futures::stream::iter(events)) as EventStream) })
     }
 }
@@ -108,6 +124,15 @@ fn text_end(text: &str) -> StreamEvent {
     StreamEvent::TextEnd {
         index: 0,
         text: text.to_string(),
+    }
+}
+
+fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> StreamEvent {
+    StreamEvent::ToolCallEnd {
+        index: 0,
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments,
     }
 }
 
@@ -168,13 +193,25 @@ fn a_text_turn_writes_only_the_assistant_text() {
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
     assert_eq!(request.model.provider, "faux");
-    assert!(request.tools.is_empty());
+    assert_eq!(
+        request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read", "bash", "edit", "write"]
+    );
     assert_eq!(request.thinking, ThinkingLevel::High);
     assert_eq!(user_messages(request), ["hi"]);
 
     let system = system_message(request);
-    assert!(system.contains("<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"));
-    assert!(system.contains("<rules>\n- Be concise in your responses\n"));
+    assert!(system.contains("<tools>\n- read: Read the contents of a file."));
+    assert!(system.contains("- bash: Execute a bash command"));
+    assert!(system.contains("- edit: Edit a single file"));
+    assert!(system.contains("- write: Write content to a file."));
+    assert!(system.contains("\n\nAdditional tools may be available.\n</tools>"));
+    assert!(system.contains("<rules>\n- Use bash for file operations like ls, rg, find\n"));
+    assert!(system.contains("- Be concise in your responses\n"));
     assert!(system.contains("</docs>\n<cwd>"));
 }
 
@@ -235,23 +272,271 @@ fn a_length_stop_writes_the_text_and_fails() {
 }
 
 #[test]
-fn a_tool_call_without_tools_is_an_error() {
+fn a_read_tool_call_is_executed_and_the_loop_continues() {
+    let file = tempfile::tempdir().expect("file dir");
+    let path = file.path().join("notes.txt");
+    std::fs::write(&path, "alpha\nbeta\n").expect("write notes");
+    let path_arg = path.display().to_string();
+
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![
+            tool_call("call-1", "read", serde_json::json!({ "path": path_arg })),
+            done(StopReason::ToolUse),
+        ],
+        vec![text_end("all read"), done(StopReason::Stop)],
+    ]);
+
+    let (result, stdout) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(stdout, "all read\n");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read", "bash", "edit", "write"]
+    );
+
+    let messages = &requests[1].messages;
+    assert_eq!(messages.len(), 4);
+    assert!(matches!(messages[0], Message::System { .. }));
+    assert_eq!(user_messages(&requests[1]), ["hi"]);
+    match &messages[2] {
+        Message::Assistant {
+            content,
+            tool_calls,
+        } => {
+            assert!(content.is_none());
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].name, "read");
+        }
+        other => panic!("expected an assistant message, got {other:?}"),
+    }
+    match &messages[3] {
+        Message::ToolResult {
+            tool_call_id,
+            name,
+            content,
+        } => {
+            assert_eq!(tool_call_id, "call-1");
+            assert_eq!(name, "read");
+            assert_eq!(content, "alpha\nbeta");
+        }
+        other => panic!("expected a tool result, got {other:?}"),
+    }
+}
+
+#[test]
+fn read_failures_are_results_not_process_failures() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![
+            tool_call(
+                "call-1",
+                "read",
+                serde_json::json!({ "path": "/definitely/not/here.txt" }),
+            ),
+            done(StopReason::ToolUse),
+        ],
+        vec![text_end("the file is missing"), done(StopReason::Stop)],
+    ]);
+
+    let (result, stdout) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(stdout, "the file is missing\n");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    match &requests[1].messages[3] {
+        Message::ToolResult { content, .. } => assert!(content.contains("File not found")),
+        other => panic!("expected a tool result, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_tools_and_bad_arguments_become_error_results() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![
+            tool_call("call-1", "nope", serde_json::json!({})),
+            tool_call("call-2", "read", serde_json::json!({ "path": 7 })),
+            done(StopReason::ToolUse),
+        ],
+        vec![text_end("recovered"), done(StopReason::Stop)],
+    ]);
+
+    let (result, stdout) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(stdout, "recovered\n");
+
+    let messages = &provider.requests()[1].messages;
+    match &messages[3] {
+        Message::ToolResult { content, .. } => {
+            assert!(content.contains("Unknown tool: nope"));
+            assert!(content.contains("read, bash, edit, write"));
+        }
+        other => panic!("expected a tool result, got {other:?}"),
+    }
+    match &messages[4] {
+        Message::ToolResult { content, .. } => {
+            assert!(content.contains("Invalid arguments for tool read"));
+        }
+        other => panic!("expected a tool result, got {other:?}"),
+    }
+}
+
+#[test]
+fn parallel_tool_results_keep_the_call_order() {
+    let files = tempfile::tempdir().expect("file dir");
+    let first = files.path().join("first.txt");
+    let second = files.path().join("second.txt");
+    std::fs::write(&first, "one").expect("write first");
+    std::fs::write(&second, "two").expect("write second");
+
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![
+            tool_call(
+                "call-b",
+                "read",
+                serde_json::json!({ "path": second.display().to_string() }),
+            ),
+            tool_call(
+                "call-a",
+                "read",
+                serde_json::json!({ "path": first.display().to_string() }),
+            ),
+            done(StopReason::ToolUse),
+        ],
+        vec![text_end("both read"), done(StopReason::Stop)],
+    ]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let messages = &provider.requests()[1].messages;
+    let results = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => Some((tool_call_id.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results, [("call-b", "two"), ("call-a", "one")]);
+}
+
+#[test]
+fn tool_selection_reaches_the_request_and_the_prompt() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["--tools", "read", "hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let request = &provider.requests()[0];
+    assert_eq!(
+        request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+    let system = system_message(request);
+    assert!(system.contains("<tools>\n- read: Read the contents of a file."));
+    assert!(!system.contains("- bash:"));
+    assert!(!system.contains("- edit:"));
+    assert!(!system.contains("- write:"));
+    assert!(system.contains("- Use read to examine files instead of cat or sed."));
+    assert!(!system.contains("Use bash for file operations"));
+    assert!(!system.contains("Use edit for targeted changes"));
+    assert!(!system.contains("Use write only for new files"));
+}
+
+#[test]
+fn an_empty_tool_selection_starts_with_no_declarations() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["--no-tools", "hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let request = &provider.requests()[0];
+    assert!(request.tools.is_empty());
+    let system = system_message(request);
+    assert!(system.contains("<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"));
+    assert!(!system.contains("Use bash for file operations"));
+}
+
+#[test]
+fn excluded_tools_disappear_from_the_request() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["--exclude-tools", "b*,edit", "hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    assert_eq!(
+        provider.requests()[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read", "write"]
+    );
+}
+
+#[test]
+fn an_unknown_tool_name_is_an_argument_error() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["--tools", "read,bogus", "hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+
+    let (result, stdout) = run(&cli, None, &provider);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(err.to_string().contains("unknown tool 'bogus'"));
+    assert_eq!(stdout, "");
+    assert!(provider.requests().is_empty());
+}
+
+#[test]
+fn a_tool_loop_that_never_finishes_is_an_error() {
+    let file = tempfile::tempdir().expect("file dir");
+    let path = file.path().join("notes.txt");
+    std::fs::write(&path, "alpha").expect("write notes");
+
     let agent = agent_dir();
     let cli = cli(agent.path(), &["hi"]);
     let provider = FauxProvider::new(vec![
-        StreamEvent::ToolCallEnd {
-            index: 1,
-            id: "call-1".to_string(),
-            name: "read".to_string(),
-            arguments: serde_json::json!({ "path": "a.txt" }),
-        },
+        tool_call(
+            "call-1",
+            "read",
+            serde_json::json!({ "path": path.display().to_string() }),
+        ),
         done(StopReason::ToolUse),
     ]);
 
     let (result, stdout) = run(&cli, None, &provider);
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 1);
-    assert!(err.to_string().contains("no tools are registered"));
+    assert!(err.to_string().contains("tool loop did not finish"));
     assert_eq!(stdout, "");
 }
 

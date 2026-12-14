@@ -40,11 +40,16 @@ pub struct SystemPromptOptions {
     pub docs: docs::DocsPaths,
 }
 
-/// Build the system prompt from CLI prompt flags.
+/// Build the system prompt from CLI prompt flags and the selected tools.
 ///
 /// Values of `--system-prompt`/`--append-system-prompt` are read as files when
-/// the path exists and used literally otherwise.
-pub fn options_from_cli(cli: &Cli) -> Result<SystemPromptOptions, AppError> {
+/// the path exists and used literally otherwise. `tools` are the declarations in
+/// selection order, so `<tools>` and `<rules>` describe only what the model can
+/// actually call.
+pub fn options_from_cli(
+    cli: &Cli,
+    tools: Vec<ToolDeclaration>,
+) -> Result<SystemPromptOptions, AppError> {
     let preamble = cli
         .system_prompt
         .as_deref()
@@ -62,7 +67,7 @@ pub fn options_from_cli(cli: &Cli) -> Result<SystemPromptOptions, AppError> {
     Ok(SystemPromptOptions {
         preamble,
         addendum,
-        tools: Vec::new(),
+        tools,
         cwd,
         docs: docs::resolve(),
     })
@@ -296,7 +301,7 @@ mod tests {
         ])
         .unwrap();
 
-        let options = options_from_cli(&cli).unwrap();
+        let options = options_from_cli(&cli, Vec::new()).unwrap();
         assert_eq!(options.preamble.as_deref(), Some("Read from a file."));
         assert_eq!(options.addendum, ["Extra.", "More."]);
 

@@ -22,12 +22,14 @@ pub mod http;
 mod openai;
 pub mod sse;
 
+use std::future::Future;
 use std::pin::Pin;
 
 use futures::Stream;
 use serde_json::Value;
 
 use crate::config::auth::Credentials;
+use crate::error::AppError;
 use crate::model::{Model, ThinkingLevel};
 
 pub use http::HttpProvider;
@@ -35,6 +37,19 @@ pub use sse::SseDecoder;
 
 /// A boxed stream of normalized provider events.
 pub type EventStream = Pin<Box<dyn Stream<Item = StreamEvent> + Send + 'static>>;
+
+/// The replaceable provider seam.
+///
+/// The agent loop depends on this trait only, so tests can inject scripted
+/// [`StreamEvent`]s without touching the network. Configuration problems are
+/// [`AppError`]s; everything that happens after the request is sent arrives as
+/// [`StreamEvent::Error`].
+pub trait Provider: Send + Sync {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EventStream, AppError>> + Send + 'a>>;
+}
 
 /// Why the provider stopped generating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +188,12 @@ pub struct ChatRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_provider_satisfies_the_seam() {
+        fn assert_provider<T: Provider>() {}
+        assert_provider::<HttpProvider>();
+    }
 
     #[test]
     fn stop_reasons_match_the_session_names() {

@@ -1,8 +1,46 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
+use tempfile::TempDir;
+
+const TEXT_FIXTURE: &str = include_str!("fixtures/sse/openai-text.sse");
+
+const LENGTH_FIXTURE: &str = concat!(
+    "data: {\"model\":\"faux-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut short\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"model\":\"faux-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
 
 fn picro() -> Command {
     Command::cargo_bin("picro").expect("picro binary should build")
+}
+
+fn start_faux_server(body: &'static str) -> (tokio::runtime::Runtime, wiremock::MockServer) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let server = runtime.block_on(wiremock::MockServer::start());
+    runtime.block_on(async {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_raw(body.as_bytes().to_vec(), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+    });
+    (runtime, server)
+}
+
+fn agent_for(server: &wiremock::MockServer) -> TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let models = format!(
+        r#"{{"providers":{{"faux":{{"api":"openai-completions","baseUrl":"{}/v1","apiKey":"test-key","models":[{{"id":"faux-1"}}]}}}}}}"#,
+        server.uri()
+    );
+    std::fs::write(dir.path().join("models.json"), models).expect("write models.json");
+    dir
 }
 
 #[test]
@@ -114,21 +152,67 @@ fn validates_provider_and_api_key_combinations() {
 }
 
 #[test]
-fn reports_not_implemented_modes_with_runtime_errors() {
-    picro()
-        .args(["-p", "hi"])
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains(
-            "picro: runtime: print mode is not implemented yet",
-        ));
-
+fn reports_not_implemented_json_mode_with_a_runtime_error() {
     picro()
         .args(["--mode", "json", "hi"])
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
             "picro: runtime: json mode is not implemented yet",
+        ));
+}
+
+#[test]
+fn print_mode_without_a_prompt_is_an_argument_error() {
+    let agent = tempfile::tempdir().expect("temp dir");
+    picro()
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .arg("-p")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no prompt provided"));
+}
+
+#[test]
+fn print_mode_rejects_file_arguments_until_they_are_implemented() {
+    let agent = tempfile::tempdir().expect("temp dir");
+    picro()
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .args(["-p", "@notes.txt", "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "picro: runtime: @file arguments are not implemented yet",
+        ));
+}
+
+#[test]
+fn print_mode_streams_the_final_text() {
+    let (_runtime, server) = start_faux_server(TEXT_FIXTURE);
+    let agent = agent_for(&server);
+
+    picro()
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .args(["-p", "--model", "faux-1", "hi"])
+        .assert()
+        .success()
+        .stdout("Hello, world\n")
+        .stderr("");
+}
+
+#[test]
+fn print_mode_reports_truncation_but_keeps_the_text() {
+    let (_runtime, server) = start_faux_server(LENGTH_FIXTURE);
+    let agent = agent_for(&server);
+
+    picro()
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .args(["-p", "--model", "faux-1", "hi"])
+        .assert()
+        .code(1)
+        .stdout("cut short\n")
+        .stderr(predicate::str::contains(
+            "picro: runtime: response was truncated (stopReason: length)",
         ));
 }
 

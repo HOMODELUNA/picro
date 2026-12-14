@@ -1,0 +1,307 @@
+//! System prompt construction (spec section 9).
+//!
+//! [`build`] renders the ordered sections described by the prompt spec. This
+//! ticket only emits `preamble`, `tools`, `rules`, `docs`, `addendum`, and
+//! `cwd`; project context, skills, and the model section arrive with later
+//! tickets. Empty sections are omitted.
+
+pub mod docs;
+
+use std::path::{Path, PathBuf};
+
+use crate::cli::Cli;
+use crate::error::AppError;
+use crate::provider::ToolDeclaration;
+
+/// Preamble used when no `--system-prompt`/`SYSTEM.md` replacement exists.
+pub const DEFAULT_PREAMBLE: &str = "You are a coding assistant running inside picro, a pi-compatible coding agent harness. Help users inspect files, run commands, and modify code.";
+
+/// Trailing line of the `<tools>` section, with or without declarations.
+pub const TOOLS_FOOTER: &str = "Additional tools may be available.";
+
+/// The two rules that always close `<rules>`.
+pub const FIXED_RULES: [&str; 2] = [
+    "Be concise in your responses",
+    "Show file paths clearly when working with files",
+];
+
+/// Inputs for [`build`].
+#[derive(Debug, Clone)]
+pub struct SystemPromptOptions {
+    /// Replacement for [`DEFAULT_PREAMBLE`]; from `--system-prompt`.
+    pub preamble: Option<String>,
+    /// `--append-system-prompt` values, rendered into `<addendum>`.
+    pub addendum: Vec<String>,
+    /// Advertised tools, in selection order.
+    pub tools: Vec<ToolDeclaration>,
+    /// Current working directory.
+    pub cwd: PathBuf,
+    /// Documentation locations.
+    pub docs: docs::DocsPaths,
+}
+
+/// Build the system prompt from CLI prompt flags.
+///
+/// Values of `--system-prompt`/`--append-system-prompt` are read as files when
+/// the path exists and used literally otherwise.
+pub fn options_from_cli(cli: &Cli) -> Result<SystemPromptOptions, AppError> {
+    let preamble = cli
+        .system_prompt
+        .as_deref()
+        .map(resolve_text_or_file)
+        .transpose()?;
+    let addendum = cli
+        .append_system_prompt
+        .iter()
+        .map(|value| resolve_text_or_file(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    let cwd = std::env::current_dir().map_err(|err| {
+        AppError::runtime(format!("cannot determine the current directory: {err}"))
+    })?;
+
+    Ok(SystemPromptOptions {
+        preamble,
+        addendum,
+        tools: Vec::new(),
+        cwd,
+        docs: docs::resolve(),
+    })
+}
+
+/// Resolve a `<text|path>` argument: files win over literals.
+pub fn resolve_text_or_file(value: &str) -> Result<String, AppError> {
+    let path = Path::new(value);
+    if path.is_file() {
+        return std::fs::read_to_string(path)
+            .map_err(|err| AppError::runtime(format!("cannot read {}: {err}", path.display())));
+    }
+    Ok(value.to_string())
+}
+
+/// Render the full system prompt as ordered, newline-separated sections.
+pub fn build(options: &SystemPromptOptions) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    let preamble = options.preamble.as_deref().unwrap_or(DEFAULT_PREAMBLE);
+    if !preamble.trim().is_empty() {
+        sections.push(preamble.trim_end().to_string());
+    }
+
+    sections.push(tagged("tools", &render_tools(&options.tools)));
+    sections.push(tagged("rules", &render_rules(&options.tools)));
+    sections.push(tagged("docs", &docs::render(&options.docs)));
+
+    let addendum = options
+        .addendum
+        .iter()
+        .map(|text| text.trim_end())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !addendum.is_empty() {
+        sections.push(tagged("addendum", &addendum));
+    }
+
+    let cwd = options.cwd.display().to_string();
+    if !cwd.is_empty() {
+        sections.push(format!("<cwd>{cwd}</cwd>"));
+    }
+
+    sections.join("\n")
+}
+
+/// Wrap a section body in its tag.
+fn tagged(name: &str, body: &str) -> String {
+    format!("<{name}>\n{body}\n</{name}>")
+}
+
+/// Render the `<tools>` section body.
+pub fn render_tools(tools: &[ToolDeclaration]) -> String {
+    let mut lines = tools
+        .iter()
+        .map(|tool| format!("- {}: {}", tool.name, tool.description))
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        lines.push("(none)".to_string());
+    }
+    lines.push(String::new());
+    lines.push(TOOLS_FOOTER.to_string());
+    lines.join("\n")
+}
+
+/// Render the `<rules>` section body.
+pub fn render_rules(tools: &[ToolDeclaration]) -> String {
+    let has = |name: &str| tools.iter().any(|tool| tool.name == name);
+    let mut rules: Vec<&str> = Vec::new();
+    let mut push = |rule: &'static str| {
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    };
+
+    if !has("grep") && !has("find") && !has("ls") && has("bash") {
+        push("Use bash for file operations like ls, rg, find");
+    }
+    if has("read") {
+        push("Use read to examine files instead of cat or sed.");
+    }
+    if has("bash") {
+        push("You can inspect PI_* environment variables for current model and session details.");
+    }
+    if has("edit") {
+        push("Use edit for targeted changes. Batch changes to one file in a single call.");
+        push(
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+        );
+    }
+    if has("write") {
+        push("Use write only for new files or complete rewrites.");
+    }
+    for rule in FIXED_RULES {
+        push(rule);
+    }
+
+    rules
+        .into_iter()
+        .map(|rule| format!("- {rule}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> SystemPromptOptions {
+        SystemPromptOptions {
+            preamble: None,
+            addendum: Vec::new(),
+            tools: Vec::new(),
+            cwd: PathBuf::from("/work"),
+            docs: docs::DocsPaths::new("/opt/picro/docs"),
+        }
+    }
+
+    fn tool(name: &str, description: &str) -> ToolDeclaration {
+        ToolDeclaration {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    #[test]
+    fn no_tool_prompt_matches_the_spec_snapshot() {
+        assert_eq!(
+            build(&options()),
+            "You are a coding assistant running inside picro, a pi-compatible coding agent harness. Help users inspect files, run commands, and modify code.\n\
+             <tools>\n\
+             (none)\n\
+             \n\
+             Additional tools may be available.\n\
+             </tools>\n\
+             <rules>\n\
+             - Be concise in your responses\n\
+             - Show file paths clearly when working with files\n\
+             </rules>\n\
+             <docs>\n\
+             picro documentation:\n\
+             - README: /opt/picro/README.md\n\
+             - Additional docs: /opt/picro/docs\n\
+             - When reading picro docs, resolve docs/... under Additional docs, not the current working directory\n\
+             - picro v1 does not support pi TypeScript extensions, packages, themes, MCP, or RPC\n\
+             </docs>\n\
+             <cwd>/work</cwd>"
+        );
+    }
+
+    #[test]
+    fn a_custom_preamble_replaces_the_default() {
+        let options = SystemPromptOptions {
+            preamble: Some("You are a test harness.".to_string()),
+            ..options()
+        };
+        let prompt = build(&options);
+        assert!(prompt.starts_with("You are a test harness.\n<tools>"));
+        assert!(!prompt.contains(DEFAULT_PREAMBLE));
+    }
+
+    #[test]
+    fn an_empty_preamble_omits_the_section() {
+        let options = SystemPromptOptions {
+            preamble: Some("  \n".to_string()),
+            ..options()
+        };
+        assert!(build(&options).starts_with("<tools>"));
+    }
+
+    #[test]
+    fn addenda_are_rendered_between_docs_and_cwd() {
+        let options = SystemPromptOptions {
+            addendum: vec!["First.".to_string(), "Second.\n".to_string()],
+            ..options()
+        };
+        let prompt = build(&options);
+        assert!(prompt.contains("</docs>\n<addendum>\nFirst.\n\nSecond.\n</addendum>\n<cwd>"));
+    }
+
+    #[test]
+    fn rules_follow_the_spec_order_for_tools() {
+        let tools = vec![
+            tool("write", "Create or overwrite files"),
+            tool("edit", "Make precise file edits"),
+            tool("bash", "Execute bash commands"),
+            tool("read", "Read file contents"),
+        ];
+        assert_eq!(
+            render_rules(&tools),
+            "- Use bash for file operations like ls, rg, find\n\
+             - Use read to examine files instead of cat or sed.\n\
+             - You can inspect PI_* environment variables for current model and session details.\n\
+             - Use edit for targeted changes. Batch changes to one file in a single call.\n\
+             - Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n\
+             - Use write only for new files or complete rewrites.\n\
+             - Be concise in your responses\n\
+             - Show file paths clearly when working with files"
+        );
+    }
+
+    #[test]
+    fn a_file_argument_is_read_and_a_literal_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("SYSTEM.md");
+        std::fs::write(&path, "From the file.").unwrap();
+
+        assert_eq!(
+            resolve_text_or_file(path.to_str().unwrap()).unwrap(),
+            "From the file."
+        );
+        assert_eq!(resolve_text_or_file("Just text.").unwrap(), "Just text.");
+    }
+
+    #[test]
+    fn cli_prompt_flags_build_preamble_and_addendum() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("prompt.md");
+        std::fs::write(&path, "Read from a file.").unwrap();
+
+        let cli = Cli::try_parse_normalized_from([
+            "picro",
+            "--system-prompt",
+            path.to_str().unwrap(),
+            "--append-system-prompt",
+            "Extra.",
+            "--append-system-prompt",
+            "More.",
+        ])
+        .unwrap();
+
+        let options = options_from_cli(&cli).unwrap();
+        assert_eq!(options.preamble.as_deref(), Some("Read from a file."));
+        assert_eq!(options.addendum, ["Extra.", "More."]);
+
+        let prompt = build(&options);
+        assert!(prompt.starts_with("Read from a file.\n<tools>"));
+        assert!(prompt.contains("<addendum>\nExtra.\n\nMore.\n</addendum>"));
+    }
+}

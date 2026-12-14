@@ -1,0 +1,235 @@
+//! Print mode: run one text-only turn and write the final assistant text
+//! (spec sections 3.1, 4.7, and 7.1).
+//!
+//! All non-stdout behavior follows the spec's exit codes: `stop` exits 0,
+//! `length`, provider errors, and missing prompts exit 1, and `aborted` exits
+//! 130. Only assistant text ever reaches stdout; thinking, tool calls, and
+//! usage stay internal.
+
+use std::io::{IsTerminal, Read, Write};
+
+use crate::agent;
+use crate::cli::Cli;
+use crate::config::auth::{self, AuthFile};
+use crate::config::{self, Diagnostics};
+use crate::error::AppError;
+use crate::exit;
+use crate::model::resolve::{self, Selection};
+use crate::prompt;
+use crate::provider::{ChatRequest, HttpProvider, Message, Provider, StopReason};
+
+/// Read stdin when it is redirected, otherwise report no piped input.
+pub fn read_stdin() -> Result<Option<String>, AppError> {
+    if std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+
+    let mut buffer = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buffer)
+        .map_err(|err| AppError::runtime(format!("cannot read stdin: {err}")))?;
+    Ok(Some(buffer))
+}
+
+/// Build and run one print-mode turn with the real HTTP provider.
+pub fn run_blocking(
+    cli: &Cli,
+    diagnostics: &mut Diagnostics,
+    out: &mut dyn Write,
+) -> Result<i32, AppError> {
+    let stdin = read_stdin()?;
+    let provider = HttpProvider::new()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| AppError::runtime(format!("cannot start the async runtime: {err}")))?;
+    runtime.block_on(run(cli, stdin, &provider, diagnostics, out))
+}
+
+/// Run one print-mode turn against an injected provider.
+///
+/// `stdin` is passed in rather than read here so the message order is testable
+/// without touching the process terminal.
+pub async fn run(
+    cli: &Cli,
+    stdin: Option<String>,
+    provider: &dyn Provider,
+    diagnostics: &mut Diagnostics,
+    out: &mut dyn Write,
+) -> Result<i32, AppError> {
+    if cli.file_args().next().is_some() {
+        return Err(AppError::runtime("@file arguments are not implemented yet"));
+    }
+
+    let messages = collect_messages(stdin.as_deref(), &cli.positionals)?;
+
+    let config = config::load(cli.agent_dir.as_deref(), diagnostics)?;
+    let selection = Selection {
+        provider: cli.provider.as_deref(),
+        model: cli.model.as_deref(),
+        models: cli.models.as_deref(),
+        thinking: cli.thinking,
+    };
+    let selected = resolve::select(&config.registry, &config.settings, &selection)?;
+
+    let auth_file = AuthFile::load(&config.agent_dir)?;
+    let credentials =
+        auth::resolve_with_process(&selected.model, &auth_file, cli.api_key.as_deref())?;
+
+    let prompt_options = prompt::options_from_cli(cli)?;
+    let mut provider_messages = Vec::with_capacity(messages.len() + 1);
+    provider_messages.push(Message::System {
+        content: prompt::build(&prompt_options),
+    });
+    provider_messages.extend(
+        messages
+            .into_iter()
+            .map(|content| Message::User { content }),
+    );
+
+    let request = ChatRequest {
+        model: selected.model,
+        credentials,
+        messages: provider_messages,
+        // Tools are declared empty for this ticket.
+        tools: Vec::new(),
+        thinking: selected.thinking,
+    };
+
+    let result = agent::run_turn(provider, &request).await?;
+    finish(&result, out)
+}
+
+/// Merge piped stdin, the first positional, and the remaining positionals per
+/// spec section 4.7.
+///
+/// The first user message is `stdin` + the first positional, separated by a
+/// blank line; every later positional becomes its own user message.
+pub fn collect_messages(stdin: Option<&str>, messages: &[String]) -> Result<Vec<String>, AppError> {
+    let stdin = stdin
+        .map(str::trim_end)
+        .filter(|text| !text.trim().is_empty());
+
+    let mut result = Vec::new();
+    let mut rest = messages.iter();
+    match (stdin, rest.next()) {
+        (Some(stdin), Some(first)) => result.push(format!("{stdin}\n\n{first}")),
+        (Some(stdin), None) => result.push(stdin.to_string()),
+        (None, Some(first)) => result.push(first.clone()),
+        (None, None) => {}
+    }
+    result.extend(rest.cloned());
+
+    if result.iter().all(|message| message.trim().is_empty()) {
+        return Err(AppError::argument(
+            "no prompt provided; pass a message argument or pipe stdin",
+        ));
+    }
+
+    Ok(result)
+}
+
+/// Apply the spec's output and exit-code rules to one assistant result.
+fn finish(result: &agent::AssistantResult, out: &mut dyn Write) -> Result<i32, AppError> {
+    if result.stop_reason == Some(StopReason::Aborted) {
+        return Err(AppError::interrupted("aborted"));
+    }
+
+    if let Some(message) = result.error_message.as_deref() {
+        return Err(AppError::runtime(format!("provider error: {message}")));
+    }
+
+    match result.stop_reason {
+        Some(StopReason::Stop) => {
+            write_text(out, &result.text)?;
+            Ok(exit::OK)
+        }
+        Some(StopReason::Length) => {
+            write_text(out, &result.text)?;
+            Err(AppError::runtime(
+                "response was truncated (stopReason: length)",
+            ))
+        }
+        Some(StopReason::ToolUse) => Err(AppError::runtime(
+            "provider requested a tool call but no tools are registered in this build",
+        )),
+        Some(StopReason::Error) => Err(AppError::runtime(
+            "provider reported an error without a message",
+        )),
+        Some(StopReason::Aborted) => Err(AppError::interrupted("aborted")),
+        None => Err(AppError::runtime(
+            "provider stream ended without a stop reason",
+        )),
+    }
+}
+
+/// Write assistant text to stdout, adding a final newline when needed.
+fn write_text(out: &mut dyn Write, text: &str) -> Result<(), AppError> {
+    if text.is_empty() {
+        return out
+            .flush()
+            .map_err(|err| AppError::runtime(format!("cannot write output: {err}")));
+    }
+
+    out.write_all(text.as_bytes())
+        .and_then(|()| {
+            if text.ends_with('\n') {
+                Ok(())
+            } else {
+                out.write_all(b"\n")
+            }
+        })
+        .and_then(|()| out.flush())
+        .map_err(|err| AppError::runtime(format!("cannot write output: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_comes_before_the_first_message() {
+        let messages = vec!["first".to_string(), "second".to_string()];
+        assert_eq!(
+            collect_messages(Some("piped\n"), &messages).unwrap(),
+            ["piped\n\nfirst", "second"]
+        );
+    }
+
+    #[test]
+    fn later_positionals_become_their_own_messages() {
+        let messages = vec!["one".to_string(), "two".to_string(), "three".to_string()];
+        assert_eq!(
+            collect_messages(None, &messages).unwrap(),
+            ["one", "two", "three"]
+        );
+    }
+
+    #[test]
+    fn stdin_alone_is_one_message() {
+        assert_eq!(
+            collect_messages(Some("  piped  \n"), &[]).unwrap(),
+            ["  piped"]
+        );
+        assert_eq!(collect_messages(Some("only"), &[]).unwrap(), ["only"]);
+    }
+
+    #[test]
+    fn empty_stdin_is_ignored() {
+        let messages = vec!["hello".to_string()];
+        assert_eq!(
+            collect_messages(Some(" \n\n"), &messages).unwrap(),
+            ["hello"]
+        );
+    }
+
+    #[test]
+    fn no_prompt_is_an_argument_error() {
+        let err = collect_messages(None, &[]).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("no prompt provided"));
+
+        let err = collect_messages(Some("\n"), &["  ".to_string()]).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+    }
+}

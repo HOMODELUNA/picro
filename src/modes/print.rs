@@ -80,7 +80,13 @@ pub async fn run(
     let tool_selection = tools::Selection::from_cli(cli, config.settings.default_tools.as_deref());
     let tool_set = ToolSet::from_selection(&tool_selection)?;
     let declarations = tool_set.declarations();
-    let prompt_options = prompt::options_from_cli(cli, declarations.clone())?;
+    let prompt_options = prompt::options_from_cli(
+        cli,
+        declarations.clone(),
+        &config.agent_dir,
+        cli.no_context_files,
+        diagnostics,
+    )?;
     let tool_context = ToolContext::new(prompt_options.cwd.clone())
         .with_model(
             selected.model.provider.clone(),

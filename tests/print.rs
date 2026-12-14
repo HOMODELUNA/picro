@@ -212,7 +212,8 @@ fn a_text_turn_writes_only_the_assistant_text() {
     assert!(system.contains("\n\nAdditional tools may be available.\n</tools>"));
     assert!(system.contains("<rules>\n- Use bash for file operations like ls, rg, find\n"));
     assert!(system.contains("- Be concise in your responses\n"));
-    assert!(system.contains("</docs>\n<cwd>"));
+    assert!(system.contains("</docs>\n"));
+    assert!(system.contains("<cwd>"));
 }
 
 #[test]
@@ -605,8 +606,48 @@ fn prompt_flags_replace_and_extend_the_system_prompt() {
 
     let system = system_message(&provider.requests()[0]);
     assert!(system.starts_with("Custom preamble.\n<tools>"));
-    assert!(system.contains("</docs>\n<addendum>\nExtra.\n</addendum>\n<cwd>"));
+    assert!(system.contains("</docs>\n<addendum>\nExtra.\n</addendum>\n"));
+    assert!(system.contains("<cwd>"));
     assert!(!system.contains("You are a coding assistant"));
+}
+
+#[test]
+fn agent_context_reaches_the_system_prompt() {
+    let agent = agent_dir();
+    std::fs::write(agent.path().join("AGENTS.md"), "Agent rules.\n").unwrap();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let system = system_message(&provider.requests()[0]);
+    let path = std::fs::canonicalize(agent.path().join("AGENTS.md")).unwrap();
+    let block = format!(
+        "<project_instructions path=\"{}\">\nAgent rules.\n</project_instructions>",
+        path.display()
+    );
+
+    let section = system
+        .find("</docs>\n<project_context>\nProject-specific instructions and guidelines:\n\n")
+        .expect("project_context should follow docs");
+    assert!(system[section..].contains(&block));
+    assert!(system.contains("</project_context>\n<cwd>"));
+}
+
+#[test]
+fn no_context_files_removes_the_project_context_section() {
+    let agent = agent_dir();
+    std::fs::write(agent.path().join("AGENTS.md"), "Agent rules.\n").unwrap();
+    let cli = cli(agent.path(), &["-nc", "hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let system = system_message(&provider.requests()[0]);
+    assert!(!system.contains("<project_context>"));
+    assert!(!system.contains("Agent rules."));
 }
 
 #[test]

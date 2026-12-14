@@ -1,15 +1,17 @@
 //! System prompt construction (spec section 9).
 //!
 //! [`build`] renders the ordered sections described by the prompt spec. This
-//! ticket only emits `preamble`, `tools`, `rules`, `docs`, `addendum`, and
-//! `cwd`; project context, skills, and the model section arrive with later
+//! ticket emits `preamble`, `tools`, `rules`, `docs`, `addendum`,
+//! `project_context`, and `cwd`; skills and the model section arrive with later
 //! tickets. Empty sections are omitted.
 
+pub mod context_files;
 pub mod docs;
 
 use std::path::{Path, PathBuf};
 
 use crate::cli::Cli;
+use crate::config::Diagnostics;
 use crate::error::AppError;
 use crate::provider::ToolDeclaration;
 
@@ -38,6 +40,8 @@ pub struct SystemPromptOptions {
     pub cwd: PathBuf,
     /// Documentation locations.
     pub docs: docs::DocsPaths,
+    /// Loaded project context files, in injection order.
+    pub project_context: Vec<context_files::ContextFile>,
 }
 
 /// Build the system prompt from CLI prompt flags and the selected tools.
@@ -49,6 +53,9 @@ pub struct SystemPromptOptions {
 pub fn options_from_cli(
     cli: &Cli,
     tools: Vec<ToolDeclaration>,
+    agent_dir: &Path,
+    no_context_files: bool,
+    diagnostics: &mut Diagnostics,
 ) -> Result<SystemPromptOptions, AppError> {
     let preamble = cli
         .system_prompt
@@ -64,12 +71,19 @@ pub fn options_from_cli(
         AppError::runtime(format!("cannot determine the current directory: {err}"))
     })?;
 
+    let project_context = if no_context_files {
+        Vec::new()
+    } else {
+        context_files::discover(agent_dir, &cwd, diagnostics)?
+    };
+
     Ok(SystemPromptOptions {
         preamble,
         addendum,
         tools,
         cwd,
         docs: docs::resolve(),
+        project_context,
     })
 }
 
@@ -105,6 +119,13 @@ pub fn build(options: &SystemPromptOptions) -> String {
         .join("\n\n");
     if !addendum.is_empty() {
         sections.push(tagged("addendum", &addendum));
+    }
+
+    if !options.project_context.is_empty() {
+        sections.push(tagged(
+            "project_context",
+            &context_files::render(&options.project_context),
+        ));
     }
 
     let cwd = options.cwd.display().to_string();
@@ -184,6 +205,7 @@ mod tests {
             tools: Vec::new(),
             cwd: PathBuf::from("/work"),
             docs: docs::DocsPaths::new("/opt/picro/docs"),
+            project_context: Vec::new(),
         }
     }
 
@@ -251,6 +273,47 @@ mod tests {
     }
 
     #[test]
+    fn project_context_sits_between_addendum_and_cwd() {
+        let options = SystemPromptOptions {
+            preamble: Some("Preamble.".to_string()),
+            addendum: vec!["Extra.".to_string()],
+            project_context: vec![
+                context_files::ContextFile {
+                    path: PathBuf::from("/work/AGENTS.md"),
+                    content: "Root.\n".to_string(),
+                },
+                context_files::ContextFile {
+                    path: PathBuf::from("/work/pkg/CLAUDE.md"),
+                    content: "Pkg.\nMore.\n".to_string(),
+                },
+            ],
+            ..options()
+        };
+
+        assert!(build(&options).contains(
+            "</addendum>\n\
+             <project_context>\n\
+             Project-specific instructions and guidelines:\n\
+             \n\
+             <project_instructions path=\"/work/AGENTS.md\">\n\
+             Root.\n\
+             </project_instructions>\n\
+             \n\
+             <project_instructions path=\"/work/pkg/CLAUDE.md\">\n\
+             Pkg.\n\
+             More.\n\
+             </project_instructions>\n\
+             </project_context>\n\
+             <cwd>/work</cwd>"
+        ));
+    }
+
+    #[test]
+    fn an_empty_project_context_is_omitted() {
+        assert!(!build(&options()).contains("<project_context>"));
+    }
+
+    #[test]
     fn rules_follow_the_spec_order_for_tools() {
         let tools = vec![
             tool("write", "Create or overwrite files"),
@@ -301,12 +364,59 @@ mod tests {
         ])
         .unwrap();
 
-        let options = options_from_cli(&cli, Vec::new()).unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let options =
+            options_from_cli(&cli, Vec::new(), agent.path(), true, &mut diagnostics).unwrap();
         assert_eq!(options.preamble.as_deref(), Some("Read from a file."));
         assert_eq!(options.addendum, ["Extra.", "More."]);
+        assert!(options.project_context.is_empty());
 
         let prompt = build(&options);
         assert!(prompt.starts_with("Read from a file.\n<tools>"));
         assert!(prompt.contains("<addendum>\nExtra.\n\nMore.\n</addendum>"));
+    }
+
+    #[test]
+    fn no_context_files_disables_discovery() {
+        let agent = tempfile::tempdir().unwrap();
+        std::fs::write(agent.path().join("AGENTS.md"), "Agent rules.\n").unwrap();
+
+        let cli = Cli::try_parse_normalized_from(["picro", "-nc", "hi"]).unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let options = options_from_cli(
+            &cli,
+            Vec::new(),
+            agent.path(),
+            cli.no_context_files,
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(options.project_context.is_empty());
+        assert!(!build(&options).contains("<project_context>"));
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn context_files_are_loaded_from_the_agent_directory() {
+        let agent = tempfile::tempdir().unwrap();
+        std::fs::write(agent.path().join("AGENTS.md"), "Agent rules.\n").unwrap();
+
+        let cli = Cli::try_parse_normalized_from(["picro", "hi"]).unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let options = options_from_cli(
+            &cli,
+            Vec::new(),
+            agent.path(),
+            cli.no_context_files,
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        let path = std::fs::canonicalize(agent.path().join("AGENTS.md")).unwrap();
+        assert_eq!(options.project_context[0].path, path);
+        assert_eq!(options.project_context[0].content, "Agent rules.\n");
+        assert!(build(&options).contains("<project_context>"));
     }
 }

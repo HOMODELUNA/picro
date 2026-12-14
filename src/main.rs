@@ -3,8 +3,11 @@ use std::io::{self, Write};
 
 use clap::error::ErrorKind;
 use picro::cli::{self, Cli, RunMode, Stdio};
+use picro::config::{self, Diagnostics};
 use picro::error::AppError;
 use picro::exit;
+use picro::model::resolve;
+use picro::modes::list_models;
 
 fn main() {
     let code = run();
@@ -54,13 +57,32 @@ fn run() -> i32 {
     }
 }
 
-fn execute(_cli: &Cli, mode: RunMode) -> Result<(), AppError> {
-    match mode {
+fn execute(cli: &Cli, mode: RunMode) -> Result<(), AppError> {
+    let mut diagnostics = Diagnostics::new();
+    let result = match mode {
+        RunMode::ListModels => run_list_models(cli, &mut diagnostics),
         RunMode::Interactive => Err(AppError::runtime("interactive mode is not implemented yet")),
         RunMode::Print => Err(AppError::runtime("print mode is not implemented yet")),
         RunMode::Json => Err(AppError::runtime("json mode is not implemented yet")),
-        RunMode::ListModels => Err(AppError::runtime("model listing is not implemented yet")),
-    }
+    };
+    // Diagnostics always go to stderr so JSON-mode stdout stays clean.
+    diagnostics.emit();
+    result
+}
+
+fn run_list_models(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<(), AppError> {
+    let config = config::load(cli.agent_dir.as_deref(), diagnostics)?;
+    let models =
+        resolve::filter_candidates(&config.registry, &config.settings, cli.models.as_deref())?;
+
+    let search = cli.list_models.as_deref().unwrap_or("");
+    let json = cli.mode.as_deref() == Some("json");
+
+    let mut stdout = io::stdout().lock();
+    list_models::write(&mut stdout, &models, search, json)?;
+    stdout
+        .flush()
+        .map_err(|err| AppError::runtime(format!("cannot write model list: {err}")))
 }
 
 fn report(err: AppError) -> i32 {

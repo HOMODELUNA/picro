@@ -22,7 +22,9 @@
 
 `--models` / `enabledModels` 在 `models.json` 的结果上再做过滤，支持 glob 与 `provider/id`。过滤后为空时报配置错误。
 
-`--list-models` 输出每行 `provider/id`，可附加 `(name)`；`--mode json` 下输出 JSON 数组（picro 扩展，pi 无此格式，需在文档标注）。
+`--list-models` 输出每行 `provider/id`，可附加 `(name)`；可选参数为不区分大小写的搜索串，匹配 `provider/id`、ID 或名称。
+
+`--mode json` 下输出单行 JSON 数组（picro 扩展，pi 无此格式）。每个元素包含 `provider`、`id`、`name`、`api`、`baseUrl`、`reasoning`、`contextWindow`、`maxTokens`、`input` 和 `cost`；不输出 API key 与 headers。诊断信息只写 stderr，stdout 只有该数组。
 
 ### 6.2 模型来源与合并
 

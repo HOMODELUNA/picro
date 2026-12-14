@@ -25,6 +25,9 @@ use super::{Tool, ToolContext, ToolFuture, ToolOutput};
 /// Description advertised for the `bash` tool (spec section 8.3).
 pub const BASH_DESCRIPTION: &str = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
 
+/// Short summary advertised in the system prompt's `<tools>` section.
+pub const BASH_SUMMARY: &str = "Execute bash commands (ls, grep, find, etc.)";
+
 /// Variables this tool owns in the child environment (spec section 5.7).
 const MANAGED_ENVIRONMENT: [&str; 7] = [
     "AI_AGENT",
@@ -95,6 +98,10 @@ struct BashArguments {
 impl Tool for BashTool {
     fn name(&self) -> &str {
         "bash"
+    }
+
+    fn summary(&self) -> &str {
+        BASH_SUMMARY
     }
 
     fn description(&self) -> &str {
@@ -222,7 +229,27 @@ async fn run(context: &ToolContext, arguments: BashArguments) -> ToolOutput {
             finish_readers(readers).await;
             return ToolOutput::error(format!("Failed to wait for the command: {err}"));
         }
-        Outcome::TimedOut => (true, false),
+        Outcome::TimedOut => {
+            // The timer can win the race against a command that has just
+            // exited; re-check before reporting a timeout.
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    finish_readers(readers).await;
+                    return render(
+                        &take_output(&buffer),
+                        Some(status),
+                        false,
+                        false,
+                        arguments.timeout,
+                    );
+                }
+                Ok(None) => (true, false),
+                Err(err) => {
+                    finish_readers(readers).await;
+                    return ToolOutput::error(format!("Failed to wait for the command: {err}"));
+                }
+            }
+        }
         Outcome::Aborted => (false, true),
     };
 
@@ -266,10 +293,15 @@ async fn wait(
 }
 
 /// `SIGTERM` the process group, then `SIGKILL` it when the grace period passes.
+///
+/// The group is always swept with `SIGKILL`, even when the direct child exits
+/// within the grace period: a grandchild that ignores `SIGTERM` keeps its own
+/// process group alive after the child is gone (spec section 8.3).
 async fn terminate(child: &mut Child, pid: Option<u32>, grace: Duration) {
     signal(child, pid, Signal::Terminate);
-    if tokio::time::timeout(grace, child.wait()).await.is_err() {
-        signal(child, pid, Signal::Kill);
+    let exited = tokio::time::timeout(grace, child.wait()).await.is_ok();
+    signal(child, pid, Signal::Kill);
+    if !exited {
         let _ = child.wait().await;
     }
 }
@@ -590,6 +622,36 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_kills_a_grandchild_that_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(&dir);
+
+        // The direct child dies on `SIGTERM`, but the backgrounded subshell
+        // ignores it, so only an unconditional `SIGKILL` of the process group
+        // removes the grandchild.
+        let output = bash_with_timeout(
+            &context,
+            "(trap '' TERM; sleep 30) & echo $! > child.pid; sleep 30",
+            0.5,
+        )
+        .await;
+        assert!(output.is_error);
+        assert!(output.content.contains("timed out"), "{}", output.content);
+
+        let pid = fs::read_to_string(dir.path().join("child.pid")).unwrap();
+        let pid = pid.trim().to_string();
+        assert!(!pid.is_empty());
+
+        let check = bash(&context, &format!("kill -0 {pid}")).await;
+        assert!(
+            check.is_error,
+            "the SIGTERM-ignoring grandchild survived: {}",
+            check.content
+        );
+    }
+
     #[tokio::test]
     async fn a_cancelled_command_is_aborted() {
         let dir = tempfile::tempdir().unwrap();
@@ -784,6 +846,7 @@ mod tests {
     async fn the_declaration_matches_the_spec_schema() {
         let tool = BashTool;
         assert_eq!(tool.name(), "bash");
+        assert_eq!(tool.summary(), BASH_SUMMARY);
         assert_eq!(tool.description(), BASH_DESCRIPTION);
         let parameters = tool.parameters();
         assert_eq!(parameters["required"], json!(["command"]));

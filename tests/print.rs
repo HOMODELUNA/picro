@@ -83,7 +83,21 @@ fn agent_dir() -> TempDir {
     dir
 }
 
+/// CLI for tests that do not care about project context.
+///
+/// `--no-context-files` keeps the suite from picking up this repository's real
+/// `AGENTS.md`.
 fn cli(agent: &Path, extra: &[&str]) -> Cli {
+    cli_with(agent, extra, true)
+}
+
+/// CLI that still discovers project context files, for the tests that assert on
+/// that section.
+fn cli_with_context_files(agent: &Path, extra: &[&str]) -> Cli {
+    cli_with(agent, extra, false)
+}
+
+fn cli_with(agent: &Path, extra: &[&str], no_context_files: bool) -> Cli {
     let mut args = vec![
         "picro".to_string(),
         "--agent-dir".to_string(),
@@ -91,6 +105,9 @@ fn cli(agent: &Path, extra: &[&str]) -> Cli {
         "--model".to_string(),
         "faux-1".to_string(),
     ];
+    if no_context_files {
+        args.push("--no-context-files".to_string());
+    }
     args.extend(extra.iter().map(|value| value.to_string()));
     Cli::try_parse_normalized_from(args).expect("arguments should parse")
 }
@@ -205,10 +222,19 @@ fn a_text_turn_writes_only_the_assistant_text() {
     assert_eq!(user_messages(request), ["hi"]);
 
     let system = system_message(request);
-    assert!(system.contains("<tools>\n- read: Read the contents of a file."));
-    assert!(system.contains("- bash: Execute a bash command"));
-    assert!(system.contains("- edit: Edit a single file"));
-    assert!(system.contains("- write: Write content to a file."));
+    assert!(system.contains("<tools>\n- read: Read file contents"));
+    assert!(system.contains("- bash: Execute bash commands (ls, grep, find, etc.)"));
+    assert!(system.contains(
+        "- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call"
+    ));
+    assert!(system.contains("- write: Create or overwrite files"));
+    // Declarations keep the long description; the prompt uses the summary.
+    assert!(
+        request.tools[0]
+            .description
+            .starts_with("Read the contents of a file.")
+    );
+    assert!(!system.contains("Read the contents of a file."));
     assert!(system.contains("\n\nAdditional tools may be available.\n</tools>"));
     assert!(system.contains("<rules>\n- Use bash for file operations like ls, rg, find\n"));
     assert!(system.contains("- Be concise in your responses\n"));
@@ -324,10 +350,12 @@ fn a_read_tool_call_is_executed_and_the_loop_continues() {
             tool_call_id,
             name,
             content,
+            is_error,
         } => {
             assert_eq!(tool_call_id, "call-1");
             assert_eq!(name, "read");
             assert_eq!(content, "alpha\nbeta");
+            assert!(!is_error);
         }
         other => panic!("expected a tool result, got {other:?}"),
     }
@@ -356,7 +384,12 @@ fn read_failures_are_results_not_process_failures() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     match &requests[1].messages[3] {
-        Message::ToolResult { content, .. } => assert!(content.contains("File not found")),
+        Message::ToolResult {
+            content, is_error, ..
+        } => {
+            assert!(content.contains("File not found"));
+            assert!(is_error);
+        }
         other => panic!("expected a tool result, got {other:?}"),
     }
 }
@@ -458,7 +491,7 @@ fn tool_selection_reaches_the_request_and_the_prompt() {
         ["read"]
     );
     let system = system_message(request);
-    assert!(system.contains("<tools>\n- read: Read the contents of a file."));
+    assert!(system.contains("<tools>\n- read: Read file contents"));
     assert!(!system.contains("- bash:"));
     assert!(!system.contains("- edit:"));
     assert!(!system.contains("- write:"));
@@ -615,7 +648,7 @@ fn prompt_flags_replace_and_extend_the_system_prompt() {
 fn agent_context_reaches_the_system_prompt() {
     let agent = agent_dir();
     std::fs::write(agent.path().join("AGENTS.md"), "Agent rules.\n").unwrap();
-    let cli = cli(agent.path(), &["hi"]);
+    let cli = cli_with_context_files(agent.path(), &["hi"]);
     let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
 
     let (result, _) = run(&cli, None, &provider);
@@ -639,7 +672,7 @@ fn agent_context_reaches_the_system_prompt() {
 fn no_context_files_removes_the_project_context_section() {
     let agent = agent_dir();
     std::fs::write(agent.path().join("AGENTS.md"), "Agent rules.\n").unwrap();
-    let cli = cli(agent.path(), &["-nc", "hi"]);
+    let cli = cli_with_context_files(agent.path(), &["-nc", "hi"]);
     let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
 
     let (result, _) = run(&cli, None, &provider);

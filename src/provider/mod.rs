@@ -155,6 +155,9 @@ pub enum Message {
         tool_call_id: String,
         name: String,
         content: String,
+        /// Whether the tool reported a failure (spec sections 7.1 and 10.4).
+        /// The OpenAI wire format does not carry this field.
+        is_error: bool,
     },
 }
 
@@ -171,6 +174,10 @@ pub struct ToolCall {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDeclaration {
     pub name: String,
+    /// Short summary for the system prompt's `<tools>` section; not sent to
+    /// providers.
+    pub summary: String,
+    /// Long description sent in the provider's tool declaration.
     pub description: String,
     pub parameters: Value,
 }

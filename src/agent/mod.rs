@@ -201,6 +201,7 @@ pub async fn run(
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
                 content: output.content,
+                is_error: output.is_error,
             });
         }
     }
@@ -306,8 +307,12 @@ mod tests {
             "fake"
         }
 
-        fn description(&self) -> &str {
+        fn summary(&self) -> &str {
             "A fake tool"
+        }
+
+        fn description(&self) -> &str {
+            "A fake tool declaration"
         }
 
         fn parameters(&self) -> Value {
@@ -318,6 +323,9 @@ mod tests {
             Box::pin(async move {
                 let delay = arguments["delay"].as_u64().unwrap_or(0);
                 tokio::time::sleep(Duration::from_millis(delay)).await;
+                if arguments["fail"].as_bool().unwrap_or(false) {
+                    return ToolOutput::error(arguments["value"].as_str().unwrap_or_default());
+                }
                 ToolOutput::success(arguments["value"].as_str().unwrap_or_default())
             })
         }
@@ -545,16 +553,45 @@ mod tests {
                 tool_call_id,
                 name,
                 content,
+                is_error,
             } => {
                 assert_eq!(tool_call_id, "call-a");
                 assert_eq!(name, "fake");
                 assert_eq!(content, "first");
+                assert!(!is_error);
             }
             other => panic!("expected a tool result, got {other:?}"),
         }
 
         match &requests[1].messages[3] {
             Message::ToolResult { content, .. } => assert_eq!(content, "second"),
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_tool_outputs_are_marked_as_errors() {
+        let tools = ToolSet::new(vec![std::sync::Arc::new(FakeTool)]);
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                tool_call("call-a", "fake", json!({ "value": "boom", "fail": true })),
+                done(StopReason::ToolUse, 0),
+            ],
+            vec![text("done"), done(StopReason::Stop, 0)],
+        ]);
+
+        run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
+            .await
+            .unwrap();
+
+        let requests = provider.requests();
+        match &requests[1].messages[2] {
+            Message::ToolResult {
+                content, is_error, ..
+            } => {
+                assert_eq!(content, "boom");
+                assert!(*is_error);
+            }
             other => panic!("expected a tool result, got {other:?}"),
         }
     }

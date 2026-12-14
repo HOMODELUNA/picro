@@ -193,7 +193,7 @@ fn print_mode_streams_the_final_text() {
 
     picro()
         .env("PI_CODING_AGENT_DIR", agent.path())
-        .args(["-p", "--model", "faux-1", "hi"])
+        .args(["-p", "--model", "faux-1", "--no-context-files", "hi"])
         .assert()
         .success()
         .stdout("Hello, world\n")
@@ -207,7 +207,7 @@ fn print_mode_reports_truncation_but_keeps_the_text() {
 
     picro()
         .env("PI_CODING_AGENT_DIR", agent.path())
-        .args(["-p", "--model", "faux-1", "hi"])
+        .args(["-p", "--model", "faux-1", "--no-context-files", "hi"])
         .assert()
         .code(1)
         .stdout("cut short\n")

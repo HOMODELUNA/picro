@@ -18,6 +18,9 @@ use super::{Tool, ToolContext, ToolFuture, ToolOutput};
 /// Description advertised for the `read` tool (spec section 8.2).
 pub const READ_DESCRIPTION: &str = "Read the contents of a file. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 
+/// Short summary advertised in the system prompt's `<tools>` section.
+pub const READ_SUMMARY: &str = "Read file contents";
+
 /// Image extensions rejected by v1.
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"];
 
@@ -37,6 +40,10 @@ struct ReadArguments {
 impl Tool for ReadTool {
     fn name(&self) -> &str {
         "read"
+    }
+
+    fn summary(&self) -> &str {
+        READ_SUMMARY
     }
 
     fn description(&self) -> &str {
@@ -129,9 +136,12 @@ fn read_file(context: &ToolContext, arguments: ReadArguments) -> ToolOutput {
 fn render(text: &str, path: &Path, offset: Option<u64>, limit: Option<u64>) -> ToolOutput {
     let lines = split_lines(text);
     let total = lines.len();
+    // An offset is only an error when the caller asked for one: reading an
+    // empty file without `offset` succeeds with empty text (spec section 8.2).
+    let explicit_offset = offset.is_some();
     let offset = offset.unwrap_or(1).max(1) as usize;
 
-    if offset > total.max(1) {
+    if explicit_offset && offset > total {
         return ToolOutput::error(format!(
             "Offset {offset} is beyond end of file ({total} lines total)"
         ));
@@ -279,6 +289,19 @@ mod tests {
         assert_eq!(
             output.content,
             "Offset 9 is beyond end of file (3 lines total)"
+        );
+    }
+
+    #[test]
+    fn an_explicit_offset_on_an_empty_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+
+        let output = read_with(&dir, "empty.txt", 1, 1);
+        assert!(output.is_error);
+        assert_eq!(
+            output.content,
+            "Offset 1 is beyond end of file (0 lines total)"
         );
     }
 

@@ -11,6 +11,12 @@ use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, ToolFuture, ToolOutput};
 
+/// Short summary advertised in the system prompt's `<tools>` section.
+pub const EDIT_SUMMARY: &str = "Make precise file edits with exact text replacement, including multiple disjoint edits in one call";
+
+/// Short summary advertised in the system prompt's `<tools>` section.
+pub const WRITE_SUMMARY: &str = "Create or overwrite files";
+
 /// Description advertised for the `edit` tool.
 pub const EDIT_DESCRIPTION: &str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.";
 
@@ -21,6 +27,7 @@ pub const WRITE_DESCRIPTION: &str = "Write content to a file. Creates the file i
 pub fn edit() -> Arc<dyn Tool> {
     Arc::new(Unimplemented::new(
         "edit",
+        EDIT_SUMMARY,
         EDIT_DESCRIPTION,
         edit_parameters(),
     ))
@@ -30,6 +37,7 @@ pub fn edit() -> Arc<dyn Tool> {
 pub fn write() -> Arc<dyn Tool> {
     Arc::new(Unimplemented::new(
         "write",
+        WRITE_SUMMARY,
         WRITE_DESCRIPTION,
         write_parameters(),
     ))
@@ -86,14 +94,21 @@ pub fn write_parameters() -> Value {
 /// Placeholder tool: declared, selectable, and always an error when called.
 struct Unimplemented {
     name: &'static str,
+    summary: &'static str,
     description: &'static str,
     parameters: Value,
 }
 
 impl Unimplemented {
-    fn new(name: &'static str, description: &'static str, parameters: Value) -> Self {
+    fn new(
+        name: &'static str,
+        summary: &'static str,
+        description: &'static str,
+        parameters: Value,
+    ) -> Self {
         Self {
             name,
+            summary,
             description,
             parameters,
         }
@@ -103,6 +118,10 @@ impl Unimplemented {
 impl Tool for Unimplemented {
     fn name(&self) -> &str {
         self.name
+    }
+
+    fn summary(&self) -> &str {
+        self.summary
     }
 
     fn description(&self) -> &str {

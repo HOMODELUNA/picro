@@ -141,11 +141,12 @@ fn tagged(name: &str, body: &str) -> String {
     format!("<{name}>\n{body}\n</{name}>")
 }
 
-/// Render the `<tools>` section body.
+/// Render the `<tools>` section body with each tool's short summary (spec
+/// section 9.3); the long declaration description is provider-only.
 pub fn render_tools(tools: &[ToolDeclaration]) -> String {
     let mut lines = tools
         .iter()
-        .map(|tool| format!("- {}: {}", tool.name, tool.description))
+        .map(|tool| format!("- {}: {}", tool.name, tool.summary))
         .collect::<Vec<_>>();
     if lines.is_empty() {
         lines.push("(none)".to_string());
@@ -209,9 +210,10 @@ mod tests {
         }
     }
 
-    fn tool(name: &str, description: &str) -> ToolDeclaration {
+    fn tool(name: &str, summary: &str, description: &str) -> ToolDeclaration {
         ToolDeclaration {
             name: name.to_string(),
+            summary: summary.to_string(),
             description: description.to_string(),
             parameters: serde_json::json!({ "type": "object" }),
         }
@@ -309,6 +311,30 @@ mod tests {
     }
 
     #[test]
+    fn the_tools_section_uses_summaries_not_declarations() {
+        let tools = vec![
+            tool(
+                "read",
+                "Read file contents",
+                "Read the contents of a file. For text files, output is truncated...",
+            ),
+            tool(
+                "write",
+                "Create or overwrite files",
+                "Write content to a file.",
+            ),
+        ];
+        assert_eq!(
+            render_tools(&tools),
+            "- read: Read file contents\n\
+             - write: Create or overwrite files\n\
+             \n\
+             Additional tools may be available."
+        );
+        assert!(!render_tools(&tools).contains("truncated"));
+    }
+
+    #[test]
     fn an_empty_project_context_is_omitted() {
         assert!(!build(&options()).contains("<project_context>"));
     }
@@ -316,10 +342,14 @@ mod tests {
     #[test]
     fn rules_follow_the_spec_order_for_tools() {
         let tools = vec![
-            tool("write", "Create or overwrite files"),
-            tool("edit", "Make precise file edits"),
-            tool("bash", "Execute bash commands"),
-            tool("read", "Read file contents"),
+            tool(
+                "write",
+                "Create or overwrite files",
+                "Write content to a file.",
+            ),
+            tool("edit", "Make precise file edits", "Edit a single file."),
+            tool("bash", "Execute bash commands", "Execute a bash command."),
+            tool("read", "Read file contents", "Read the contents of a file."),
         ];
         assert_eq!(
             render_rules(&tools),

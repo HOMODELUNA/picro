@@ -103,17 +103,17 @@ pub async fn run(
 /// Merge piped stdin, the first positional, and the remaining positionals per
 /// spec section 4.7.
 ///
-/// The first user message is `stdin` + the first positional, separated by a
-/// blank line; every later positional becomes its own user message.
+/// Piped stdin is used verbatim, including trailing whitespace, because the spec
+/// sends "all of stdin". Whitespace-only stdin counts as no stdin. The first
+/// user message is stdin followed directly by the first positional, with no
+/// inserted separator, and every later positional becomes its own user message.
 pub fn collect_messages(stdin: Option<&str>, messages: &[String]) -> Result<Vec<String>, AppError> {
-    let stdin = stdin
-        .map(str::trim_end)
-        .filter(|text| !text.trim().is_empty());
+    let stdin = stdin.filter(|text| !text.trim().is_empty());
 
     let mut result = Vec::new();
     let mut rest = messages.iter();
     match (stdin, rest.next()) {
-        (Some(stdin), Some(first)) => result.push(format!("{stdin}\n\n{first}")),
+        (Some(stdin), Some(first)) => result.push(format!("{stdin}{first}")),
         (Some(stdin), None) => result.push(stdin.to_string()),
         (None, Some(first)) => result.push(first.clone()),
         (None, None) => {}
@@ -192,7 +192,16 @@ mod tests {
         let messages = vec!["first".to_string(), "second".to_string()];
         assert_eq!(
             collect_messages(Some("piped\n"), &messages).unwrap(),
-            ["piped\n\nfirst", "second"]
+            ["piped\nfirst", "second"]
+        );
+    }
+
+    #[test]
+    fn stdin_without_trailing_newline_is_concatenated_directly() {
+        let messages = vec!["first".to_string()];
+        assert_eq!(
+            collect_messages(Some("piped"), &messages).unwrap(),
+            ["pipedfirst"]
         );
     }
 
@@ -209,7 +218,7 @@ mod tests {
     fn stdin_alone_is_one_message() {
         assert_eq!(
             collect_messages(Some("  piped  \n"), &[]).unwrap(),
-            ["  piped"]
+            ["  piped  \n"]
         );
         assert_eq!(collect_messages(Some("only"), &[]).unwrap(), ["only"]);
     }

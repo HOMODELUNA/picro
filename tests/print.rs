@@ -296,7 +296,7 @@ fn stdin_then_the_first_message_then_later_messages() {
     let requests = provider.requests();
     assert_eq!(
         user_messages(&requests[0]),
-        ["from stdin\n\nfirst", "second", "third"]
+        ["from stdin\nfirst", "second", "third"]
     );
 }
 

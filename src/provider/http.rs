@@ -17,7 +17,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use crate::error::AppError;
 use crate::provider::openai::{self, StreamMapper};
 use crate::provider::sse::SseDecoder;
-use crate::provider::{ChatRequest, EventStream, StreamEvent};
+use crate::provider::{ChatRequest, EventStream, Provider, StreamEvent};
 
 /// Provider error bodies are truncated to this many bytes.
 pub const MAX_ERROR_BODY: usize = 4 * 1024;
@@ -31,6 +31,17 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, String>> + Send + 's
 #[derive(Debug, Clone)]
 pub struct HttpProvider {
     client: reqwest::Client,
+}
+
+impl Provider for HttpProvider {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<EventStream, AppError>> + Send + 'a>,
+    > {
+        Box::pin(HttpProvider::stream(self, request))
+    }
 }
 
 impl Default for HttpProvider {

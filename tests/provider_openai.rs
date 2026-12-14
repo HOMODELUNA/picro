@@ -356,6 +356,7 @@ async fn sends_the_documented_request_shape() {
         BTreeMap::from([("X-Extra".to_string(), "from-models-json".to_string())]);
     request.tools = vec![ToolDeclaration {
         name: "read".to_string(),
+        summary: "Read file contents".to_string(),
         description: "Read a file".to_string(),
         parameters: json!({ "type": "object", "properties": {} }),
     }];

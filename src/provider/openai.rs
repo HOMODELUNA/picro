@@ -152,10 +152,12 @@ fn message_json(message: &Message, compat: &Compat) -> Value {
             }
             Value::Object(object)
         }
+        // `is_error` is internal state; the wire format has no such field.
         Message::ToolResult {
             tool_call_id,
             name,
             content,
+            ..
         } => {
             let mut object = Map::new();
             object.insert("role".to_string(), json!("tool"));
@@ -747,6 +749,7 @@ mod tests {
         let mut request = sample_request(model);
         request.tools = vec![ToolDeclaration {
             name: "read".to_string(),
+            summary: "Read file contents".to_string(),
             description: "Read a file".to_string(),
             parameters: json!({ "type": "object" }),
         }];
@@ -783,6 +786,7 @@ mod tests {
                 tool_call_id: "call_1".to_string(),
                 name: "read".to_string(),
                 content: "contents".to_string(),
+                is_error: true,
             },
         ];
         let body = request_body(&request);
@@ -800,7 +804,8 @@ mod tests {
         );
         assert_eq!(
             body["messages"][1],
-            json!({ "role": "tool", "tool_call_id": "call_1", "content": "contents" })
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "contents" }),
+            "is_error is internal and never sent on the wire"
         );
 
         let mut model = sample_model();
@@ -819,11 +824,13 @@ mod tests {
                 tool_call_id: "call_1".to_string(),
                 name: "read".to_string(),
                 content: "contents".to_string(),
+                is_error: false,
             },
         ];
         let body = request_body(&request);
         assert_eq!(body["messages"][0]["content"], json!(""));
         assert_eq!(body["messages"][1]["name"], json!("read"));
+        assert!(body["messages"][1].get("is_error").is_none());
     }
 
     #[test]

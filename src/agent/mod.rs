@@ -1,0 +1,656 @@
+//! The agent turn loop over the provider seam (spec section 7.1).
+//!
+//! [`run_turn`] consumes one provider stream into an extensible
+//! [`AssistantResult`]. [`run`] drives the `toolUse` loop: every round appends
+//! the assistant message and one tool result per call (in call order), then
+//! requests the next round until the provider stops asking for tools. No
+//! session entries are written and usage is accumulated over the main requests
+//! only.
+
+use std::collections::BTreeMap;
+
+use futures::StreamExt;
+
+use crate::error::AppError;
+use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall, Usage};
+use crate::tools::{ToolContext, ToolSet};
+
+/// Maximum number of tool rounds before the loop reports a stuck provider.
+///
+/// The spec requires an explicit error when a provider keeps asking for tools
+/// forever; the value is generous for real work and small enough to bound cost.
+pub const MAX_TOOL_ROUNDS: usize = 32;
+
+/// The assistant message produced by one turn.
+///
+/// Fields are kept separate (rather than collapsed into one string) so that
+/// usage accounting, session persistence, and tool handling can build on the
+/// same type without reshaping the stream consumer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AssistantResult {
+    /// Concatenated text blocks, in stream index order.
+    pub text: String,
+    /// Concatenated thinking blocks, in stream index order.
+    pub thinking: String,
+    /// Completed tool calls, in the order the provider emitted them.
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Usage,
+    pub stop_reason: Option<StopReason>,
+    /// Provider-reported failure, kept on the message per spec section 13.1.
+    pub error_message: Option<String>,
+}
+
+impl AssistantResult {
+    /// Whether the turn failed at the provider.
+    pub fn is_error(&self) -> bool {
+        self.error_message.is_some() || self.stop_reason == Some(StopReason::Error)
+    }
+}
+
+/// Estimate tokens for context accounting, not billing (spec section 7.3).
+///
+/// `tokens(message) = ceil(chars / 4)`.
+pub fn estimate_tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+/// Consume one provider stream into an [`AssistantResult`].
+///
+/// A provider-level failure is reported through `error_message` so the caller
+/// can apply the spec's output rules. A stream that ends without `Done`/`Error`
+/// is an [`AppError`]. Tool calls are collected but not executed here; that is
+/// [`run`]'s job.
+pub async fn run_turn(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+) -> Result<AssistantResult, AppError> {
+    let mut stream = provider.stream(request).await?;
+
+    let mut text_blocks: BTreeMap<usize, String> = BTreeMap::new();
+    let mut thinking_blocks: BTreeMap<usize, String> = BTreeMap::new();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut usage = Usage::default();
+    let mut stop_reason = None;
+    let mut error_message = None;
+    let mut finished = false;
+
+    while let Some(event) = stream.next().await {
+        match event {
+            StreamEvent::Start => {}
+            StreamEvent::TextDelta { index, delta } => {
+                text_blocks.entry(index).or_default().push_str(&delta);
+            }
+            StreamEvent::TextEnd { index, text } => {
+                // The end event carries the authoritative block text.
+                text_blocks.insert(index, text);
+            }
+            StreamEvent::ThinkingDelta { index, delta } => {
+                thinking_blocks.entry(index).or_default().push_str(&delta);
+            }
+            StreamEvent::ThinkingEnd {
+                index, thinking, ..
+            } => {
+                thinking_blocks.insert(index, thinking);
+            }
+            StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallDelta { .. } => {}
+            StreamEvent::ToolCallEnd {
+                id,
+                name,
+                arguments,
+                ..
+            } => {
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+            StreamEvent::Done {
+                stop_reason: reason,
+                usage: turn_usage,
+                ..
+            } => {
+                stop_reason = Some(reason);
+                usage = turn_usage;
+                finished = true;
+                break;
+            }
+            StreamEvent::Error { message, .. } => {
+                error_message = Some(message);
+                finished = true;
+                break;
+            }
+        }
+    }
+
+    if !finished {
+        return Err(AppError::runtime(
+            "provider stream ended without a Done or Error event",
+        ));
+    }
+
+    let text = text_blocks.into_values().collect();
+    let thinking = thinking_blocks.into_values().collect();
+
+    if error_message.is_none() && stop_reason == Some(StopReason::Error) {
+        error_message = Some("provider reported an error".to_string());
+    }
+
+    Ok(AssistantResult {
+        text,
+        thinking,
+        tool_calls,
+        usage,
+        stop_reason,
+        error_message,
+    })
+}
+
+/// Run one agent turn, executing tool calls until the provider stops asking.
+///
+/// Each round sends the system prompt, the conversation so far, and the tool
+/// declarations. When the provider stops with `toolUse`, the assistant message
+/// is appended, every call is executed in parallel, and the results are
+/// appended in the original call order before the next request. Tool failures
+/// are results, not errors: the model decides what to do next.
+///
+/// The returned [`AssistantResult`] is the last round's message with `usage`
+/// accumulated over every main request in the turn.
+pub async fn run(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+    tools: &ToolSet,
+    context: &ToolContext,
+) -> Result<AssistantResult, AppError> {
+    let mut messages = request.messages.clone();
+    let mut usage = Usage::default();
+
+    for round in 0..=MAX_TOOL_ROUNDS {
+        let round_request = ChatRequest {
+            messages: messages.clone(),
+            ..request.clone()
+        };
+        let mut result = run_turn(provider, &round_request).await?;
+        usage = add_usage(usage, result.usage);
+        result.usage = usage;
+
+        if result.is_error() || result.stop_reason != Some(StopReason::ToolUse) {
+            return Ok(result);
+        }
+
+        if result.tool_calls.is_empty() {
+            return Err(AppError::runtime(
+                "provider reported stopReason toolUse without any tool calls",
+            ));
+        }
+
+        if round == MAX_TOOL_ROUNDS {
+            return Err(AppError::runtime(format!(
+                "tool loop did not finish after {MAX_TOOL_ROUNDS} rounds"
+            )));
+        }
+
+        messages.push(Message::Assistant {
+            content: (!result.text.is_empty()).then(|| result.text.clone()),
+            tool_calls: result.tool_calls.clone(),
+        });
+
+        let outputs = tools.execute(context, &result.tool_calls).await;
+        for (call, output) in result.tool_calls.iter().zip(outputs) {
+            messages.push(Message::ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: output.content,
+                is_error: output.is_error,
+            });
+        }
+    }
+
+    unreachable!("the loop returns on or before the last permitted round")
+}
+
+/// Sum two usage records.
+fn add_usage(total: Usage, turn: Usage) -> Usage {
+    Usage {
+        input: total.input + turn.input,
+        output: total.output + turn.output,
+        cache_read: total.cache_read + turn.cache_read,
+        cache_write: total.cache_write + turn.cache_write,
+        total_tokens: total.total_tokens + turn.total_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::config::auth::Credentials;
+    use crate::model::{Api, Compat, Cost, Model, ThinkingLevel};
+    use crate::provider::{EventStream, ToolDeclaration};
+    use crate::tools::{Tool, ToolFuture, ToolOutput};
+
+    #[derive(Default)]
+    struct FauxProvider {
+        events: Mutex<Vec<StreamEvent>>,
+    }
+
+    impl FauxProvider {
+        fn new(events: Vec<StreamEvent>) -> Self {
+            Self {
+                events: Mutex::new(events),
+            }
+        }
+    }
+
+    impl Provider for FauxProvider {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<EventStream, AppError>> + Send + 'a>> {
+            let events = self.events.lock().unwrap().clone();
+            Box::pin(async move { Ok(Box::pin(futures::stream::iter(events)) as EventStream) })
+        }
+    }
+
+    /// Provider returning a different script per request, repeating the last.
+    #[derive(Default)]
+    struct ScriptedProvider {
+        scripts: Mutex<Vec<Vec<StreamEvent>>>,
+        requests: Mutex<Vec<ChatRequest>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                scripts: Mutex::new(scripts),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<ChatRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Provider for ScriptedProvider {
+        fn stream<'a>(
+            &'a self,
+            request: &'a ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<EventStream, AppError>> + Send + 'a>> {
+            let index = {
+                let mut requests = self.requests.lock().unwrap();
+                let index = requests.len();
+                requests.push(request.clone());
+                index
+            };
+            let scripts = self.scripts.lock().unwrap();
+            let events = scripts
+                .get(index)
+                .or_else(|| scripts.last())
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(async move { Ok(Box::pin(futures::stream::iter(events)) as EventStream) })
+        }
+    }
+
+    /// Tool that echoes `value` after sleeping `delay` milliseconds.
+    struct FakeTool;
+
+    impl Tool for FakeTool {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        fn summary(&self) -> &str {
+            "A fake tool"
+        }
+
+        fn description(&self) -> &str {
+            "A fake tool declaration"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        fn execute<'a>(&'a self, _context: ToolContext, arguments: Value) -> ToolFuture<'a> {
+            Box::pin(async move {
+                let delay = arguments["delay"].as_u64().unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                if arguments["fail"].as_bool().unwrap_or(false) {
+                    return ToolOutput::error(arguments["value"].as_str().unwrap_or_default());
+                }
+                ToolOutput::success(arguments["value"].as_str().unwrap_or_default())
+            })
+        }
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest {
+            model: Model {
+                provider: "faux".to_string(),
+                id: "faux".to_string(),
+                name: "faux".to_string(),
+                api: Api::OpenAiCompletions,
+                base_url: "http://127.0.0.1:1/v1".to_string(),
+                api_key: None,
+                headers: Default::default(),
+                auth_header: None,
+                reasoning: false,
+                thinking_level_map: Default::default(),
+                input: vec!["text".to_string()],
+                cost: Cost::default(),
+                context_window: 1_000,
+                max_tokens: 100,
+                compat: Compat::default(),
+                sampling_params: None,
+                sampling_params_by_thinking_level: None,
+            },
+            credentials: Credentials::default(),
+            messages: vec![Message::User {
+                content: "hi".to_string(),
+            }],
+            tools: Vec::new(),
+            thinking: ThinkingLevel::Off,
+        }
+    }
+
+    fn done(stop_reason: StopReason, input: u64) -> StreamEvent {
+        StreamEvent::Done {
+            stop_reason,
+            usage: Usage {
+                input,
+                ..Usage::default()
+            },
+            response_model: None,
+        }
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: Value) -> StreamEvent {
+        StreamEvent::ToolCallEnd {
+            index: 0,
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    fn text(text: &str) -> StreamEvent {
+        StreamEvent::TextEnd {
+            index: 0,
+            text: text.to_string(),
+        }
+    }
+
+    async fn turn(events: Vec<StreamEvent>) -> Result<AssistantResult, AppError> {
+        run_turn(&FauxProvider::new(events), &request()).await
+    }
+
+    fn declarations(tools: &ToolSet) -> Vec<ToolDeclaration> {
+        tools.declarations()
+    }
+
+    #[tokio::test]
+    async fn collects_text_usage_and_stop_reason() {
+        let result = turn(vec![
+            StreamEvent::Start,
+            StreamEvent::TextDelta {
+                index: 0,
+                delta: "hel".to_string(),
+            },
+            StreamEvent::TextDelta {
+                index: 0,
+                delta: "lo".to_string(),
+            },
+            StreamEvent::TextEnd {
+                index: 0,
+                text: "hello".to_string(),
+            },
+            StreamEvent::Done {
+                stop_reason: StopReason::Stop,
+                usage: Usage {
+                    input: 3,
+                    output: 2,
+                    total_tokens: 5,
+                    ..Usage::default()
+                },
+                response_model: None,
+            },
+        ])
+        .await
+        .unwrap();
+
+        assert_eq!(result.text, "hello");
+        assert_eq!(result.stop_reason, Some(StopReason::Stop));
+        assert_eq!(result.usage.input, 3);
+        assert_eq!(result.usage.output, 2);
+        assert!(!result.is_error());
+    }
+
+    #[test]
+    fn token_estimates_round_up_by_character_count() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abc"), 1);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens("你好吗"), 1);
+    }
+
+    #[test]
+    fn text_and_thinking_blocks_are_kept_apart() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime
+            .block_on(turn(vec![
+                StreamEvent::ThinkingDelta {
+                    index: 0,
+                    delta: "why".to_string(),
+                },
+                StreamEvent::ThinkingEnd {
+                    index: 0,
+                    thinking: "why".to_string(),
+                    signature: None,
+                },
+                StreamEvent::TextEnd {
+                    index: 1,
+                    text: "answer".to_string(),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::Stop,
+                    usage: Usage::default(),
+                    response_model: None,
+                },
+            ]))
+            .unwrap();
+
+        assert_eq!(result.thinking, "why");
+        assert_eq!(result.text, "answer");
+    }
+
+    #[tokio::test]
+    async fn provider_errors_are_reported_on_the_result() {
+        let result = turn(vec![StreamEvent::Error {
+            message: "boom".to_string(),
+            retryable: false,
+        }])
+        .await
+        .unwrap();
+
+        assert_eq!(result.error_message.as_deref(), Some("boom"));
+        assert!(result.is_error());
+    }
+
+    #[tokio::test]
+    async fn tool_calls_are_collected_by_run_turn() {
+        let result = turn(vec![
+            tool_call("call-1", "read", json!({ "path": "a.txt" })),
+            done(StopReason::ToolUse, 0),
+        ])
+        .await
+        .unwrap();
+
+        assert_eq!(result.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "read");
+    }
+
+    #[tokio::test]
+    async fn run_executes_tools_in_parallel_but_reports_in_call_order() {
+        let tools = ToolSet::new(vec![std::sync::Arc::new(FakeTool)]);
+        let context = ToolContext::new("/tmp");
+
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                // The first call sleeps longer, so completion order is reversed.
+                tool_call("call-a", "fake", json!({ "value": "first", "delay": 40 })),
+                tool_call("call-b", "fake", json!({ "value": "second" })),
+                done(StopReason::ToolUse, 5),
+            ],
+            vec![text("done"), done(StopReason::Stop, 7)],
+        ]);
+
+        let mut request = request();
+        request.tools = declarations(&tools);
+        let result = run(&provider, &request, &tools, &context).await.unwrap();
+
+        assert_eq!(result.text, "done");
+        assert_eq!(result.stop_reason, Some(StopReason::Stop));
+        // Usage accumulates over the main requests only.
+        assert_eq!(result.usage.input, 12);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].tools.len(), 1);
+        assert_eq!(requests[1].messages.len(), 4);
+
+        match &requests[1].messages[1] {
+            Message::Assistant {
+                content,
+                tool_calls,
+            } => {
+                assert!(content.is_none());
+                assert_eq!(
+                    tool_calls
+                        .iter()
+                        .map(|call| call.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["call-a", "call-b"]
+                );
+            }
+            other => panic!("expected an assistant message, got {other:?}"),
+        }
+
+        match &requests[1].messages[2] {
+            Message::ToolResult {
+                tool_call_id,
+                name,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_call_id, "call-a");
+                assert_eq!(name, "fake");
+                assert_eq!(content, "first");
+                assert!(!is_error);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+
+        match &requests[1].messages[3] {
+            Message::ToolResult { content, .. } => assert_eq!(content, "second"),
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_tool_outputs_are_marked_as_errors() {
+        let tools = ToolSet::new(vec![std::sync::Arc::new(FakeTool)]);
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                tool_call("call-a", "fake", json!({ "value": "boom", "fail": true })),
+                done(StopReason::ToolUse, 0),
+            ],
+            vec![text("done"), done(StopReason::Stop, 0)],
+        ]);
+
+        run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
+            .await
+            .unwrap();
+
+        let requests = provider.requests();
+        match &requests[1].messages[2] {
+            Message::ToolResult {
+                content, is_error, ..
+            } => {
+                assert_eq!(content, "boom");
+                assert!(*is_error);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_use_without_calls_is_an_error() {
+        let tools = ToolSet::default();
+        let provider = ScriptedProvider::new(vec![vec![done(StopReason::ToolUse, 0)]]);
+        let err = run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("without any tool calls"));
+    }
+
+    #[tokio::test]
+    async fn a_provider_stuck_on_tools_hits_the_round_limit() {
+        let tools = ToolSet::new(vec![std::sync::Arc::new(FakeTool)]);
+        let provider = ScriptedProvider::new(vec![vec![
+            tool_call("call-a", "fake", json!({ "value": "again" })),
+            done(StopReason::ToolUse, 0),
+        ]]);
+
+        let err = run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("tool loop did not finish"));
+        assert_eq!(provider.requests().len(), MAX_TOOL_ROUNDS + 1);
+    }
+
+    #[tokio::test]
+    async fn provider_errors_end_the_loop_without_a_second_request() {
+        let tools = ToolSet::default();
+        let provider = ScriptedProvider::new(vec![vec![StreamEvent::Error {
+            message: "boom".to_string(),
+            retryable: false,
+        }]]);
+
+        let result = run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
+            .await
+            .unwrap();
+
+        assert!(result.is_error());
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_a_terminal_event_is_an_error() {
+        let err = turn(vec![StreamEvent::TextDelta {
+            index: 0,
+            delta: "partial".to_string(),
+        }])
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("without a Done or Error event"));
+    }
+}

@@ -17,7 +17,7 @@ use crate::exit;
 use crate::model::resolve::{self, Selection};
 use crate::prompt;
 use crate::provider::{ChatRequest, HttpProvider, Message, Provider, StopReason};
-use crate::tools::{self, ToolContext, ToolSet};
+use crate::tools::{self, ShellSettings, ToolContext, ToolSet};
 
 /// Read stdin when it is redirected, otherwise report no piped input.
 pub fn read_stdin() -> Result<Option<String>, AppError> {
@@ -81,7 +81,16 @@ pub async fn run(
     let tool_set = ToolSet::from_selection(&tool_selection)?;
     let declarations = tool_set.declarations();
     let prompt_options = prompt::options_from_cli(cli, declarations.clone())?;
-    let tool_context = ToolContext::new(prompt_options.cwd.clone());
+    let tool_context = ToolContext::new(prompt_options.cwd.clone())
+        .with_model(
+            selected.model.provider.clone(),
+            selected.model.id.clone(),
+            selected.thinking,
+        )
+        .with_shell(ShellSettings::new(
+            config.settings.shell_path.clone(),
+            config.settings.shell_command_prefix.clone(),
+        ));
 
     let mut provider_messages = Vec::with_capacity(messages.len() + 1);
     provider_messages.push(Message::System {

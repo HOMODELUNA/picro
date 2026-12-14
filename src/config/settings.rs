@@ -24,6 +24,11 @@ pub struct Settings {
     pub model_thinking_levels: BTreeMap<String, Option<ThinkingLevel>>,
     pub enabled_models: Vec<String>,
     pub default_tools: Option<Vec<String>>,
+    /// Shell used by the `bash` tool; falls back to `$SHELL`, `/bin/bash`, then
+    /// `/bin/sh` when unset (spec sections 5.3 and 8.3).
+    pub shell_path: Option<String>,
+    /// Prepended to every `bash` command, separated by a newline.
+    pub shell_command_prefix: Option<String>,
 }
 
 /// Top-level keys recognized by v1.
@@ -77,6 +82,8 @@ struct RawSettings {
     model_thinking_levels: Option<BTreeMap<String, Option<String>>>,
     enabled_models: Option<Vec<String>>,
     default_tools: Option<Vec<String>>,
+    shell_path: Option<String>,
+    shell_command_prefix: Option<String>,
 }
 
 /// Load `<agent-dir>/settings.json`; a missing file means defaults.
@@ -252,6 +259,8 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         model_thinking_levels,
         enabled_models: raw.enabled_models.unwrap_or_default(),
         default_tools: raw.default_tools,
+        shell_path: raw.shell_path,
+        shell_command_prefix: raw.shell_command_prefix,
     })
 }
 
@@ -329,6 +338,18 @@ mod tests {
             settings.default_tools,
             Some(vec!["read".to_string(), "+bash".to_string()])
         );
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_shell_keys() {
+        let (settings, warnings) = parse_json(json!({
+            "shellPath": "/bin/zsh",
+            "shellCommandPrefix": "set -e"
+        }));
+
+        assert_eq!(settings.shell_path.as_deref(), Some("/bin/zsh"));
+        assert_eq!(settings.shell_command_prefix.as_deref(), Some("set -e"));
         assert!(warnings.is_empty());
     }
 

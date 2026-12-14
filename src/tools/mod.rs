@@ -1,12 +1,13 @@
 //! Built-in tools: declarations, selection, and ordered parallel execution
 //! (spec sections 8.1–8.7).
 //!
-//! v1 registers four built-in tools. Only [`ReadTool`] executes in this build;
-//! `bash`, `edit`, and `write` are declared and selectable but return an
+//! v1 registers four built-in tools. [`ReadTool`] and [`BashTool`] execute in
+//! this build; `edit` and `write` are declared and selectable but return an
 //! `isError` result until their tickets land. There is no permission system and
 //! no sandbox: tools run with the privileges of the process user, and relative
 //! paths resolve against the session working directory (spec section 8.7).
 
+mod bash;
 mod read;
 mod stubs;
 pub mod truncate;
@@ -19,12 +20,15 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, ErrorCategory};
+use crate::model::ThinkingLevel;
 use crate::provider::{ToolCall, ToolDeclaration};
 
+pub use bash::{BASH_DESCRIPTION, BashTool, ShellSettings};
 pub use read::{READ_DESCRIPTION, ReadTool};
-pub use stubs::{BASH_DESCRIPTION, EDIT_DESCRIPTION, WRITE_DESCRIPTION};
+pub use stubs::{EDIT_DESCRIPTION, WRITE_DESCRIPTION};
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH};
 
 /// Built-in tool names, in canonical declaration order (spec section 8.1).
@@ -57,15 +61,72 @@ impl ToolOutput {
 }
 
 /// Where tools run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `cwd` is the session working directory. The remaining fields carry the
+/// context that `bash` injects into child processes (spec section 5.7): the
+/// selected model, an optional session, the shell settings from `settings.json`,
+/// and the cancellation token used by Esc/Ctrl+C.
+#[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     /// Session working directory; relative tool paths resolve against it.
     pub cwd: PathBuf,
+    /// Provider ID of the selected model, injected as `PI_PROVIDER`.
+    pub provider: Option<String>,
+    /// Model ID of the selected model, injected as `PI_MODEL`.
+    pub model: Option<String>,
+    /// Selected thinking level, injected as `PI_REASONING_LEVEL`.
+    pub thinking: Option<ThinkingLevel>,
+    /// Session ID, injected as `PI_SESSION_ID`; unset without a session.
+    pub session_id: Option<String>,
+    /// Session file path, injected as `PI_SESSION_FILE`; unset for in-memory
+    /// sessions.
+    pub session_file: Option<PathBuf>,
+    /// `settings.shellPath` and `settings.shellCommandPrefix`.
+    pub shell: ShellSettings,
+    /// Cancelling this token terminates a running command and its process
+    /// group, and the tool reports `Command aborted`.
+    pub cancel: Option<CancellationToken>,
 }
 
 impl ToolContext {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into() }
+        Self {
+            cwd: cwd.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Record the selected model for `PI_PROVIDER`, `PI_MODEL`, and
+    /// `PI_REASONING_LEVEL`.
+    pub fn with_model(
+        mut self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        thinking: ThinkingLevel,
+    ) -> Self {
+        self.provider = Some(provider.into());
+        self.model = Some(model.into());
+        self.thinking = Some(thinking);
+        self
+    }
+
+    /// Record the session identity for `PI_SESSION_ID` and `PI_SESSION_FILE`.
+    pub fn with_session(mut self, id: impl Into<String>, file: Option<PathBuf>) -> Self {
+        self.session_id = Some(id.into());
+        self.session_file = file;
+        self
+    }
+
+    /// Apply the shell settings from `settings.json`.
+    pub fn with_shell(mut self, shell: ShellSettings) -> Self {
+        self.shell = shell;
+        self
+    }
+
+    /// Make the context abortable.
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 }
 
@@ -91,7 +152,7 @@ pub trait Tool: Send + Sync {
 pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ReadTool),
-        stubs::bash(),
+        Arc::new(BashTool),
         stubs::edit(),
         stubs::write(),
     ]
@@ -527,7 +588,7 @@ mod tests {
     async fn unimplemented_tools_report_their_name() {
         let set = ToolSet::from_selection(&Selection::default()).unwrap();
         let context = ToolContext::new("/tmp");
-        for name in ["bash", "edit", "write"] {
+        for name in ["edit", "write"] {
             let output = set
                 .execute_one(
                     &context,
@@ -544,5 +605,26 @@ mod tests {
                 format!("tool {name} is not implemented in this build")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_selected_bash_tool_executes_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = ToolSet::from_selection(&Selection::default()).unwrap();
+        let context = ToolContext::new(dir.path());
+
+        let output = set
+            .execute_one(
+                &context,
+                &ToolCall {
+                    id: "c".to_string(),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({ "command": "echo selected" }),
+                },
+            )
+            .await;
+
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(output.content, "selected");
     }
 }

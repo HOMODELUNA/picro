@@ -10,6 +10,9 @@
 //!
 //! `type: "oauth"` entries are ignored by v1: selecting a provider whose only
 //! credential is OAuth is a configuration error.
+//!
+//! When no source yields a key, resolution is also a configuration error,
+//! except for endpoints that opt out with `authHeader: false`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,8 +26,7 @@ use crate::config::secret::{self, CommandCache, Env};
 use crate::error::AppError;
 use crate::model::Model;
 
-/// Suffix appended to the sanitized provider ID to name its key variable.
-const API_KEY_SUFFIX: &str = "_API_KEY";
+pub use crate::model::provider_env_var;
 
 /// One provider entry in `auth.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,27 +268,19 @@ pub fn resolve(model: &Model, options: &ResolveOptions<'_>) -> Result<Credential
         )));
     }
 
-    Ok(Credentials {
-        api_key: None,
-        headers,
-        source: CredentialSource::None,
-    })
-}
-
-/// The environment variable consulted for a provider's API key.
-///
-/// `openai` → `OPENAI_API_KEY`, `my-local` → `MY_LOCAL_API_KEY`.
-pub fn provider_env_var(provider_id: &str) -> String {
-    let mut name = String::with_capacity(provider_id.len() + API_KEY_SUFFIX.len());
-    for character in provider_id.chars() {
-        if character.is_ascii_alphanumeric() {
-            name.push(character.to_ascii_uppercase());
-        } else {
-            name.push('_');
-        }
+    // `authHeader: false` marks a local endpoint that needs no credential.
+    if model.auth_header == Some(false) {
+        return Ok(Credentials {
+            api_key: None,
+            headers,
+            source: CredentialSource::None,
+        });
     }
-    name.push_str(API_KEY_SUFFIX);
-    name
+
+    Err(AppError::config(format!(
+        "no credentials for provider '{}': set --api-key, add an auth.json entry, set models.json apiKey, or export {variable}",
+        model.provider
+    )))
 }
 
 #[cfg(test)]
@@ -472,14 +466,29 @@ mod tests {
     }
 
     #[test]
-    fn missing_credentials_are_not_an_error() {
-        let credentials = resolve_with(
-            &sample_model("openai", None),
+    fn missing_credentials_are_a_config_error() {
+        let err = resolve_with(
+            &sample_model("my-local", None),
             &AuthFile::default(),
             None,
             &MapEnv::default(),
         )
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let message = err.to_string();
+        assert!(message.contains("my-local"), "{message}");
+        assert!(message.contains("--api-key"), "{message}");
+        assert!(message.contains("auth.json"), "{message}");
+        assert!(message.contains("models.json apiKey"), "{message}");
+        assert!(message.contains("MY_LOCAL_API_KEY"), "{message}");
+    }
+
+    #[test]
+    fn auth_header_false_allows_missing_credentials() {
+        let mut model = sample_model("my-local", None);
+        model.auth_header = Some(false);
+        let credentials =
+            resolve_with(&model, &AuthFile::default(), None, &MapEnv::default()).unwrap();
         assert_eq!(credentials.api_key, None);
         assert_eq!(credentials.source, CredentialSource::None);
     }
@@ -487,6 +496,7 @@ mod tests {
     #[test]
     fn model_headers_are_resolved_including_env_values() {
         let mut model = sample_model("openai", None);
+        model.auth_header = Some(false);
         let env = MapEnv::from_pairs([("HEADER_TOKEN", "abc")]);
         model.headers = BTreeMap::from([
             ("X-Literal".to_string(), "1".to_string()),

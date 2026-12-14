@@ -11,9 +11,13 @@ use serde_json::Value;
 
 pub mod registry;
 pub mod resolve;
+pub mod thinking;
 
 /// Default base URL for the built-in `openai` provider.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Suffix appended to the sanitized provider ID to name its key variable.
+const API_KEY_SUFFIX: &str = "_API_KEY";
 
 /// The only provider API implemented by v1.
 pub const OPENAI_COMPLETIONS: &str = "openai-completions";
@@ -186,11 +190,21 @@ impl Model {
         format!("{}/{}", self.provider, self.id)
     }
 
-    /// Whether the model entry itself declares credentials.
+    /// Whether the model or its provider declares credentials.
+    ///
+    /// A `models.json` key counts when it is a literal, a `!command`, or a set
+    /// `$NAME`; the provider's `*_API_KEY` environment variable counts when it
+    /// is set and non-empty. `auth.json` is probed separately once credentials
+    /// are resolved.
+    pub fn declares_credentials(&self) -> bool {
+        self.declares_model_key() || provider_env_key(&self.provider).is_some()
+    }
+
+    /// Whether the `models.json` `apiKey` resolves to a non-empty value.
     ///
     /// `$NAME` counts only when the variable is set and non-empty; `!command`
     /// counts because it will be resolved lazily once credentials are needed.
-    pub fn declares_credentials(&self) -> bool {
+    fn declares_model_key(&self) -> bool {
         match self.api_key.as_deref() {
             None => false,
             Some(value) => {
@@ -209,15 +223,46 @@ impl Model {
     }
 }
 
+/// The environment variable consulted for a provider's API key.
+///
+/// `openai` → `OPENAI_API_KEY`, `my-local` → `MY_LOCAL_API_KEY`.
+pub fn provider_env_var(provider_id: &str) -> String {
+    let mut name = String::with_capacity(provider_id.len() + API_KEY_SUFFIX.len());
+    for character in provider_id.chars() {
+        if character.is_ascii_alphanumeric() {
+            name.push(character.to_ascii_uppercase());
+        } else {
+            name.push('_');
+        }
+    }
+    name.push_str(API_KEY_SUFFIX);
+    name
+}
+
+/// The provider's environment credential, when set and non-empty.
+fn provider_env_key(provider_id: &str) -> Option<String> {
+    std::env::var(provider_env_var(provider_id))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn model(id: &str, name: &str, api_key: Option<&str>) -> Model {
+        let mut model = model_for("openai", api_key);
+        model.id = id.into();
+        model.name = name.into();
+        model
+    }
+
+    fn model_for(provider: &str, api_key: Option<&str>) -> Model {
         Model {
-            provider: "openai".into(),
-            id: id.into(),
-            name: name.into(),
+            provider: provider.into(),
+            id: "m".into(),
+            name: "m".into(),
             api: Api::OpenAiCompletions,
             base_url: OPENAI_BASE_URL.into(),
             api_key: api_key.map(str::to_string),
@@ -276,11 +321,31 @@ mod tests {
     }
 
     #[test]
+    fn provider_environment_variables_are_derived_from_the_id() {
+        assert_eq!(provider_env_var("openai"), "OPENAI_API_KEY");
+        assert_eq!(provider_env_var("openrouter"), "OPENROUTER_API_KEY");
+        assert_eq!(provider_env_var("my-local"), "MY_LOCAL_API_KEY");
+        assert_eq!(provider_env_var("a.b"), "A_B_API_KEY");
+    }
+
+    #[test]
     fn credential_declaration_covers_literals_and_lazy_values() {
-        assert!(!model("m", "m", None).declares_credentials());
-        assert!(model("m", "m", Some("sk-literal")).declares_credentials());
-        assert!(model("m", "m", Some("!secret-tool get key")).declares_credentials());
-        assert!(!model("m", "m", Some("$PIRO_TEST_UNSET_VARIABLE")).declares_credentials());
-        assert!(!model("m", "m", Some("")).declares_credentials());
+        let provider = "picro-test-provider";
+        assert!(!model_for(provider, None).declares_credentials());
+        assert!(model_for(provider, Some("sk-literal")).declares_credentials());
+        assert!(model_for(provider, Some("!secret-tool get key")).declares_credentials());
+        assert!(!model_for(provider, Some("$PIRO_TEST_UNSET_VARIABLE")).declares_credentials());
+        assert!(!model_for(provider, Some("")).declares_credentials());
+    }
+
+    #[test]
+    fn credential_declaration_covers_the_provider_environment() {
+        let provider = "picro-env-provider";
+        assert!(!model_for(provider, None).declares_credentials());
+
+        // SAFETY: the variable name is unique to this test.
+        unsafe { std::env::set_var("PICRO_ENV_PROVIDER_API_KEY", "sk-env") };
+        assert!(model_for(provider, None).declares_credentials());
+        unsafe { std::env::remove_var("PICRO_ENV_PROVIDER_API_KEY") };
     }
 }

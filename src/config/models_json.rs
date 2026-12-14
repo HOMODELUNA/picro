@@ -201,9 +201,16 @@ fn build(text: &str, origin: &str, diagnostics: &mut Diagnostics) -> Result<Regi
             compat: raw.compat.map(Compat::from).unwrap_or_default(),
         };
 
+        let declared_models = raw.models.unwrap_or_default();
+        if declared_models.is_empty() {
+            return Err(AppError::config(format!(
+                "{origin}: provider '{provider_id}' must declare at least one model in \"models[]\"; {MODELS_EXAMPLE_HINT}"
+            )));
+        }
+
         let mut entries: Vec<(Value, crate::model::Model)> = Vec::new();
 
-        for (index, model_value) in raw.models.unwrap_or_default().into_iter().enumerate() {
+        for (index, model_value) in declared_models.into_iter().enumerate() {
             let context = format!("{origin}: provider '{provider_id}': model #{}", index + 1);
             let Some(model) = build_model(&provider, &model_value, &context, diagnostics)? else {
                 continue;
@@ -241,6 +248,11 @@ fn build(text: &str, origin: &str, diagnostics: &mut Diagnostics) -> Result<Regi
                     entries.remove(position);
                 }
             }
+        }
+
+        // A provider whose models were all skipped has nothing to contribute.
+        if entries.is_empty() {
+            continue;
         }
 
         providers.insert(provider_id.clone(), provider);
@@ -572,8 +584,11 @@ mod tests {
     fn no_usable_models_points_at_the_documented_example() {
         for text in [
             r#"{ "providers": { "anthropic": { "api": "anthropic-messages", "models": [{ "id": "c" }] } } }"#,
-            r#"{ "providers": { "openai": { "models": [] } } }"#,
-            r#"{ "providers": { "openai": { "modelOverrides": { "m": { "name": "x" } } } } }"#,
+            r#"{ "providers": { "mixed": {
+                "baseUrl": "http://localhost/v1",
+                "api": "openai-completions",
+                "models": [{ "id": "c", "api": "anthropic-messages" }]
+            } } }"#,
         ] {
             let err = parse(text).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{text}");
@@ -581,6 +596,39 @@ mod tests {
             assert!(message.contains("no models available"), "{message}");
             assert!(message.contains("docs/spec/02-config.md"), "{message}");
         }
+    }
+
+    #[test]
+    fn providers_must_declare_at_least_one_model() {
+        for text in [
+            r#"{ "providers": { "openai": { "modelOverrides": { "m": { "name": "x" } } } } }"#,
+            r#"{ "providers": { "openai": { "models": [] } } }"#,
+        ] {
+            let err = parse(text).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{text}");
+            let message = err.to_string();
+            assert!(message.contains("provider 'openai'"), "{message}");
+            assert!(message.contains("models[]"), "{message}");
+            assert!(message.contains("docs/spec/02-config.md"), "{message}");
+        }
+    }
+
+    #[test]
+    fn providers_whose_models_are_all_skipped_are_not_registered() {
+        let (registry, warnings) = parse_with_warnings(
+            r#"{ "providers": {
+                "mixed": {
+                    "baseUrl": "http://localhost/v1",
+                    "api": "openai-completions",
+                    "models": [{ "id": "skip", "api": "anthropic-messages" }]
+                },
+                "openai": { "models": [{ "id": "gpt-5.1" }] }
+            } }"#,
+        );
+        assert!(registry.provider("mixed").is_none());
+        assert_eq!(registry.available_ids(), ["openai/gpt-5.1"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("skipping model 'skip'"));
     }
 
     #[test]

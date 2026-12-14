@@ -6,7 +6,7 @@ use std::fmt;
 use crate::config::settings::Settings;
 use crate::error::AppError;
 use crate::model::registry::Registry;
-use crate::model::{Model, ThinkingLevel};
+use crate::model::{Model, ThinkingLevel, thinking};
 
 /// Model-related CLI inputs.
 #[derive(Debug, Clone, Copy, Default)]
@@ -14,13 +14,15 @@ pub struct Selection<'a> {
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
     pub models: Option<&'a str>,
+    /// `--thinking`; overrides the `:<level>` suffix and settings.
+    pub thinking: Option<ThinkingLevel>,
 }
 
-/// A selected model plus the thinking level requested via a `:<level>` suffix.
+/// A selected model plus its effective thinking level.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectedModel {
     pub model: Model,
-    pub thinking: Option<ThinkingLevel>,
+    pub thinking: ThinkingLevel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,7 +130,7 @@ pub fn select(
     let candidates = filter_candidates(registry, settings, selection.models)?;
 
     if let Some(pattern) = selection.model {
-        let (pattern, thinking) = parse_model_pattern(pattern);
+        let (pattern, suffix) = parse_model_pattern(pattern);
         let model = match_model(
             &candidates,
             &pattern,
@@ -137,12 +139,12 @@ pub fn select(
         )?;
         return Ok(SelectedModel {
             model: model.clone(),
-            thinking,
+            thinking: thinking::resolve(model, selection.thinking.or(suffix), settings),
         });
     }
 
     if let Some(default_model) = settings.default_model.as_deref() {
-        let (pattern, thinking) = parse_model_pattern(default_model);
+        let (pattern, suffix) = parse_model_pattern(default_model);
         let model = match_model(
             &candidates,
             &pattern,
@@ -151,14 +153,15 @@ pub fn select(
         )?;
         return Ok(SelectedModel {
             model: model.clone(),
-            thinking,
+            thinking: thinking::resolve(model, selection.thinking.or(suffix), settings),
         });
     }
 
     if candidates.len() == 1 {
+        let model = candidates[0];
         return Ok(SelectedModel {
-            model: candidates[0].clone(),
-            thinking: None,
+            model: model.clone(),
+            thinking: thinking::resolve(model, selection.thinking, settings),
         });
     }
 
@@ -328,7 +331,12 @@ mod tests {
                     "openai": {
                         "apiKey": "sk-test",
                         "models": [
-                            { "id": "gpt-5.1", "name": "GPT-5.1" },
+                            {
+                                "id": "gpt-5.1",
+                                "name": "GPT-5.1",
+                                "reasoning": true,
+                                "thinkingLevelMap": { "xhigh": "xhigh" }
+                            },
                             { "id": "gpt-5.1-mini", "name": "GPT-5.1 Mini" }
                         ]
                     },
@@ -354,6 +362,7 @@ mod tests {
                 provider: None,
                 model: Some(pattern),
                 models: None,
+                thinking: None,
             },
         )
         .map(|selected| selected.model.qualified_id())
@@ -388,16 +397,73 @@ mod tests {
                 provider: None,
                 model: Some("openai/gpt-5.1:xhigh"),
                 models: None,
+                thinking: None,
             },
         )
         .unwrap();
         assert_eq!(selected.model.qualified_id(), "openai/gpt-5.1");
-        assert_eq!(selected.thinking, Some(ThinkingLevel::Xhigh));
+        assert_eq!(selected.thinking, ThinkingLevel::Xhigh);
 
         assert_eq!(
             parse_model_pattern("gpt-5.1:not-a-level").0,
             "gpt-5.1:not-a-level"
         );
+    }
+
+    #[test]
+    fn thinking_priority_starts_with_the_cli_flag() {
+        let registry = two_provider_registry();
+        let settings = settings_from(json!({
+            "defaultThinkingLevel": "low",
+            "modelThinkingLevels": { "openai/gpt-5.1": "high" }
+        }));
+
+        let selected = select(
+            &registry,
+            &settings,
+            &Selection {
+                provider: None,
+                model: Some("gpt-5.1:medium"),
+                models: None,
+                thinking: Some(ThinkingLevel::Minimal),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            selected.thinking,
+            ThinkingLevel::Minimal,
+            "--thinking wins over the suffix and settings"
+        );
+
+        let selected = select(
+            &registry,
+            &settings,
+            &Selection {
+                provider: None,
+                model: Some("gpt-5.1:medium"),
+                models: None,
+                thinking: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            selected.thinking,
+            ThinkingLevel::Medium,
+            "the suffix wins over modelThinkingLevels"
+        );
+
+        let selected = select(
+            &registry,
+            &settings,
+            &Selection {
+                provider: None,
+                model: Some("gpt-5.1"),
+                models: None,
+                thinking: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.thinking, ThinkingLevel::High);
     }
 
     #[test]
@@ -451,6 +517,33 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_bare_ids_prefer_the_provider_with_an_environment_key() {
+        let registry = registry(
+            r#"{
+                "providers": {
+                    "alpha": {
+                        "baseUrl": "http://alpha/v1",
+                        "api": "openai-completions",
+                        "models": [{ "id": "shared" }]
+                    },
+                    "gamma": {
+                        "baseUrl": "http://gamma/v1",
+                        "api": "openai-completions",
+                        "models": [{ "id": "shared" }]
+                    }
+                }
+            }"#,
+        );
+
+        // SAFETY: the variable name is unique to this test.
+        unsafe { std::env::set_var("GAMMA_API_KEY", "sk-gamma") };
+        let selected = select_with(&registry, &Settings::default(), "shared");
+        unsafe { std::env::remove_var("GAMMA_API_KEY") };
+
+        assert_eq!(selected.unwrap(), "gamma/shared");
+    }
+
+    #[test]
     fn ambiguous_bare_ids_without_credentials_ask_for_provider() {
         let registry = registry(
             r#"{
@@ -483,6 +576,7 @@ mod tests {
                 provider: Some("local"),
                 model: Some("llama"),
                 models: None,
+                thinking: None,
             },
         )
         .unwrap();
@@ -495,6 +589,7 @@ mod tests {
                 provider: Some("missing"),
                 model: Some("llama"),
                 models: None,
+                thinking: None,
             },
         )
         .unwrap_err();
@@ -532,7 +627,7 @@ mod tests {
         );
         let selected = select(&registry, &Settings::default(), &Selection::default()).unwrap();
         assert_eq!(selected.model.qualified_id(), "local/only");
-        assert_eq!(selected.thinking, None);
+        assert_eq!(selected.thinking, ThinkingLevel::Off);
     }
 
     #[test]
@@ -611,6 +706,7 @@ mod tests {
                 provider: None,
                 model: Some("llama3"),
                 models: Some("openai/*"),
+                thinking: None,
             },
         )
         .unwrap_err();

@@ -289,7 +289,7 @@ impl StreamMapper {
                 self.finished = true;
                 events.push(StreamEvent::Error {
                     message: format!("invalid JSON in stream chunk: {err}"),
-                    retryable: true,
+                    retryable: false,
                 });
                 return events;
             }
@@ -466,7 +466,9 @@ impl StreamMapper {
         if tool.id.is_empty() && !id.is_empty() {
             tool.id = id.to_string();
         }
-        if !name.is_empty() {
+        // Providers stream a name as fragments, but some repeat the full name on
+        // every chunk; only genuine fragments extend it.
+        if !name.is_empty() && (tool.name.is_empty() || tool.name != name) {
             tool.name.push_str(name);
         }
 
@@ -1187,16 +1189,62 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_chunks_are_retryable_errors() {
+    fn invalid_json_chunks_are_not_retryable() {
         let events = run(&["not json"]);
         assert_eq!(
             events.last().unwrap(),
             &StreamEvent::Error {
                 message: "invalid JSON in stream chunk: expected ident at line 1 column 2"
                     .to_string(),
-                retryable: true
+                retryable: false
             }
         );
+    }
+
+    #[test]
+    fn repeated_full_tool_names_are_kept_once() {
+        let events = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read","arguments":"{\"pa"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"th\":\"a.txt\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+
+        let ends = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallEnd {
+                    name, arguments, ..
+                } => Some((name.as_str(), arguments.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ends, [("read", json!({ "path": "a.txt" }))]);
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolCallStart { name, .. } if name == "readread"
+            )),
+            "a repeated full name must not be appended again"
+        );
+    }
+
+    #[test]
+    fn fragmented_tool_names_are_concatenated() {
+        let events = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"rea"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"d","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolCallStart { name, .. } if name == "rea"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolCallEnd { name, .. } if name == "read"
+        )));
     }
 
     #[test]

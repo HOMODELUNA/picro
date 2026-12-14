@@ -197,7 +197,7 @@ fn build(text: &str, origin: &str, diagnostics: &mut Diagnostics) -> Result<Regi
             api,
             api_key: raw.api_key,
             headers: raw.headers.unwrap_or_default(),
-            auth_header: raw.auth_header.unwrap_or(false),
+            auth_header: raw.auth_header,
             compat: raw.compat.map(Compat::from).unwrap_or_default(),
         };
 
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(model.max_tokens, 16_384);
         assert_eq!(model.input, ["text"]);
         assert_eq!(model.cost, Cost::default());
-        assert!(!model.auth_header);
+        assert_eq!(model.auth_header, None);
     }
 
     #[test]
@@ -433,7 +433,7 @@ mod tests {
         let provider = registry.provider("local").unwrap();
         assert_eq!(provider.name.as_deref(), Some("Local"));
         assert_eq!(provider.api_key.as_deref(), Some("sk-local"));
-        assert!(provider.auth_header);
+        assert_eq!(provider.auth_header, Some(true));
 
         let model = &registry.models()[0];
         assert_eq!(model.name, "Model M");
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(model.context_window, 200_000);
         assert_eq!(model.max_tokens, 64_000);
         assert_eq!(model.api_key.as_deref(), Some("sk-local"));
-        assert!(model.auth_header);
+        assert_eq!(model.auth_header, Some(true));
         assert_eq!(model.cost.input, 1.5);
         assert_eq!(
             model.thinking_level_map.get("max"),

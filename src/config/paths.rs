@@ -49,6 +49,11 @@ pub fn models_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join("models.json")
 }
 
+/// `<agent-dir>/auth.json`
+pub fn auth_path(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("auth.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +105,6 @@ mod tests {
         let agent = Path::new("/agent");
         assert_eq!(settings_path(agent), PathBuf::from("/agent/settings.json"));
         assert_eq!(models_path(agent), PathBuf::from("/agent/models.json"));
+        assert_eq!(auth_path(agent), PathBuf::from("/agent/auth.json"));
     }
 }

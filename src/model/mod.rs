@@ -151,7 +151,9 @@ pub struct Provider {
     pub api: Api,
     pub api_key: Option<String>,
     pub headers: BTreeMap<String, String>,
-    pub auth_header: bool,
+    /// `None` keeps the OpenAI-compatible default (send `Authorization`);
+    /// `Some(false)` disables the Authorization header.
+    pub auth_header: Option<bool>,
     pub compat: Compat,
 }
 
@@ -165,7 +167,8 @@ pub struct Model {
     pub base_url: String,
     pub api_key: Option<String>,
     pub headers: BTreeMap<String, String>,
-    pub auth_header: bool,
+    /// See [`Provider::auth_header`].
+    pub auth_header: Option<bool>,
     pub reasoning: bool,
     pub thinking_level_map: BTreeMap<String, Option<String>>,
     pub input: Vec<String>,
@@ -219,7 +222,7 @@ mod tests {
             base_url: OPENAI_BASE_URL.into(),
             api_key: api_key.map(str::to_string),
             headers: BTreeMap::new(),
-            auth_header: false,
+            auth_header: None,
             reasoning: false,
             thinking_level_map: BTreeMap::new(),
             input: vec!["text".into()],

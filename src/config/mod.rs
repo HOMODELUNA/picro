@@ -4,8 +4,10 @@
 //! in [`Diagnostics`] so callers can print them to stderr exactly once, even
 //! when loading fails afterwards.
 
+pub mod auth;
 mod models_json;
 pub mod paths;
+pub mod secret;
 pub mod settings;
 
 use std::collections::HashSet;

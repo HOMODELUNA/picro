@@ -1,0 +1,136 @@
+# CLI 与运行模式
+
+> 属于 [picro 规格](README.md)。覆盖第 3、4 节。
+
+## 3. 运行形态
+
+### 3.1 模式选择
+
+| 条件 | 模式 |
+|---|---|
+| 显式 `-p`/`--print` | 单次执行，输出最终文本 |
+| 显式 `--mode json` | 单次执行，输出 JSONL 事件 |
+| 显式 `--mode text` 且 stdin/stdout 都是 TTY | 交互模式 |
+| 显式 `--mode text` 且任一流被重定向 | 单次执行，输出最终文本 |
+| 无模式参数，stdin/stdout 都是 TTY | 交互模式 |
+| 无模式参数，任一流被重定向 | 单次执行，输出最终文本 |
+
+`--mode rpc` 在 v1 必须报错：`picro: --mode rpc is not supported in this build`。
+
+### 3.2 退出码
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功结束 |
+| 1 | 运行错误：provider 错误、工具链错误、输出被截断（`stopReason: length`）、参数错误 |
+| 2 | 配置错误：配置文件无法解析、模型无法解析、缺少凭证 |
+| 130 | 被 SIGINT 中止 |
+
+SIGTERM 返回 143，SIGHUP 返回 129，与常见 Unix 约定一致。
+
+---
+
+## 4. 命令行
+
+```text
+picro [options] [--] [@files...] [messages...]
+```
+
+### 4.1 通用与输出
+
+| 参数 | 行为 |
+|---|---|
+| `-p`, `--print` | 执行给定提示，输出最终助手文本后退出 |
+| `--mode text` | 文本输出；仅在 TTY 时进入交互模式 |
+| `--mode json` | 输出 JSONL 事件后退出 |
+| `-h`, `--help` | 帮助 |
+| `-v`, `--version` | 版本 |
+| `--` | 停止参数解析 |
+
+### 4.2 模型
+
+| 参数 | 行为 |
+|---|---|
+| `--provider <name>` | 限制 `--model` 的查找范围；必须与 `--model` 同用 |
+| `--model <pattern>` | 精确 ID、`provider/id`、可选 `:<thinking>` 后缀，或模糊匹配 |
+| `--api-key <key>` | 本次进程的凭证覆盖；必须配合 `--model` 或 `--models` |
+| `--thinking <level>` | `off/minimal/low/medium/high/xhigh/max` |
+| `--models <patterns>` | 逗号分隔的启动与切换范围 |
+| `--list-models [search]` | 列出 `models.json` 中的模型后退出 |
+
+### 4.3 会话
+
+| 参数 | 行为 |
+|---|---|
+| `-c`, `--continue` | 继续当前目录最近的会话 |
+| `--session <path|id>` | 按路径或完整/部分 ID 打开会话 |
+| `--session-id <id>` | 用指定 ID 打开或创建当前目录的会话 |
+| `--session-dir <dir>` | 覆盖会话目录 |
+| `--agent-dir <dir>` | 覆盖 agent 目录 |
+| `--no-session` | 内存会话，不落盘 |
+| `-n`, `--name <name>` | 设置会话显示名 |
+
+v1 暂不支持 `-r/--resume` 选择器与 `--fork`；传这些参数必须报错。交互模式内提供 `/resume` 的简化列表。
+
+### 4.4 工具
+
+| 参数 | 行为 |
+|---|---|
+| `-t`, `--tools <list>` | 替换工具选择；支持纯名称、`+name`/`-name`、`*` 模式 |
+| `-xt`, `--exclude-tools <list>` | 在所有选择之后排除 |
+| `-nbt`, `--no-builtin-tools` | 关闭全部内置工具 |
+| `-nt`, `--no-tools` | 关闭全部工具 |
+
+纯名称列表与 `+`/`-` 列表不能混用。解析规则见 8.1。
+
+### 4.5 提示词与资源
+
+| 参数 | 行为 |
+|---|---|
+| `--system-prompt <text|path>` | 替换默认 preamble 为文本或文件内容 |
+| `--append-system-prompt <text|path>` | 追加到系统提示词，可重复 |
+| `--skill <path>` | 额外加载 skill 文件或目录，可重复 |
+| `--prompt-template <path>` | 额外加载 prompt template，可重复 |
+| `-ns`, `--no-skills` | 禁用发现和配置的 skills |
+| `-np`, `--no-prompt-templates` | 禁用发现和配置的 templates |
+| `-nc`, `--no-context-files` | 禁用 `AGENTS.md`/`CLAUDE.md` 发现 |
+| `-a`, `--approve` | 本次信任项目资源 |
+| `-na`, `--no-approve` | 本次不信任项目资源 |
+| `--offline` | 兼容参数；v1 不发起模型目录网络请求，因此无实际效果 |
+
+### 4.6 明确拒绝的 pi 参数
+
+以下参数必须报错并退出码 1，不得静默忽略：
+
+```text
+--mode rpc
+-r, --resume
+--fork
+--export
+-e, --extension
+-ne, --no-extensions
+--theme, --use-theme, --no-themes
+--tui-mode fullscreen
+--mcp, --no-mcp
+install, remove, uninstall, update, list, config, auth, mcp
+```
+
+### 4.7 首条消息的构造
+
+首条消息按以下顺序拼接：
+
+1. 管道 stdin 的全部内容（若有）。
+2. 每个 `@path` 的内容，格式为：
+
+```text
+<file name="ABSOLUTE_PATH">
+CONTENT
+</file>
+```
+
+3. 第一个位置参数 `messages[0]`。
+
+后续位置参数各作为一条后续用户消息依次发送。`@` 参数只支持文本文件；图片必须报错 `picro: image input is not supported`。
+
+---
+

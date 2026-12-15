@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::time::Duration;
 
 use futures::StreamExt;
 use picro::config::auth::{self, AuthFile, CredentialSource, Credentials};
@@ -76,6 +77,7 @@ fn request(model: Model, api_key: Option<&str>) -> ChatRequest {
         ],
         tools: Vec::new(),
         thinking: ThinkingLevel::Off,
+        retry: picro::config::settings::RetrySettings::default(),
     }
 }
 
@@ -236,7 +238,9 @@ async fn interrupted_streams_become_retryable_errors() {
         delta: "half".to_string()
     }));
     match events.last() {
-        Some(StreamEvent::Error { message, retryable }) => {
+        Some(StreamEvent::Error {
+            message, retryable, ..
+        }) => {
             assert!(message.contains("before completion"), "{message}");
             assert!(retryable);
         }
@@ -248,8 +252,16 @@ async fn interrupted_streams_become_retryable_errors() {
 async fn http_errors_are_mapped_with_retryability_and_sanitized() {
     let cases = [
         (401, false, "invalid_api_key"),
+        (403, false, "forbidden"),
+        (404, false, "not_found"),
+        (422, false, "invalid_request"),
+        (408, true, "request_timeout"),
+        (409, true, "conflict"),
         (429, true, "rate_limit_exceeded"),
         (500, true, "server_error"),
+        (502, true, "bad_gateway"),
+        (503, true, "unavailable"),
+        (504, true, "gateway_timeout"),
     ];
 
     for (status, retryable, code) in cases {
@@ -269,15 +281,80 @@ async fn http_errors_are_mapped_with_retryability_and_sanitized() {
             StreamEvent::Error {
                 message,
                 retryable: event_retryable,
+                retry_after,
             } => {
                 assert!(message.contains(&format!("HTTP {status}")), "{message}");
                 assert!(!message.contains("sk-leaked"), "leaked key: {message}");
                 assert!(message.contains("[redacted]"), "{message}");
                 assert_eq!(*event_retryable, retryable);
+                assert!(retry_after.is_none());
             }
             other => panic!("unexpected event: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn retry_after_seconds_and_dates_survive_http_error_mapping() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "7")
+                .set_body_string(r#"{"error":{"message":"slow down"}}"#),
+        )
+        .mount(&server)
+        .await;
+
+    let events = run(request(model(&base_url(&server)), None)).await;
+    match &events[0] {
+        StreamEvent::Error {
+            retry_after: Some(delay),
+            retryable: true,
+            ..
+        } => assert_eq!(*delay, Duration::from_secs(7)),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let server = MockServer::start().await;
+    let when = (chrono::Utc::now() + chrono::Duration::seconds(5)).to_rfc2822();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("retry-after", when.as_str())
+                .set_body_string(r#"{"error":{"message":"busy"}}"#),
+        )
+        .mount(&server)
+        .await;
+
+    let events = run(request(model(&base_url(&server)), None)).await;
+    match &events[0] {
+        StreamEvent::Error {
+            retry_after: Some(delay),
+            retryable: true,
+            ..
+        } => {
+            assert!(*delay > Duration::from_secs(1), "{delay:?}");
+            assert!(*delay <= Duration::from_secs(5), "{delay:?}");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_server_retry_after_is_capped_only_by_the_retry_policy() {
+    let settings = picro::config::settings::RetrySettings {
+        enabled: true,
+        max_retries: 3,
+        base_delay_ms: 1_000,
+        max_agent_delay_ms: 2_000,
+    };
+    assert_eq!(
+        picro::provider::retry::delay_for_attempt(&settings, 1, Some(Duration::from_secs(30))),
+        Duration::from_secs(2)
+    );
 }
 
 #[tokio::test]
@@ -312,6 +389,7 @@ async fn network_failures_are_retryable_errors() {
         StreamEvent::Error {
             message,
             retryable: true,
+            ..
         } => assert!(message.contains("cannot reach provider"), "{message}"),
         other => panic!("unexpected event: {other:?}"),
     }
@@ -428,6 +506,7 @@ async fn uses_auth_json_credentials_for_the_request() {
             }],
             tools: Vec::new(),
             thinking: ThinkingLevel::Off,
+            retry: picro::config::settings::RetrySettings::default(),
         })
         .await
         .unwrap();

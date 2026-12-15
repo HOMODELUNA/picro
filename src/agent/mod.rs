@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::future::join_all;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
+use crate::provider::retry;
 use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall, Usage};
 use crate::session::{self, AssistantRecord, Session};
 use crate::tools::{ToolContext, ToolOutput, ToolSet};
@@ -71,6 +73,17 @@ pub trait Observer {
     fn tool_end(&self, _call: &ToolCall, _output: &ToolOutput, _duration: Duration) {}
     /// The round ends with its tool results in original call order.
     fn turn_end(&self, _tool_results: &[ToolReport]) {}
+    /// A transient failure is about to be retried after `delay_ms`.
+    fn retry_start(
+        &self,
+        _attempt: usize,
+        _max_attempts: usize,
+        _delay_ms: u64,
+        _error_message: &str,
+    ) {
+    }
+    /// A retry sequence recovered or ended.
+    fn retry_end(&self, _success: bool, _attempt: usize, _final_error: Option<&str>) {}
 }
 
 /// One executed tool call, reported at the end of its round.
@@ -123,6 +136,95 @@ async fn run_turn_with_observer(
     request: &ChatRequest,
     observer: Option<&dyn Observer>,
 ) -> Result<AssistantResult, AppError> {
+    run_turn_with_observer_cancel(provider, request, observer, None).await
+}
+
+/// Consume one provider stream with an optional cancellation token.
+///
+/// The token aborts a retry backoff immediately. The TUI passes its turn token
+/// so Esc/Ctrl+C cancels both the wait and (by dropping the future) the request.
+pub async fn run_turn_with_cancel(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+    cancel: Option<CancellationToken>,
+) -> Result<AssistantResult, AppError> {
+    run_turn_with_observer_cancel(provider, request, None, cancel).await
+}
+
+/// Like [`run_turn_with_observer`], with an abortable retry backoff.
+async fn run_turn_with_observer_cancel(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+    observer: Option<&dyn Observer>,
+    cancel: Option<CancellationToken>,
+) -> Result<AssistantResult, AppError> {
+    let retry = request.retry;
+    let max_retries = if retry.enabled { retry.max_retries } else { 0 };
+    let mut attempt = 0;
+
+    loop {
+        let attempted = run_turn_attempt(provider, request, observer).await?;
+
+        if attempted.result.is_error() && attempted.retryable && attempt < max_retries {
+            attempt += 1;
+            let delay = retry::delay_for_attempt(&retry, attempt, attempted.retry_after);
+            let error_message = attempted
+                .result
+                .error_message
+                .as_deref()
+                .unwrap_or("Unknown error");
+            if let Some(observer) = observer {
+                observer.retry_start(
+                    attempt,
+                    max_retries,
+                    delay.as_millis() as u64,
+                    error_message,
+                );
+            }
+
+            if !retry::wait(delay, cancel.as_ref()).await {
+                let aborted = aborted_result();
+                if let Some(observer) = observer {
+                    observer.message_end(&aborted);
+                    observer.retry_end(false, attempt, Some("Retry cancelled"));
+                }
+                return Ok(aborted);
+            }
+            continue;
+        }
+
+        // The final successful or failed attempt is the only one announced as a
+        // completed assistant message; failed attempts before a retry are
+        // discarded.
+        if let Some(observer) = observer {
+            observer.message_end(&attempted.result);
+            if attempt > 0 {
+                if attempted.result.is_error()
+                    || attempted.result.stop_reason == Some(StopReason::Aborted)
+                {
+                    observer.retry_end(false, attempt, attempted.result.error_message.as_deref());
+                } else {
+                    observer.retry_end(true, attempt, None);
+                }
+            }
+        }
+        return Ok(attempted.result);
+    }
+}
+
+/// One provider call, including any partial blocks it produced.
+struct TurnAttempt {
+    result: AssistantResult,
+    retryable: bool,
+    retry_after: Option<Duration>,
+}
+
+/// Consume exactly one provider stream, without deciding whether to retry.
+async fn run_turn_attempt(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+    observer: Option<&dyn Observer>,
+) -> Result<TurnAttempt, AppError> {
     let mut stream = provider.stream(request).await?;
 
     let timestamp = session::now_ms();
@@ -137,6 +239,8 @@ async fn run_turn_with_observer(
     let mut stop_reason = None;
     let mut response_model = None;
     let mut error_message = None;
+    let mut retryable = false;
+    let mut retry_after = None;
     let mut finished = false;
 
     while let Some(event) = stream.next().await {
@@ -186,8 +290,14 @@ async fn run_turn_with_observer(
                 finished = true;
                 break;
             }
-            StreamEvent::Error { message, .. } => {
+            StreamEvent::Error {
+                message,
+                retryable: event_retryable,
+                retry_after: event_retry_after,
+            } => {
                 error_message = Some(message);
+                retryable = event_retryable;
+                retry_after = event_retry_after;
                 finished = true;
                 break;
             }
@@ -207,22 +317,29 @@ async fn run_turn_with_observer(
         error_message = Some("provider reported an error".to_string());
     }
 
-    let result = AssistantResult {
-        text,
-        thinking,
-        tool_calls,
-        usage,
-        stop_reason,
-        response_model,
-        error_message,
-        timestamp,
-    };
+    Ok(TurnAttempt {
+        result: AssistantResult {
+            text,
+            thinking,
+            tool_calls,
+            usage,
+            stop_reason,
+            response_model,
+            error_message,
+            timestamp,
+        },
+        retryable,
+        retry_after,
+    })
+}
 
-    if let Some(observer) = observer {
-        observer.message_end(&result);
+/// The terminal result of a retry backoff that was cancelled.
+fn aborted_result() -> AssistantResult {
+    AssistantResult {
+        stop_reason: Some(StopReason::Aborted),
+        timestamp: session::now_ms(),
+        ..AssistantResult::default()
     }
-
-    Ok(result)
 }
 
 /// Run one agent turn, executing tool calls until the provider stops asking.
@@ -258,8 +375,21 @@ pub async fn run_with_observer(
     request: &ChatRequest,
     tools: &ToolSet,
     context: &ToolContext,
+    session: Option<&mut Session>,
+    observer: Option<&dyn Observer>,
+) -> Result<AssistantResult, AppError> {
+    run_with_observer_cancel(provider, request, tools, context, session, observer, None).await
+}
+
+/// Like [`run_with_observer`], with a token that aborts a retry backoff.
+pub async fn run_with_observer_cancel(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+    tools: &ToolSet,
+    context: &ToolContext,
     mut session: Option<&mut Session>,
     observer: Option<&dyn Observer>,
+    cancel: Option<CancellationToken>,
 ) -> Result<AssistantResult, AppError> {
     let mut messages = request.messages.clone();
     let mut usage = Usage::default();
@@ -273,7 +403,9 @@ pub async fn run_with_observer(
             messages: messages.clone(),
             ..request.clone()
         };
-        let mut result = run_turn_with_observer(provider, &round_request, observer).await?;
+        let mut result =
+            run_turn_with_observer_cancel(provider, &round_request, observer, cancel.clone())
+                .await?;
         let turn_usage = result.usage;
         usage = add_usage(usage, turn_usage);
         result.usage = usage;
@@ -413,6 +545,7 @@ mod tests {
 
     use super::*;
     use crate::config::auth::Credentials;
+    use crate::config::settings::RetrySettings;
     use crate::model::{Api, Compat, Cost, Model, ThinkingLevel};
     use crate::provider::{EventStream, ToolDeclaration};
     use crate::session::{ContentBlock, SessionMessage};
@@ -541,6 +674,7 @@ mod tests {
             }],
             tools: Vec::new(),
             thinking: ThinkingLevel::Off,
+            retry: RetrySettings::default(),
         }
     }
 
@@ -663,6 +797,7 @@ mod tests {
         let result = turn(vec![StreamEvent::Error {
             message: "boom".to_string(),
             retryable: false,
+            retry_after: None,
         }])
         .await
         .unwrap();
@@ -834,6 +969,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![StreamEvent::Error {
             message: "boom".to_string(),
             retryable: false,
+            retry_after: None,
         }]]);
 
         let result = run(
@@ -944,6 +1080,7 @@ mod tests {
             StreamEvent::Error {
                 message: "boom".to_string(),
                 retryable: false,
+                retry_after: None,
             },
         ]]);
 
@@ -986,5 +1123,157 @@ mod tests {
 
         assert_eq!(err.exit_code(), 1);
         assert!(err.to_string().contains("without a Done or Error event"));
+    }
+    fn retryable_error(message: &str) -> StreamEvent {
+        StreamEvent::Error {
+            message: message.to_string(),
+            retryable: true,
+            retry_after: None,
+        }
+    }
+
+    fn fast_retry(max_retries: usize) -> RetrySettings {
+        RetrySettings {
+            enabled: true,
+            max_retries,
+            base_delay_ms: 0,
+            max_agent_delay_ms: 60_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn retryable_failures_are_retried_and_only_the_recovery_is_persisted() {
+        use std::path::Path;
+
+        let provider = ScriptedProvider::new(vec![
+            vec![text("partial"), retryable_error("overloaded")],
+            vec![text("recovered"), done(StopReason::Stop, 7)],
+        ]);
+        let mut request = request();
+        request.retry = fast_retry(3);
+        let mut session = Session::in_memory(Path::new("/tmp"), Some("retry-1")).unwrap();
+
+        let result = run(
+            &provider,
+            &request,
+            &ToolSet::default(),
+            &ToolContext::new("/tmp"),
+            Some(&mut session),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.text, "recovered");
+        assert_eq!(result.usage.input, 7);
+        assert!(!result.is_error());
+        assert_eq!(provider.requests().len(), 2);
+
+        let entries = session.entries();
+        assert_eq!(entries.len(), 1, "the failed attempt is not persisted");
+        match entries[0].message().unwrap() {
+            SessionMessage::Assistant {
+                content,
+                stop_reason,
+                error_message,
+                ..
+            } => {
+                assert_eq!(stop_reason, "stop");
+                assert!(error_message.is_none());
+                assert_eq!(content.as_slice(), [ContentBlock::text("recovered")]);
+            }
+            other => panic!("expected one assistant message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausting_max_retries_returns_the_final_provider_error() {
+        let provider = ScriptedProvider::new(vec![vec![retryable_error("still down")]]);
+        let mut request = request();
+        request.retry = fast_retry(2);
+
+        let result = run_turn(&provider, &request).await.unwrap();
+
+        assert!(result.is_error());
+        assert_eq!(result.error_message.as_deref(), Some("still down"));
+        assert_eq!(provider.requests().len(), 3, "initial plus two retries");
+    }
+
+    #[tokio::test]
+    async fn disabled_retry_fails_without_a_second_provider_call() {
+        let provider = ScriptedProvider::new(vec![
+            vec![retryable_error("overloaded")],
+            vec![text("should not run"), done(StopReason::Stop, 0)],
+        ]);
+        let mut request = request();
+        request.retry = RetrySettings {
+            enabled: false,
+            ..fast_retry(3)
+        };
+
+        let result = run_turn(&provider, &request).await.unwrap();
+
+        assert!(result.is_error());
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_a_retry_backoff_promptly() {
+        let provider = ScriptedProvider::new(vec![
+            vec![retryable_error("overloaded")],
+            vec![text("should not run"), done(StopReason::Stop, 0)],
+        ]);
+        let mut request = request();
+        request.retry = RetrySettings {
+            enabled: true,
+            max_retries: 3,
+            base_delay_ms: 30_000,
+            max_agent_delay_ms: 60_000,
+        };
+
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            canceller.cancel();
+        });
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_turn_with_cancel(&provider, &request, Some(token)),
+        )
+        .await
+        .expect("cancellation must interrupt the backoff")
+        .unwrap();
+
+        assert_eq!(result.stop_reason, Some(StopReason::Aborted));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(provider.requests().len(), 1);
+    }
+    #[tokio::test]
+    async fn retry_after_overrides_the_exponential_backoff() {
+        let provider = ScriptedProvider::new(vec![
+            vec![StreamEvent::Error {
+                message: "slow down".to_string(),
+                retryable: true,
+                retry_after: Some(Duration::from_millis(0)),
+            }],
+            vec![text("recovered"), done(StopReason::Stop, 0)],
+        ]);
+        let mut request = request();
+        request.retry = RetrySettings {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 60_000,
+            max_agent_delay_ms: 60_000,
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(1), run_turn(&provider, &request))
+            .await
+            .expect("Retry-After must override the base delay")
+            .unwrap();
+
+        assert_eq!(result.text, "recovered");
+        assert_eq!(provider.requests().len(), 2);
     }
 }

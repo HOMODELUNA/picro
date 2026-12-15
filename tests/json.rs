@@ -618,6 +618,7 @@ fn a_provider_error_ends_with_an_error_message_and_exit_one() {
         StreamEvent::Error {
             message: "boom".to_string(),
             retryable: false,
+            retry_after: None,
         },
     ]);
 
@@ -805,4 +806,145 @@ fn the_persisted_session_header_matches_the_emitted_one() {
     assert_eq!(stored_roles, ["system", "user", "assistant"]);
     let agent_end = &events[events.len() - 2];
     assert_eq!(agent_end["messages"].as_array().unwrap().len(), 2);
+}
+
+fn agent_dir_with_retry(max_retries: usize, base_delay_ms: u64, enabled: bool) -> TempDir {
+    let dir = agent_dir();
+    let settings = json!({
+        "retry": {
+            "enabled": enabled,
+            "maxRetries": max_retries,
+            "baseDelayMs": base_delay_ms,
+            "maxAgentDelayMs": 60_000
+        }
+    });
+    std::fs::write(dir.path().join("settings.json"), settings.to_string())
+        .expect("write settings.json");
+    dir
+}
+
+fn retryable_error(message: &str) -> StreamEvent {
+    StreamEvent::Error {
+        message: message.to_string(),
+        retryable: true,
+        retry_after: None,
+    }
+}
+
+fn auto_retry<'a>(events: &'a [Value], event_type: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == event_type)
+        .collect()
+}
+
+#[test]
+fn a_retryable_failure_emits_auto_retry_events_and_persists_only_the_recovery() {
+    let agent = agent_dir_with_retry(3, 0, true);
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![text_delta("partial"), retryable_error("overloaded")],
+        vec![text_end("Hello"), done(StopReason::Stop)],
+    ]);
+
+    let (result, events, _) = run(&cli, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let starts = auto_retry(&events, "auto_retry_start");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["attempt"], 1);
+    assert_eq!(starts[0]["maxAttempts"], 3);
+    assert_eq!(starts[0]["delayMs"], 0);
+    assert_eq!(starts[0]["errorMessage"], "overloaded");
+
+    let ends = auto_retry(&events, "auto_retry_end");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(
+        ends[0],
+        &json!({ "type": "auto_retry_end", "success": true, "attempt": 1 })
+    );
+
+    // The failed attempt is not a completed assistant message; only the
+    // recovered response is reported and persisted.
+    let assistant_ends = assistant_message_ends(&events);
+    assert_eq!(assistant_ends.len(), 1);
+    assert_eq!(assistant_ends[0]["stopReason"], "stop");
+    assert_eq!(
+        assistant_ends[0]["content"],
+        json!([{ "type": "text", "text": "Hello" }])
+    );
+    assert_eq!(provider.requests().len(), 2);
+
+    let agent_end = &events[events.len() - 2];
+    assert_eq!(agent_end["messages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn exhausting_retries_emits_auto_retry_end_with_the_final_error() {
+    let agent = agent_dir_with_retry(2, 0, true);
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![retryable_error("provider down")]);
+
+    let (result, events, _) = run(&cli, &provider);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(err.to_string().contains("provider error: provider down"));
+
+    let starts = auto_retry(&events, "auto_retry_start");
+    assert_eq!(
+        starts
+            .iter()
+            .map(|event| event["attempt"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    for event in starts {
+        assert_eq!(event["maxAttempts"], 2);
+        assert_eq!(event["delayMs"], 0);
+    }
+
+    let ends = auto_retry(&events, "auto_retry_end");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["success"], false);
+    assert_eq!(ends[0]["attempt"], 2);
+    assert_eq!(ends[0]["finalError"], "provider down");
+
+    // Initial attempt plus two retries.
+    assert_eq!(provider.requests().len(), 3);
+    assert_eq!(assistant_message_ends(&events).len(), 1);
+}
+
+#[test]
+fn a_disabled_retry_policy_fails_immediately_without_retry_events() {
+    let agent = agent_dir_with_retry(3, 0, false);
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![retryable_error("overloaded")],
+        vec![text_end("should not run"), done(StopReason::Stop)],
+    ]);
+
+    let (result, events, _) = run(&cli, &provider);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(err.to_string().contains("provider error: overloaded"));
+    assert_eq!(provider.requests().len(), 1);
+    assert!(auto_retry(&events, "auto_retry_start").is_empty());
+    assert!(auto_retry(&events, "auto_retry_end").is_empty());
+}
+
+#[test]
+fn a_non_retryable_provider_error_does_not_emit_retry_events() {
+    let agent = agent_dir_with_retry(3, 0, true);
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![StreamEvent::Error {
+        message: "bad request".to_string(),
+        retryable: false,
+        retry_after: None,
+    }]);
+
+    let (result, events, _) = run(&cli, &provider);
+    assert_eq!(result.unwrap_err().exit_code(), 1);
+    assert_eq!(provider.requests().len(), 1);
+    assert!(auto_retry(&events, "auto_retry_start").is_empty());
+    assert!(auto_retry(&events, "auto_retry_end").is_empty());
 }

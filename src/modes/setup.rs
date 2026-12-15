@@ -247,6 +247,7 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         messages: provider_messages,
         tools: declarations,
         thinking: selected.thinking,
+        retry: config.settings.retry,
     };
 
     let hide_thinking_block = config.settings.hide_thinking_block;

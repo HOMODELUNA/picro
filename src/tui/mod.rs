@@ -632,13 +632,14 @@ async fn run_turn(
     redraw(terminal, ui)?;
 
     let outcome = {
-        let mut future = Box::pin(agent::run_with_observer(
+        let mut future = Box::pin(agent::run_with_observer_cancel(
             provider,
             request,
             tools,
             &context,
             Some(session),
             Some(&observer),
+            Some(cancel.clone()),
         ));
 
         loop {
@@ -1085,6 +1086,32 @@ impl Observer for UiObserver {
                 content: report.output.content.clone(),
                 is_error: report.output.is_error,
             });
+        }
+    }
+
+    fn retry_start(&self, attempt: usize, max_attempts: usize, delay_ms: u64, error_message: &str) {
+        let mut transcript = self.transcript.borrow_mut();
+        transcript.finish_stream();
+        transcript.push(
+            LineKind::Info,
+            format!("retrying ({attempt}/{max_attempts}) in {delay_ms}ms after: {error_message}"),
+        );
+    }
+
+    fn retry_end(&self, success: bool, attempt: usize, final_error: Option<&str>) {
+        let mut transcript = self.transcript.borrow_mut();
+        transcript.finish_stream();
+        if success {
+            let noun = if attempt == 1 { "retry" } else { "retries" };
+            transcript.push(LineKind::Info, format!("recovered after {attempt} {noun}"));
+        } else {
+            transcript.push(
+                LineKind::Error,
+                format!(
+                    "retry failed after {attempt} attempts: {}",
+                    final_error.unwrap_or("Unknown error")
+                ),
+            );
         }
     }
 }

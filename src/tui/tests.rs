@@ -779,3 +779,36 @@ fn showing_thinking_mid_stream_does_not_reveal_hidden_deltas() {
     assert!(!text.contains("[thinking] already hidden"));
     assert!(text.contains("answer"));
 }
+
+#[test]
+fn a_scheduled_retry_is_visible_in_the_transcript() {
+    let ui = ui(false, false);
+    let observer = UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    );
+
+    observer.retry_start(1, 3, 2_000, "overloaded");
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("retrying (1/3) in 2000ms after: overloaded"));
+
+    observer.retry_end(true, 1, None);
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("recovered after 1 retry"));
+}

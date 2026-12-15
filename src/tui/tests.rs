@@ -57,6 +57,30 @@ fn rows(text: &str) -> Vec<&str> {
     text.split('\n').collect()
 }
 
+fn startup_info() -> StartupInfo {
+    StartupInfo::new(
+        "openai/gpt-5.1",
+        "medium",
+        std::path::Path::new("/work"),
+        "s1",
+        None,
+        &[std::path::PathBuf::from("/work/AGENTS.md")],
+        super::startup::ResourceCounts::new(2, 3),
+    )
+}
+
+/// Initialize the Fullscreen header block from the same [`StartupInfo`] data the
+/// Inline startup summary uses.
+fn startup_header(ui: &mut UiState, expanded: bool) {
+    ui.header = startup::HeaderState::from_startup(
+        &startup_info(),
+        crate::config::settings::QuietStartup::False,
+    );
+    if expanded {
+        ui.header.toggle_resources();
+    }
+}
+
 fn startup_lines(ui: &UiState) {
     for line in startup::lines(
         &StartupInfo::new(
@@ -987,14 +1011,18 @@ enum FullscreenScenario {
     Transcript,
     Scrolled,
     Activity,
+    Markdown,
+    Resources,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::Startup,
         Self::Transcript,
         Self::Scrolled,
         Self::Activity,
+        Self::Markdown,
+        Self::Resources,
     ];
 
     fn name(self) -> &'static str {
@@ -1003,6 +1031,8 @@ impl FullscreenScenario {
             Self::Transcript => "transcript",
             Self::Scrolled => "scrolled",
             Self::Activity => "activity",
+            Self::Markdown => "markdown",
+            Self::Resources => "resources",
         }
     }
 
@@ -1010,18 +1040,20 @@ impl FullscreenScenario {
         let mut ui = ui(false, false);
         ui.mode = ViewportMode::Fullscreen;
         ui.footer = golden_footer();
-        startup_lines(&ui);
+        startup_header(&mut ui, self == Self::Resources);
         match self {
             Self::Startup => {}
             Self::Transcript | Self::Scrolled => {
                 ui.transcript
                     .borrow_mut()
                     .push_user("show the fullscreen transcript");
+                let mut markdown = String::new();
                 for index in 0..60 {
-                    ui.transcript
-                        .borrow_mut()
-                        .push(LineKind::Assistant, format!("assistant line {index}"));
+                    markdown.push_str(&format!("- assistant line {index}\n"));
                 }
+                ui.transcript
+                    .borrow_mut()
+                    .push_multiline(LineKind::Assistant, &markdown);
             }
             Self::Activity => {
                 ui.transcript.borrow_mut().push_user("retry the request");
@@ -1030,6 +1062,24 @@ impl FullscreenScenario {
                     max_attempts: 3,
                     remaining_ms: 4_000,
                 });
+            }
+            Self::Markdown => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("explain markdown rendering");
+                ui.transcript.borrow_mut().push_multiline(
+                    LineKind::Assistant,
+                    "# Markdown preview\n\nIntro with **bold**, *italic*, `inline code`, and [docs](https://example.com/a/very/long/path).\n\n- first item\n- second item\n\n1. one\n2. two\n\n```\nfn main() { println!(\"hi\"); }\n```",
+                );
+            }
+            Self::Resources => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("show loaded resources");
+                ui.transcript.borrow_mut().push(
+                    LineKind::Assistant,
+                    "The project resources are loaded above.",
+                );
             }
         }
         ui
@@ -1059,11 +1109,11 @@ fn fullscreen_golden_state(scenario: FullscreenScenario, width: u16, height: u16
         let transcript_rows = fullscreen_transcript_rows(&ui, width, height);
         let mut content_width = width as usize;
         let overflowing =
-            ui.transcript.borrow().physical(content_width).len() > transcript_rows as usize;
+            render::fullscreen_lines(&ui, content_width).len() > transcript_rows as usize;
         if overflowing && content_width > 1 {
             content_width -= 1;
         }
-        let content = ui.transcript.borrow().physical(content_width).len();
+        let content = render::fullscreen_lines(&ui, content_width).len();
         ui.scroll.set_layout(content, transcript_rows as usize);
         ui.scroll.scroll_up(5);
     }
@@ -1130,21 +1180,21 @@ fn fullscreen_transcript_fills_the_rows_above_the_dock() {
     assert_eq!(transcript_rows, 19);
 
     let content = {
-        let full = ui.transcript.borrow().physical(80).len();
+        let full = render::fullscreen_lines(&ui, 80).len();
         let width = if full > transcript_rows as usize {
             79
         } else {
             80
         };
-        ui.transcript.borrow().physical(width)
+        render::fullscreen_lines(&ui, width)
     };
     assert!(content.len() > transcript_rows as usize);
     let top = content.len() - transcript_rows as usize;
     let strip_bar = |row: &str| row.trim_end_matches(['│', '█']).trim_end().to_string();
-    assert_eq!(strip_bar(rows[0]), content[top].text);
+    assert_eq!(strip_bar(rows[0]), content[top].text());
     assert_eq!(
         strip_bar(rows[transcript_rows as usize - 1]),
-        content[content.len() - 1].text
+        content[content.len() - 1].text()
     );
 
     // Editor chrome: top border, empty input row with padding, bottom border.
@@ -1390,6 +1440,142 @@ fn fullscreen_no_color_keeps_the_dock_structure() {
     assert!(plain_text.contains('─'));
     assert!(plain_text.contains("~/src/picro (feat/tui) • parity run"));
     assert!(plain_text.contains("openai/gpt-5.1 • medium"));
+}
+
+#[test]
+fn fullscreen_header_and_resources_are_rendered_from_the_startup_info() {
+    let mut ui = FullscreenScenario::Startup.state();
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let rows = rows(&text);
+    assert_eq!(rows[0], "picro v0.1.0  openai/gpt-5.1  thinking=medium");
+    assert_eq!(rows[1], startup::HEADER_HINT);
+    assert_eq!(rows[2], "▸ resources: AGENTS.md, 2 skills, 3 prompts");
+    // The header is part of the document and is separated from the dock.
+    assert!(rows[3].is_empty());
+    assert!(!text.contains("cwd: /work"));
+    assert!(!text.contains("Logo"));
+}
+
+#[test]
+fn fullscreen_resource_collapse_state_survives_resize() {
+    let mut ui = FullscreenScenario::Resources.state();
+    assert!(ui.header.resources_expanded);
+
+    let (wide, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(wide.contains("▾ resources"));
+    assert!(wide.contains("context files: AGENTS.md"));
+    assert!(wide.contains("skills: 2"));
+    assert!(wide.contains("prompts: 3"));
+
+    let (narrow, _) = fullscreen_snapshot(&mut ui, 40, 15);
+    assert!(narrow.contains("context files:"));
+    assert!(ui.header.resources_expanded);
+
+    assert!(!ui.header.toggle_resources());
+    let (collapsed, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(collapsed.contains("▸ resources: AGENTS.md, 2 skills, 3 prompts"));
+    assert!(!collapsed.contains("context files:"));
+    let (narrow_collapsed, _) = fullscreen_snapshot(&mut ui, 40, 15);
+    assert!(!narrow_collapsed.contains("context files:"));
+    assert!(!ui.header.resources_expanded);
+}
+
+#[test]
+fn fullscreen_messages_use_background_blocks_and_markdown() {
+    let mut ui = FullscreenScenario::Markdown.state();
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+
+    // The user block is padded and has no `> ` prompt marker.
+    assert!(text.contains(" explain markdown rendering"));
+    assert!(!text.contains("> explain"));
+
+    // Assistant Markdown structure is visible in the frame.
+    assert!(text.contains("Markdown preview"));
+    assert!(!text.contains("# Markdown preview"));
+    assert!(text.contains("• first item"));
+    assert!(text.contains("1. one"));
+    assert!(text.contains("fn main() { println!(\"hi\"); }"));
+    assert!(text.contains("docs"));
+    assert!(!text.contains("example.com"));
+
+    // Every visible row respects the frame width, including the 40-column
+    // variant where the long link is split.
+    let (narrow, _) = fullscreen_snapshot(&mut ui, 40, 15);
+    for row in narrow.split('\n') {
+        assert!(row.chars().count() <= 40, "{row:?}");
+    }
+    assert!(narrow.contains("docs"));
+    assert!(!narrow.contains("example.com"));
+}
+
+#[test]
+fn fullscreen_streaming_rerenders_the_block_without_moving_a_scrolled_view() {
+    let mut ui = FullscreenScenario::Transcript.state();
+    let transcript_rows = fullscreen_transcript_rows(&ui, 80, 24) as usize;
+    let content = {
+        let full = render::fullscreen_lines(&ui, 80).len();
+        render::fullscreen_lines(&ui, if full > transcript_rows { 79 } else { 80 }).len()
+    };
+    ui.scroll.set_layout(content, transcript_rows);
+    ui.scroll.scroll_up(5);
+    let top = ui.scroll.top();
+    assert!(!ui.scroll.follow_end());
+
+    // A streamed delta re-renders the current block instead of appending a
+    // second copy of the partial text.
+    ui.transcript
+        .borrow_mut()
+        .stream(LineKind::Assistant, "streaming **partial**");
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), top);
+    assert!(!ui.scroll.follow_end());
+    let first = fullscreen_text(&ui, 80);
+    assert!(first.contains("streaming partial"));
+
+    ui.transcript
+        .borrow_mut()
+        .stream(LineKind::Assistant, " block");
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), top);
+    let second = fullscreen_text(&ui, 80);
+    assert!(second.contains("streaming partial block"));
+    assert!(!second.contains("streaming partialstreaming"));
+
+    // Returning to the end follows the streaming block again.
+    ui.scroll.end();
+    ui.transcript
+        .borrow_mut()
+        .stream(LineKind::Assistant, "\nnew line");
+    let (third, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(ui.scroll.follow_end());
+    assert!(third.contains("new line"));
+}
+
+/// Join the Fullscreen document into text for content assertions.
+fn fullscreen_text(ui: &UiState, width: usize) -> String {
+    render::fullscreen_lines(ui, width)
+        .iter()
+        .map(|line| line.text())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn inline_user_messages_keep_the_prompt_prefix() {
+    let ui = ui(false, false);
+    ui.transcript.borrow_mut().push_user("keep inline");
+    let (text, _) = snapshot(&ui, 80, 10);
+    assert!(text.contains("> keep inline"));
+
+    let fullscreen = FullscreenScenario::Startup.state();
+    fullscreen.transcript.borrow_mut().push_user("keep inline");
+    let lines = render::fullscreen_lines(&fullscreen, 80);
+    assert!(lines.iter().any(|line| line.text() == " keep inline "));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.text().contains("> keep inline"))
+    );
 }
 
 #[test]

@@ -20,6 +20,7 @@ pub mod footer;
 pub mod git;
 pub mod golden;
 pub mod keys;
+pub mod markdown;
 pub mod render;
 pub mod shell;
 pub mod startup;
@@ -59,6 +60,7 @@ use editor::Editor;
 use footer::FooterState;
 use keys::KeyAction;
 use keys::ScrollAction;
+use startup::HeaderState;
 use startup::StartupInfo;
 use status::Status;
 use terminal::TerminalGuard;
@@ -90,6 +92,8 @@ pub struct UiState {
     pub mode: ViewportMode,
     /// Fullscreen footer values (cwd, git branch, session name, thinking).
     pub footer: FooterState,
+    /// Fullscreen startup header and loaded-resources block.
+    pub header: HeaderState,
     /// Shared with the observer: retry callbacks update the editor border.
     pub activity: Rc<Cell<activity::Activity>>,
     /// Spinner frame, advanced by [`UiState::tick`].
@@ -109,6 +113,7 @@ impl UiState {
             scroll: ScrollView::new(),
             mode: ViewportMode::Inline,
             footer: FooterState::default(),
+            header: HeaderState::default(),
             activity: Rc::new(Cell::new(activity::Activity::Idle)),
             spinner_frame: 0,
         }
@@ -159,6 +164,24 @@ impl UiState {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Record the startup summary for the active viewport.
+    ///
+    /// Fullscreen renders it as a header block at the top of the transcript;
+    /// Inline keeps the v1 behavior of appending plain startup lines.
+    pub fn set_startup(
+        &mut self,
+        info: &StartupInfo,
+        quiet: crate::config::settings::QuietStartup,
+    ) {
+        self.header = HeaderState::from_startup(info, quiet);
+        if self.mode.is_fullscreen() {
+            return;
+        }
+        for line in startup::lines(info, quiet) {
+            self.push(LineKind::Startup, line);
         }
     }
 
@@ -242,9 +265,7 @@ pub async fn run(
         &base.context_files,
         startup::ResourceCounts::new(base.skills.len(), base.prompt_templates.len()),
     );
-    for line in startup::lines(&info, base.quiet_startup) {
-        ui.push(LineKind::Startup, line);
-    }
+    ui.set_startup(&info, base.quiet_startup);
     ui.completion.set_extras(commands::resource_candidates(
         &base.skills,
         &base.prompt_templates,

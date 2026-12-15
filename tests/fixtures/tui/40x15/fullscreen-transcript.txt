@@ -1,13 +1,13 @@
-assistant line 50                      │
-assistant line 51                      │
-assistant line 52                      │
-assistant line 53                      │
-assistant line 54                      │
-assistant line 55                      │
-assistant line 56                      │
-assistant line 57                      │
-assistant line 58                      │
-assistant line 59                      █
+• assistant line 50                    │
+• assistant line 51                    │
+• assistant line 52                    │
+• assistant line 53                    │
+• assistant line 54                    │
+• assistant line 55                    │
+• assistant line 56                    │
+• assistant line 57                    │
+• assistant line 58                    │
+• assistant line 59                    █
 ────────────────────────────────────────
 
 ────────────────────────────────────────

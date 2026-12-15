@@ -2,10 +2,20 @@
 
 use std::path::Path;
 
+use ratatui::style::{Color, Modifier, Style};
+
+use super::markdown::{self, StyledLine, StyledSpan};
 use crate::config::settings::QuietStartup;
 
 /// Shortcut hint shown by the full summary and by `quietStartup: "header"`.
 pub const SHORTCUT_HINT: &str = "keys: Enter send · Ctrl+J newline · Ctrl+O expand tool output · Ctrl+T thinking · Ctrl+L models · Shift+Tab thinking level · Tab complete · Esc abort · Ctrl+C exit · Ctrl+D exit";
+
+/// Shortcut hint used by the Fullscreen header (spec 11.11.2).
+///
+/// It is deliberately shorter than [`SHORTCUT_HINT`] so it stays readable in a
+/// 40-column terminal without a separate help screen.
+pub const HEADER_HINT: &str =
+    "Enter send · Ctrl+J newline · Ctrl+O tools · Ctrl+T thinking · Esc abort";
 
 /// Dynamic resource counts shown by the startup summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -83,11 +93,105 @@ impl StartupInfo {
             self.header(),
             format!("cwd: {}", self.cwd),
             format!("session: {}  {}", self.session_id, self.session),
-            format!(
-                "resources: {}",
-                resource_summary(&self.context_files, self.skills, self.prompts)
-            ),
+            format!("resources: {}", self.resource_summary()),
         ]
+    }
+
+    /// `AGENTS.md, 2 skills, 3 prompts` (spec section 11.7).
+    pub fn resource_summary(&self) -> String {
+        resource_summary(&self.context_files, self.skills, self.prompts)
+    }
+}
+
+/// Fullscreen startup header plus the loaded-resources block state.
+///
+/// The block data comes from [`StartupInfo`], so Fullscreen does not maintain a
+/// second copy of the context-file, skill, or prompt counts. Collapse state is
+/// part of this state, not of the render call, so a resize keeps it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeaderState {
+    pub info: Option<StartupInfo>,
+    pub show_hint: bool,
+    pub show_resources: bool,
+    pub resources_expanded: bool,
+}
+
+impl HeaderState {
+    /// Build the header for the configured `quietStartup` level.
+    pub fn from_startup(info: &StartupInfo, quiet: QuietStartup) -> Self {
+        Self {
+            info: Some(info.clone()),
+            show_hint: !matches!(quiet, QuietStartup::True),
+            show_resources: matches!(quiet, QuietStartup::False),
+            resources_expanded: false,
+        }
+    }
+
+    /// Toggle the loaded-resources block. Mouse and key bindings land in
+    /// TUI-09; this ticket only owns the state and the rendering.
+    pub fn toggle_resources(&mut self) -> bool {
+        self.resources_expanded = !self.resources_expanded;
+        self.resources_expanded
+    }
+
+    /// Render the header and resource block at `width` columns.
+    pub fn render(&self, width: usize) -> Vec<StyledLine> {
+        let Some(info) = &self.info else {
+            return Vec::new();
+        };
+        let width = width.max(1);
+        let title = Style::default().add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(Color::DarkGray);
+
+        let mut lines = Vec::new();
+        let header = vec![
+            StyledSpan::styled("picro", title),
+            StyledSpan::styled(format!(" v{}", info.version), title),
+            StyledSpan::styled(format!("  {}  thinking={}", info.model, info.thinking), dim),
+        ];
+        lines.extend(markdown::wrap(&header, width));
+
+        if self.show_hint {
+            lines.extend(markdown::plain_lines(HEADER_HINT, width, dim));
+        }
+
+        if self.show_resources {
+            if self.resources_expanded {
+                lines.extend(markdown::plain_lines("▾ resources", width, dim));
+                let context = if info.context_files.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    info.context_files.join(", ")
+                };
+                lines.extend(markdown::plain_lines(
+                    &format!("  context files: {context}"),
+                    width,
+                    dim,
+                ));
+                lines.extend(markdown::plain_lines(
+                    &format!("  skills: {}", info.skills),
+                    width,
+                    dim,
+                ));
+                lines.extend(markdown::plain_lines(
+                    &format!("  prompts: {}", info.prompts),
+                    width,
+                    dim,
+                ));
+            } else {
+                lines.extend(markdown::plain_lines(
+                    &format!("▸ resources: {}", info.resource_summary()),
+                    width,
+                    dim,
+                ));
+            }
+        }
+
+        // Separate the header from the first chat block.
+        if !lines.is_empty() {
+            lines.push(StyledLine::blank());
+        }
+        lines
     }
 }
 
@@ -168,6 +272,52 @@ mod tests {
                 SHORTCUT_HINT,
             ]
         );
+    }
+
+    #[test]
+    fn the_header_renders_the_product_version_and_short_hint() {
+        let header = HeaderState::from_startup(&info(), QuietStartup::False);
+        let lines = header.render(80);
+        let texts: Vec<String> = lines.iter().map(StyledLine::text).collect();
+        assert_eq!(texts[0], "picro v0.1.0  openai/gpt-5.1  thinking=medium");
+        assert_eq!(texts[1], HEADER_HINT);
+        assert_eq!(texts[2], "▸ resources: AGENTS.md, 2 skills, 3 prompts");
+        assert_eq!(texts.last().unwrap(), "");
+        assert!(lines.iter().all(|line| line.width() <= 80));
+
+        let expanded = {
+            let mut header = HeaderState::from_startup(&info(), QuietStartup::False);
+            assert!(header.toggle_resources());
+            header
+        };
+        let texts: Vec<String> = expanded.render(40).iter().map(StyledLine::text).collect();
+        assert!(texts.iter().any(|line| line == "▾ resources"));
+        assert!(
+            texts
+                .iter()
+                .any(|line| line == "  context files: AGENTS.md")
+        );
+        assert!(texts.iter().any(|line| line == "  skills: 2"));
+        assert!(texts.iter().any(|line| line == "  prompts: 3"));
+        assert!(expanded.resources_expanded);
+    }
+
+    #[test]
+    fn quiet_startup_controls_the_fullscreen_header_sections() {
+        let quiet = HeaderState::from_startup(&info(), QuietStartup::True);
+        let texts: Vec<String> = quiet.render(80).iter().map(StyledLine::text).collect();
+        assert_eq!(
+            texts,
+            vec!["picro v0.1.0  openai/gpt-5.1  thinking=medium", ""]
+        );
+
+        let header = HeaderState::from_startup(&info(), QuietStartup::Header);
+        let texts: Vec<String> = header.render(80).iter().map(StyledLine::text).collect();
+        assert_eq!(texts[0], "picro v0.1.0  openai/gpt-5.1  thinking=medium");
+        assert_eq!(texts[1], HEADER_HINT);
+        assert!(!texts.iter().any(|line| line.contains("resources")));
+
+        assert!(HeaderState::default().render(80).is_empty());
     }
 
     #[test]

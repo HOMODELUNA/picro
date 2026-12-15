@@ -18,6 +18,7 @@ use super::completion::CompletionState;
 use super::dock;
 use super::editor::{Editor, MAX_EDITOR_LINES};
 use super::footer;
+use super::markdown::{self, StyledLine, StyledSpan};
 use super::status::Status;
 use super::transcript::{Line as TranscriptLine, LineKind, TAIL_LINES, Transcript};
 use super::viewport::Scrollbar;
@@ -289,6 +290,55 @@ fn text_width(text: &str) -> u16 {
     u16::try_from(unicode_width::UnicodeWidthStr::width(text)).unwrap_or(u16::MAX)
 }
 
+/// Render the Fullscreen document: the startup header and loaded resources
+/// followed by the transcript blocks.
+///
+/// User messages become padded background blocks (no `> ` marker), assistant
+/// blocks go through [`markdown::render`], and every other line keeps its
+/// Inline styling. The result is one physical-line list, so the streaming block
+/// is re-rendered in place every frame while the scroll model keeps the user's
+/// position unless the view follows the end.
+pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
+    let width = width.max(1);
+    let mut lines = ui.header.render(width);
+    let blocks = ui.transcript.borrow().blocks();
+
+    for block in blocks {
+        match block.kind {
+            LineKind::User => {
+                separate_block(&mut lines);
+                lines.extend(markdown::user_message(&block.text, width));
+            }
+            LineKind::Assistant => {
+                separate_block(&mut lines);
+                lines.extend(markdown::render(&block.text, width));
+            }
+            kind => {
+                let style = line_style(kind, false);
+                for part in block.text.split('\n') {
+                    if part.is_empty() {
+                        lines.push(StyledLine::blank());
+                    } else {
+                        lines.extend(markdown::wrap(&[StyledSpan::styled(part, style)], width));
+                    }
+                }
+            }
+        }
+    }
+
+    while lines.last().is_some_and(StyledLine::is_blank) {
+        lines.pop();
+    }
+    lines
+}
+
+/// Insert one blank row between two chat blocks.
+fn separate_block(lines: &mut Vec<StyledLine>) {
+    if lines.last().is_some_and(|line| !line.is_blank()) {
+        lines.push(StyledLine::blank());
+    }
+}
+
 fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if area.height == 0 || area.width == 0 {
         ui.scroll.set_layout(0, area.height as usize);
@@ -299,11 +349,11 @@ fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     // Measure with the full width first, then rewrap when the column is needed
     // so lines never run under the scrollbar.
     let mut width = area.width as usize;
-    let mut lines = ui.transcript.borrow().physical(width);
+    let mut lines = fullscreen_lines(ui, width);
     let scrollbar = lines.len() > area.height as usize;
     if scrollbar && width > 1 {
         width -= 1;
-        lines = ui.transcript.borrow().physical(width);
+        lines = fullscreen_lines(ui, width);
     }
 
     ui.scroll.set_layout(lines.len(), area.height as usize);
@@ -312,7 +362,7 @@ fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         .get(range.clone())
         .unwrap_or_default()
         .iter()
-        .map(|line| transcript_line(line, ui.no_color))
+        .map(|line| styled_line(line, width, ui.no_color))
         .collect::<Vec<_>>();
     let text_area = Rect {
         width: width as u16,
@@ -325,6 +375,46 @@ fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
             draw_scrollbar(frame.buffer_mut(), area, bar, ui.no_color);
         }
     }
+}
+
+/// Convert one Markdown/block line to a ratatui line at `width` columns.
+///
+/// Background blocks are padded with spaces so the background reaches both
+/// edges. `NO_COLOR` drops foreground and background colors but keeps text
+/// modifiers.
+fn styled_line(line: &StyledLine, width: usize, no_color: bool) -> Line<'static> {
+    let mut spans = line
+        .spans
+        .iter()
+        .map(|span| {
+            let style = if no_color {
+                without_colors(span.style)
+            } else {
+                span.style
+            };
+            Span::styled(span.text.clone(), style)
+        })
+        .collect::<Vec<_>>();
+
+    if let Some(background) = line.background {
+        let used = line.width().min(width);
+        if used < width {
+            let style = if no_color {
+                Style::default()
+            } else {
+                Style::default().bg(background)
+            };
+            spans.push(Span::styled(" ".repeat(width - used), style));
+        }
+    }
+
+    Line::from(spans)
+}
+
+fn without_colors(style: Style) -> Style {
+    let mut plain = Style::new().add_modifier(style.add_modifier);
+    plain.sub_modifier = style.sub_modifier;
+    plain
 }
 
 fn draw_scrollbar(buf: &mut Buffer, area: Rect, bar: Scrollbar, no_color: bool) {

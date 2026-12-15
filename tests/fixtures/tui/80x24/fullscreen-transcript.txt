@@ -1,22 +1,22 @@
-assistant line 41                                                              │
-assistant line 42                                                              │
-assistant line 43                                                              │
-assistant line 44                                                              │
-assistant line 45                                                              │
-assistant line 46                                                              │
-assistant line 47                                                              │
-assistant line 48                                                              │
-assistant line 49                                                              │
-assistant line 50                                                              │
-assistant line 51                                                              │
-assistant line 52                                                              │
-assistant line 53                                                              │
-assistant line 54                                                              │
-assistant line 55                                                              █
-assistant line 56                                                              █
-assistant line 57                                                              █
-assistant line 58                                                              █
-assistant line 59                                                              █
+• assistant line 41                                                            │
+• assistant line 42                                                            │
+• assistant line 43                                                            │
+• assistant line 44                                                            │
+• assistant line 45                                                            │
+• assistant line 46                                                            │
+• assistant line 47                                                            │
+• assistant line 48                                                            │
+• assistant line 49                                                            │
+• assistant line 50                                                            │
+• assistant line 51                                                            │
+• assistant line 52                                                            │
+• assistant line 53                                                            │
+• assistant line 54                                                            │
+• assistant line 55                                                            █
+• assistant line 56                                                            █
+• assistant line 57                                                            █
+• assistant line 58                                                            █
+• assistant line 59                                                            █
 ────────────────────────────────────────────────────────────────────────────────
 
 ────────────────────────────────────────────────────────────────────────────────

@@ -33,17 +33,44 @@ pub enum LineKind {
 /// One logical transcript line. `text` is already display-ready: user and
 /// thinking prefixes are applied when the line is created, so wrapping and
 /// committing never have to know the role.
+///
+/// `block` groups consecutive lines that belong to the same message. Inline
+/// rendering keeps using the flat line list, while Fullscreen groups lines by
+/// block so user messages and assistant Markdown are rendered as one unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub kind: LineKind,
     pub text: String,
+    block: usize,
 }
 
 impl Line {
     pub fn new(kind: LineKind, text: impl Into<String>) -> Self {
-        let text = text.into().replace('\t', "    ");
-        Self { kind, text }
+        Self::in_block(kind, text, 0)
     }
+
+    fn in_block(kind: LineKind, text: impl Into<String>, block: usize) -> Self {
+        let text = text.into().replace('\t', "    ");
+        Self { kind, text, block }
+    }
+
+    /// Identifier shared by every logical line of one message.
+    pub fn block(&self) -> usize {
+        self.block
+    }
+}
+
+/// One message-sized group of logical lines.
+///
+/// Fullscreen block renderers consume these instead of the flat line list.
+/// `text` is the un-prefixed logical text: user messages lose their Inline
+/// `> ` marker so Fullscreen can draw its own background block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub kind: LineKind,
+    pub text: String,
+    /// True for the block that is still receiving provider deltas.
+    pub streaming: bool,
 }
 
 /// Completed and streaming transcript lines.
@@ -52,6 +79,7 @@ pub struct Transcript {
     lines: Vec<Line>,
     streaming: Option<Line>,
     committed: usize,
+    next_block: usize,
 }
 
 impl Transcript {
@@ -59,39 +87,61 @@ impl Transcript {
         Self::default()
     }
 
-    /// Append one completed logical line.
+    fn allocate_block(&mut self) -> usize {
+        let block = self.next_block;
+        self.next_block += 1;
+        block
+    }
+
+    /// Append one completed logical line as its own block.
     pub fn push(&mut self, kind: LineKind, text: impl Into<String>) {
-        self.lines.push(Line::new(kind, text));
+        let block = self.allocate_block();
+        self.lines.push(Line::in_block(kind, text, block));
     }
 
     /// Append one completed line per newline-separated part of `text`.
+    ///
+    /// Every part belongs to the same block so Fullscreen renders the message
+    /// as one Markdown document.
     pub fn push_multiline(&mut self, kind: LineKind, text: &str) {
+        let block = self.allocate_block();
         for part in text.split('\n') {
-            self.push(kind, part);
+            self.lines.push(Line::in_block(kind, part, block));
         }
     }
 
     /// Append a user message with the spec's `> ` prefix. Continuation lines
     /// keep the two-column indent instead of repeating the prompt marker.
     pub fn push_user(&mut self, text: &str) {
+        let block = self.allocate_block();
         for (index, part) in text.split('\n').enumerate() {
             let prefix = if index == 0 { "> " } else { "  " };
-            self.push(LineKind::User, format!("{prefix}{part}"));
+            self.lines.push(Line::in_block(
+                LineKind::User,
+                format!("{prefix}{part}"),
+                block,
+            ));
         }
     }
 
     /// Append thinking text with the dark `[thinking] ` prefix on every logical
     /// line.
     pub fn push_thinking(&mut self, text: &str) {
+        let block = self.allocate_block();
         for part in text.split('\n') {
-            self.push(LineKind::Thinking, format!("{THINKING_PREFIX}{part}"));
+            self.lines.push(Line::in_block(
+                LineKind::Thinking,
+                format!("{THINKING_PREFIX}{part}"),
+                block,
+            ));
         }
     }
 
     /// Start streaming a new block. A partially streamed block is finished first.
     pub fn begin_stream(&mut self, kind: LineKind) {
         self.finish_stream();
-        self.streaming = Some(Line::new(kind, String::new()));
+        let block = self.allocate_block();
+        self.streaming = Some(Line::in_block(kind, String::new(), block));
     }
 
     /// Append a provider delta, splitting completed lines into the transcript.
@@ -108,18 +158,24 @@ impl Transcript {
             self.finish_stream();
         }
 
-        let mut current = self
-            .streaming
-            .take()
-            .unwrap_or_else(|| Line::new(kind, String::new()));
+        let mut current = match self.streaming.take() {
+            Some(line) => line,
+            None => {
+                let block = self.allocate_block();
+                Line::in_block(kind, String::new(), block)
+            }
+        };
         if current.text.is_empty() && kind == LineKind::Thinking {
             current.text.push_str(THINKING_PREFIX);
         }
 
         for (index, part) in delta.split('\n').enumerate() {
             if index > 0 {
-                self.lines
-                    .push(Line::new(kind, std::mem::take(&mut current.text)));
+                self.lines.push(Line::in_block(
+                    kind,
+                    std::mem::take(&mut current.text),
+                    current.block,
+                ));
                 if kind == LineKind::Thinking {
                     current.text.push_str(THINKING_PREFIX);
                 }
@@ -149,6 +205,39 @@ impl Transcript {
     /// Number of physical lines already returned by [`Self::commit`].
     pub fn committed_physical(&self) -> usize {
         self.committed
+    }
+
+    /// Message-sized blocks, oldest first.
+    ///
+    /// Fullscreen uses these for Markdown and background-block rendering. The
+    /// streaming block is last and keeps its partial text so a redraw always
+    /// replaces the current block instead of appending to it.
+    pub fn blocks(&self) -> Vec<Block> {
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut current: Option<(usize, LineKind)> = None;
+        let mut append = |line: &Line, streaming: bool| {
+            let text = block_line_text(line);
+            if current == Some((line.block, line.kind)) {
+                let block = blocks.last_mut().expect("a grouped line has a block");
+                block.text.push('\n');
+                block.text.push_str(&text);
+                block.streaming |= streaming;
+            } else {
+                blocks.push(Block {
+                    kind: line.kind,
+                    text,
+                    streaming,
+                });
+                current = Some((line.block, line.kind));
+            }
+        };
+        for line in &self.lines {
+            append(line, false);
+        }
+        if let Some(line) = &self.streaming {
+            append(line, true);
+        }
+        blocks
     }
 
     /// Every physical (wrapped) line, oldest first.
@@ -192,11 +281,12 @@ impl Transcript {
             if chunks.len() <= 1 {
                 let line = self.lines.remove(0);
                 self.committed += 1;
-                committed.push(Line::new(line.kind, line.text));
+                committed.push(Line::in_block(line.kind, line.text, line.block));
             } else {
                 let kind = first.kind;
+                let block = first.block;
                 self.committed += 1;
-                committed.push(Line::new(kind, chunks[0].clone()));
+                committed.push(Line::in_block(kind, chunks[0].clone(), block));
                 self.lines[0].text = chunks[1..].concat();
             }
         }
@@ -217,11 +307,27 @@ impl Transcript {
     }
 }
 
+/// Logical text of one line inside its block.
+///
+/// Inline user lines carry the `> ` prompt marker (two-space continuation);
+/// Fullscreen draws its own block so the marker is stripped here.
+fn block_line_text(line: &Line) -> String {
+    match line.kind {
+        LineKind::User => line
+            .text
+            .strip_prefix("> ")
+            .or_else(|| line.text.strip_prefix("  "))
+            .unwrap_or(&line.text)
+            .to_string(),
+        _ => line.text.clone(),
+    }
+}
+
 /// Wrap one logical line into physical lines at `width` display columns.
 pub fn wrap_line(line: &Line, width: usize) -> Vec<Line> {
     wrap_text(&line.text, width)
         .into_iter()
-        .map(|text| Line::new(line.kind, text))
+        .map(|text| Line::in_block(line.kind, text, line.block))
         .collect()
 }
 
@@ -261,6 +367,56 @@ mod tests {
 
     fn texts(lines: &[Line]) -> Vec<&str> {
         lines.iter().map(|line| line.text.as_str()).collect()
+    }
+
+    #[test]
+    fn blocks_group_message_lines_and_strip_the_inline_user_prefix() {
+        let mut transcript = Transcript::new();
+        transcript.push_user("hello\nworld");
+        assert_eq!(
+            transcript.blocks(),
+            vec![Block {
+                kind: LineKind::User,
+                text: "hello\nworld".to_string(),
+                streaming: false,
+            }]
+        );
+        // Inline still sees the `> ` marker.
+        assert_eq!(texts(transcript.lines()), vec!["> hello", "  world"]);
+    }
+
+    #[test]
+    fn separate_pushes_start_new_blocks() {
+        let mut transcript = Transcript::new();
+        transcript.push_multiline(LineKind::Assistant, "one\ntwo");
+        transcript.push(LineKind::Info, "note");
+        transcript.push(LineKind::Assistant, "three");
+        assert_eq!(
+            transcript
+                .blocks()
+                .iter()
+                .map(|block| (block.kind, block.text.as_str(), block.streaming))
+                .collect::<Vec<_>>(),
+            vec![
+                (LineKind::Assistant, "one\ntwo", false),
+                (LineKind::Info, "note", false),
+                (LineKind::Assistant, "three", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_streaming_block_is_last_and_flagged() {
+        let mut transcript = Transcript::new();
+        transcript.push_user("ask");
+        transcript.stream(LineKind::Assistant, "partial\nsecond");
+        let blocks = transcript.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].text, "partial\nsecond");
+        assert!(blocks[1].streaming);
+        transcript.stream(LineKind::Assistant, " more");
+        transcript.finish_stream();
+        assert!(!transcript.blocks()[1].streaming);
     }
 
     #[test]

@@ -309,6 +309,7 @@ pub struct AssistantRecord<'a> {
 pub struct Session {
     id: String,
     cwd: PathBuf,
+    header: SessionHeader,
     file: Option<PathBuf>,
     store: Option<Store>,
     entries: Vec<Entry>,
@@ -330,9 +331,11 @@ impl Session {
             }
             None => new_session_id(),
         };
+        let header = SessionHeader::new(&id, cwd.to_string_lossy(), now_iso());
         Ok(Self {
             id,
             cwd: cwd.to_path_buf(),
+            header,
             file: None,
             store: None,
             entries: Vec::new(),
@@ -374,6 +377,7 @@ impl Session {
             return Ok(Self {
                 id,
                 cwd: cwd.to_path_buf(),
+                header,
                 file: Some(store.path().to_path_buf()),
                 store: Some(store),
                 entries: Vec::new(),
@@ -401,7 +405,8 @@ impl Session {
 
         let entries = store::parse_entries(&text);
         Ok(Self::from_entries(
-            header.id,
+            header.id.clone(),
+            header,
             cwd.to_path_buf(),
             Some(store),
             entries,
@@ -429,6 +434,7 @@ impl Session {
 
     fn from_entries(
         id: String,
+        header: SessionHeader,
         cwd: PathBuf,
         store: Option<Store>,
         entries: Vec<Entry>,
@@ -451,6 +457,7 @@ impl Session {
         let mut session = Self {
             id,
             cwd,
+            header,
             file,
             store,
             entries,
@@ -507,6 +514,14 @@ impl Session {
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    /// The session header written on the first line of the file.
+    ///
+    /// In-memory sessions carry the header they would have written, so JSON
+    /// mode can emit the same first record for `--no-session`.
+    pub fn header(&self) -> &SessionHeader {
+        &self.header
     }
 
     /// Absolute session file path; `None` for in-memory sessions.
@@ -592,7 +607,15 @@ impl Session {
 
     /// Append a user message.
     pub fn append_user(&mut self, content: &str) -> Result<String, AppError> {
-        self.append_message(SessionMessage::user(content, now_ms()))
+        self.append_user_at(content, now_ms())
+    }
+
+    /// Append a user message with an explicit timestamp.
+    ///
+    /// JSON mode reuses the recorded timestamp for its `message_start` and
+    /// `message_end` records.
+    pub fn append_user_at(&mut self, content: &str, timestamp: i64) -> Result<String, AppError> {
+        self.append_message(SessionMessage::user(content, timestamp))
     }
 
     /// Append a complete assistant message, including provider errors and aborts.

@@ -1,0 +1,40 @@
+picro v0.1.0  openai/gpt-5.1  thinking=medium
+Enter send · Ctrl+J newline · Ctrl+O tools · Ctrl+T thinking · Esc abort
+▸ resources: AGENTS.md, 2 skills, 3 prompts
+
+ read the transcript source
+
+✓ read src/tui/transcript.rs [1-40]                                                                                 12ms
+       1 | pub fn step_1() {}
+       2 | pub fn step_2() {}
+       3 | pub fn step_3() {}
+       4 | pub fn step_4() {}
+       5 | pub fn step_5() {}
+       6 | pub fn step_6() {}
+       7 | pub fn step_7() {}
+       8 | pub fn step_8() {}
+       9 | pub fn step_9() {}
+      10 | pub fn step_10() {}
+  ... (18 more lines, Ctrl+O to expand)
+
+ now run the tests
+
+✓ bash $ cargo test tui                                                                                             1.5s
+  test case_1 ... ok
+  test case_2 ... ok
+  test case_3 ... ok
+  test case_4 ... ok
+  test case_5 ... ok
+  test case_6 ... ok
+  test case_7 ... ok
+  test case_8 ... ok
+  test case_9 ... ok
+  test case_10 ... ok
+  ... (15 more lines, Ctrl+O to expand)
+  [Showing lines 6-25 of 100. Full output: /tmp/picro-bash-1.log]
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k W0 12.0%/$0.004                                                                   openai/gpt-5.1 • medium

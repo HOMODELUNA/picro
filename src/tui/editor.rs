@@ -45,10 +45,26 @@ pub struct EditorView {
     pub lines: Vec<String>,
     /// Index of the first visible row in the wrapped buffer.
     pub offset: usize,
+    /// Number of wrapped rows in the whole buffer.
+    pub total: usize,
     /// Cursor row relative to the first visible row.
     pub cursor_row: usize,
     /// Cursor display column.
     pub cursor_col: u16,
+}
+
+impl EditorView {
+    /// Wrapped rows hidden above the visible window.
+    pub fn hidden_above(&self) -> usize {
+        self.offset
+    }
+
+    /// Wrapped rows hidden below the visible window.
+    pub fn hidden_below(&self) -> usize {
+        self.total
+            .saturating_sub(self.offset)
+            .saturating_sub(self.lines.len())
+    }
 }
 
 impl Editor {
@@ -310,6 +326,18 @@ impl Editor {
         self.col = start + replacement.len();
     }
 
+    /// Number of wrapped rows the buffer needs at `width` columns.
+    ///
+    /// The fullscreen dock uses this to grow the editor with its content up to
+    /// the terminal-height cap instead of always reserving the cap.
+    pub fn wrapped_line_count(&self, width: usize) -> usize {
+        let width = width.max(1);
+        self.lines
+            .iter()
+            .map(|line| wrap_graphemes(line, width).len())
+            .sum()
+    }
+
     /// Wrapped physical rows, the vertical scroll offset, and the cursor
     /// position within `max_lines` visible rows.
     pub fn view(&self, width: usize, max_lines: usize) -> EditorView {
@@ -341,6 +369,7 @@ impl Editor {
         EditorView {
             lines,
             offset,
+            total: all.len(),
             cursor_row: cursor_visual_row - offset,
             cursor_col: cursor_col as u16,
         }
@@ -551,6 +580,26 @@ mod tests {
         assert_eq!(view.lines.len(), MAX_EDITOR_LINES);
         assert_eq!(view.cursor_row, MAX_EDITOR_LINES - 1);
         assert_eq!(view.lines.last().unwrap(), "7");
+        assert_eq!(view.total, 8);
+        assert_eq!(view.hidden_above(), 2);
+        assert_eq!(view.hidden_below(), 0);
+    }
+
+    #[test]
+    fn the_wrapped_line_count_matches_the_view_total() {
+        let editor = with_text("one\ntwo two\nthree");
+        assert_eq!(editor.wrapped_line_count(40), 3);
+        assert_eq!(
+            editor.wrapped_line_count(40),
+            editor.view(40, MAX_EDITOR_LINES).total
+        );
+        // Narrow widths wrap each logical line into several physical rows.
+        assert_eq!(editor.wrapped_line_count(4), 5);
+
+        let scrolled = with_text("0\n1\n2\n3\n4");
+        let view = scrolled.view(10, 2);
+        assert_eq!(view.hidden_above(), 3);
+        assert_eq!(view.hidden_below(), 0);
     }
 
     #[test]

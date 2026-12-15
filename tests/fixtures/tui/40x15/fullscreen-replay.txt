@@ -1,0 +1,15 @@
+                                       │
+ List the files.                       │
+                                       │
+Running ls.                            │
+                                       █
+✓ bash $ ls                            █
+  a.txt                                █
+  b.txt                                █
+                                       █
+Two files: a.txt and b.txt.            █
+────────────────────────────────────────
+
+────────────────────────────────────────
+~/src/picro (feat/tui) • Linear demo
+↑1.2k ↓300 R5k … openai/gpt-5.1 • medium

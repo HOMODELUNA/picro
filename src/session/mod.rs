@@ -567,6 +567,17 @@ impl Session {
         &self.entries
     }
 
+    /// Entries of the current branch that are still active after compaction.
+    ///
+    /// This is the same compaction-aware boundary [`Self::history`] is
+    /// projected from, so UI replay can rebuild the transcript from entries
+    /// without duplicating the branch walk or the `firstKeptEntryId` rules.
+    /// The newest `compaction` entry comes first, followed by the retained
+    /// entries and every later entry.
+    pub fn replay_entries(&self) -> Vec<&Entry> {
+        build_context_entries(&self.branch())
+    }
+
     fn new_entry_id(&self) -> String {
         for _ in 0..100 {
             let candidate = Uuid::new_v4().simple().to_string()[..8].to_string();

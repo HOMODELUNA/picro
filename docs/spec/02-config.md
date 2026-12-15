@@ -81,7 +81,7 @@ agent 目录默认 `~/.pi/agent`，项目配置在 `<cwd>/.pi`。
 | `enableSkillCommands` | bool | `true` | 支持 |
 | `skills` | string[] | `[]` | 支持 |
 | `prompts` | string[] | `[]` | 支持 |
-| `tuiMode` | `regular|fullscreen` | `fullscreen` | v1 始终使用 inline（滚动式）；项目设置里的 `fullscreen` 不报错，静默按 inline 运行 |
+| `tuiMode` | `fullscreen|inline|regular` | `fullscreen` | v0.2 默认 fullscreen（alternate screen）；`inline` 和 `regular` 走 v1 的 inline 视口。非法值报错 |
 | `theme` | string | `system` | 忽略并警告 |
 | `transport` | enum | `auto` | 忽略；只使用 HTTP |
 | `packages` | array | `[]` | 忽略并警告 |

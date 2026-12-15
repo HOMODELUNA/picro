@@ -18,16 +18,16 @@ TuiApp
 
 `Transcript` 是独立于渲染的纯数据。v1 和后续全屏模式共用同一个 `Transcript`、`Editor` 和事件处理，只替换渲染目标。
 
-视口模式：
+视口模式（v1 / v0.2）：
 
-| 模式 | v1 | 说明 |
-|---|---|---|
-| `Inline` | 默认 | 使用终端正常 scrollback，底部固定一个 inline viewport |
-| `Fullscreen` | 后续 | alternate screen，Transcript 在窗口内滚动 |
+| 模式 | v1 | v0.2 | 说明 |
+|---|---|---|---|
+| `Inline` | 默认 | 兼容模式 | 使用终端正常 scrollback，底部固定一个 inline viewport |
+| `Fullscreen` | 静默降级为 `Inline` | 默认 | alternate screen，Transcript 在窗口内滚动 |
 
-`tuiMode` 的设置值 `regular` 映射到 `Inline`。v1 中 `fullscreen` 静默按 `Inline` 运行，不报错。`--tui-mode fullscreen` 在 CLI 上明确拒绝（见 4.6），避免用户误以为已启用全屏。
+`tuiMode` 的取值是 `fullscreen`、`inline`、`regular`；`regular` 是 pi 的旧名，映射到 `Inline`。`--tui-mode` 接受同样的三个值（见 4.6）。v0.2 默认 `Fullscreen`，v1 默认 `Inline`。
 
-v1 不使用 alternate screen。退出、panic、SIGINT 时必须恢复光标、raw mode、bracketed paste 和鼠标模式。
+Inline 不使用 alternate screen。Fullscreen 进入 alternate screen 并启用鼠标捕获。两种模式在退出、panic、SIGINT 时都必须恢复光标、raw mode 和 bracketed paste，Fullscreen 还要恢复 alternate screen 和鼠标捕获（细节见 11.11.4）。
 
 ### 11.2 Inline 布局
 
@@ -58,6 +58,7 @@ v1 不使用 alternate screen。退出、panic、SIGINT 时必须恢复光标、
 - `@` 触发文件名补全：v1 仅补全 cwd 下路径的前缀；Tab 接受候选。
 - `/` 在行首触发 slash command 补全；Tab 接受候选。
 - 输入法组合区（IME）由终端处理；picro 只显示最终提交的字符。
+- Fullscreen 的 editor 有上下水平边框、1 列横向 padding，高度上限为 `max(5, 终端行数 * 30%)`；补全列表渲染在 editor 下方。Inline 的 editor 无边框，补全列表在上方（见 11.11.2）。
 
 ### 11.4 运行中的输入
 
@@ -78,23 +79,27 @@ v1 在模型流式输出或工具执行期间禁用编辑器，只接受：
 | Esc | 中止当前运行；空闲时清空输入 |
 | Ctrl+C | 有运行时中止；空闲且输入为空时退出；否则清空输入 |
 | Ctrl+D | 空输入时退出 |
-| Ctrl+O | 展开最近一次工具输出（以新块追加） |
-| Ctrl+T | 切换后续 thinking 的显示 |
+| Ctrl+O | Inline：展开最近一次工具输出（以新块追加）；Fullscreen：展开/折叠最新工具卡片 |
+| Ctrl+T | Inline：切换后续 thinking 的显示；Fullscreen：折叠/展开当前 thinking 块并切换后续显示 |
 | Ctrl+L | 选择模型 |
 | Shift+Tab | 循环 thinking level |
 | ↑/↓ | 历史 |
 | Tab | 接受补全 |
-| PgUp/PgDn | v1 不拦截，交给终端 scrollback |
+| PgUp/PgDn | Fullscreen：上翻/下翻一页；Inline：v1 不拦截，交给终端 scrollback |
+| Home/End、g/G | Fullscreen：跳到最旧/最新内容；编辑器为空时才生效 |
+| 鼠标滚轮、左键 | Fullscreen：滚动 3 行；点击工具卡片、thinking 块或资源块展开/折叠 |
 
 终端不支持某组合键时，必须提供 slash command 等价物。
 
 ### 11.6 输出样式
 
-- 用户消息：`> ` 前缀 + 文本，加粗。
-- 助手文本：按行流式提交；默认不做完整 Markdown 排版。代码块用两空格缩进，围栏行保留为暗色。
+以下规则是 Inline（v1）的样式；Fullscreen 在 11.11.2 中改用 Markdown 和块渲染。
+
+- 用户消息：`> ` 前缀 + 文本，加粗。Fullscreen 改为带背景色的消息块，不加 `> ` 前缀。
+- 助手文本：按行流式提交；Inline 不做完整 Markdown 排版。代码块用两空格缩进，围栏行保留为暗色。Fullscreen 按 Markdown 渲染标题、列表、代码块、行内 code、粗体、斜体和链接文本。
 - thinking：`hideThinkingBlock` 为假时，以暗色 `[thinking]` 开头逐行显示；为真时不进入 Transcript，只保留在会话中。
-- 工具调用：单行 `name(args)` 摘要；参数 JSON 超过 120 字符时截断。
-- 工具结果：默认显示前 10 行；`Ctrl+O` 把最近一次结果以完整内容作为新块追加。错误用红色。
+- 工具调用：Inline 是单行 `name(args)` 摘要，参数 JSON 超过 120 字符时截断；Fullscreen 是独立卡片，带 pending/success/error 状态，`read`/`bash`/`edit`/`write` 有专用展示。
+- 工具结果：默认显示前 10 行；Inline 的 `Ctrl+O` 把最近一次结果以完整内容作为新块追加，Fullscreen 的 `Ctrl+O` 就地展开/折叠卡片。错误用红色。
 - 错误：`error:` 前缀，红色。
 - 每轮结束更新状态行，并追加一条信息行：
 
@@ -102,7 +107,7 @@ v1 在模型流式输出或工具执行期间禁用编辑器，只接受：
 [openai/gpt-5.1 · context 12% · 1.2k in / 300 out · $0.004]
 ```
 
-- 不引入主题系统；颜色使用 ratatui 的默认前景/红/绿/黄/暗色，遵循 `NO_COLOR`。
+- 不引入用户可配置的主题系统；颜色来自集中式 token（见 11.11.6），遵循 `NO_COLOR`。
 
 ### 11.7 启动摘要
 
@@ -156,3 +161,85 @@ resources: AGENTS.md, 2 skills, 3 prompts
 - 退出时按 `fullscreenExitOutput` 打印 transcript 摘要或恢复提示。
 
 迁移不得改变 `Transcript`、`Editor`、agent 事件和会话格式；只替换 `tui/render` 的视口实现。
+
+### 11.11 v0.2 parity 目标
+
+本节是 v0.2（TUI parity）的契约。v1 的默认模式是 `Inline`，v0.2 的默认模式是 `Fullscreen`（11.11.1）；11.1–11.10 描述的 Inline 行为继续有效，Fullscreen 的差异集中在本节。
+
+#### 11.11.1 模式
+
+| 模式 | v0.2 |
+|---|---|
+| `Fullscreen` | 默认模式。alternate screen，根布局是 transcript fill + 固定 dock |
+| `Inline` | 兼容模式。`tuiMode` 的 `regular` 和 `inline` 都映射到这里，保持 11.2 的 inline viewport 行为 |
+
+- Fullscreen 根布局：transcript 占满 dock 之上的全部剩余高度；dock 固定在底部，高度随内容收缩。
+- Inline 继续用 `insert_before` 把离开 tail 的行提交到终端 scrollback。
+
+#### 11.11.2 元素差异
+
+| 元素 | Fullscreen | Inline（兼容） |
+|---|---|---|
+| completion | 渲染在 editor 下方 | 保留在 editor 上方 |
+| editor | 有上下水平边框，无左右竖边框，高度上限 `max(5, 终端行数 * 30%)` | 保留现有无边框布局 |
+| 用户消息 | 不使用 `> ` 前缀，按带背景色的消息块渲染，左右各 1 列 padding | 保留 `> ` 前缀 |
+| 助手消息 | Markdown：段落、标题、列表、fenced code、行内 code、粗体、斜体、链接文本 | 纯文本逐行 |
+| thinking | 可折叠的 Markdown 块，暗色斜体；默认折叠状态由 `hideThinkingBlock` 决定 | `[thinking] ` 前缀逐行 |
+| 工具调用 | 独立卡片，pending/success/error 状态，`read`/`bash`/`edit`/`write` 专用展示，`edit` 显示 diff、`write` 显示新增行预览 | 单行 `name(args)` + 结果预览 |
+| header | 产品名、版本、模型、thinking、快捷键、可折叠的资源摘要 | 启动摘要作为普通行 |
+
+#### 11.11.3 dock 与 footer
+
+dock 自上而下固定为：
+
+```text
+pending messages
+status
+widgets above
+editor
+widgets below
+footer
+```
+
+- `status` 槽位保留在顺序中；v0.2 的 running / retry / compaction 状态渲染在 editor 上边框，因此该槽位高度为 0。
+- footer 固定两行：
+  - 第一行：cwd（home 显示为 `~`）、git branch、session name。
+  - 第二行：左侧 input / output / cache read / cache write / cost / context%，右侧 model 与 thinking level。
+- 宽度不足时先截断左侧，再省略右侧模型；context 超过 70% 视为 warning，超过 90% 视为 error。
+- 高度不足时按 11.11.7 降级。
+
+#### 11.11.4 终端恢复
+
+进入 Fullscreen 后，退出、panic、SIGINT 都必须恢复：
+
+- alternate screen
+- 鼠标捕获
+- raw mode
+- bracketed paste
+
+恢复顺序错误或遗漏任一项都视为 parity 回归。
+
+#### 11.11.5 快照基线
+
+TUI parity 用 `TestBackend` 的可见 frame 快照固定：
+
+- 尺寸：`120x40`、`80x24`、`40x15`。
+- 目录：`tests/fixtures/tui/<width>x<height>/`。
+- 快照只比较可见 frame，不比较终端 scrollback。
+
+`inline-*.txt` 是 Inline 当前行为的基线，任后变更都必须保留它们；`fullscreen-*.txt` 是 Fullscreen 的基线，可以随 Fullscreen 布局变更更新。
+
+#### 11.11.6 颜色 token
+
+所有颜色来自集中式 token：`text`、`muted`、`user`、`assistant`、`thinking`、tool pending/success/error、diff add/remove/context、`info`/`warning`/`error`/`success`、code block、inline code。渲染代码不得内联硬编码颜色。
+
+`NO_COLOR` 关闭全部前景色和背景色，但保留边框、标记、对齐和修饰符（粗体/斜体），因此结构不变。
+
+v0.2 仍不提供用户可配置的主题文件或主题切换。
+
+#### 11.11.7 窄屏与矮屏降级
+
+- 宽度不足：先截断 footer 左侧，再省略右侧模型；header 和消息按宽度换行。
+- `40x15` 下 header、transcript、editor、footer 各占独立行，不重叠。
+- 终端高度 ≥ 8 行时 footer 两行；3–7 行时降为一行，只保留 usage/context/model；小于 3 行时 footer 为 0 行。
+- 高度不足时优先保留 editor 和关键状态，transcript 至少保留 1 行。

@@ -1,0 +1,15 @@
+
+
+
+
+
+keys: Enter send · Ctrl+J newline · Ctrl
++O expand tool output · Ctrl+T thinking
+· Ctrl+L models · Shift+Tab thinking lev
+el · Tab complete · Esc abort · Ctrl+C e
+xit · Ctrl+D exit
+read({"path":"notes.txt"})
+  first line
+  second line
+
+[openai/gpt-5.1 · ctx 12% · 1.2k in / 30

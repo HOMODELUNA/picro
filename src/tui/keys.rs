@@ -31,6 +31,42 @@ pub enum KeyAction {
     Ignore,
 }
 
+/// Fullscreen transcript scroll actions (spec section 11.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAction {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// Map a key to a fullscreen scroll action.
+///
+/// `PgUp`/`PgDn` are otherwise unused by the editor, so they always scroll.
+/// `Home`/`End` and `g`/`G` only scroll when the editor is empty; with text in
+/// the buffer they keep their v1 editing behavior (cursor movement and text
+/// insertion). This keeps Inline mode unchanged because the event loop only
+/// consults this mapping in Fullscreen mode.
+pub fn scroll_action(key: KeyEvent, editor_empty: bool) -> Option<ScrollAction> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::PageUp => Some(ScrollAction::PageUp),
+        KeyCode::PageDown => Some(ScrollAction::PageDown),
+        KeyCode::Home if editor_empty && plain => Some(ScrollAction::Home),
+        KeyCode::End if editor_empty && plain => Some(ScrollAction::End),
+        KeyCode::Char('g') if editor_empty && plain => Some(ScrollAction::Home),
+        KeyCode::Char('G') if editor_empty && plain => Some(ScrollAction::End),
+        _ => None,
+    }
+}
+
 /// Apply a key event to the editor.
 ///
 /// `running` is true while a provider stream or tool call is active; only the
@@ -172,6 +208,56 @@ mod tests {
 
     fn press(editor: &mut Editor, code: KeyCode, modifiers: KeyModifiers) -> KeyAction {
         handle(editor, key(code, modifiers), false)
+    }
+
+    #[test]
+    fn fullscreen_scroll_keys_are_mapped_only_when_the_editor_is_empty() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let plain = KeyModifiers::NONE;
+
+        assert_eq!(
+            scroll_action(key(KeyCode::PageUp, plain), true),
+            Some(ScrollAction::PageUp)
+        );
+        assert_eq!(
+            scroll_action(key(KeyCode::PageDown, plain), false),
+            Some(ScrollAction::PageDown)
+        );
+        assert_eq!(
+            scroll_action(key(KeyCode::Home, plain), true),
+            Some(ScrollAction::Home)
+        );
+        assert_eq!(
+            scroll_action(key(KeyCode::End, plain), true),
+            Some(ScrollAction::End)
+        );
+        assert_eq!(
+            scroll_action(key(KeyCode::Char('g'), plain), true),
+            Some(ScrollAction::Home)
+        );
+        assert_eq!(
+            scroll_action(key(KeyCode::Char('G'), plain), true),
+            Some(ScrollAction::End)
+        );
+
+        // With text in the editor, Home/End and g/G keep their editing meaning.
+        assert_eq!(scroll_action(key(KeyCode::Home, plain), false), None);
+        assert_eq!(scroll_action(key(KeyCode::End, plain), false), None);
+        assert_eq!(scroll_action(key(KeyCode::Char('g'), plain), false), None);
+        assert_eq!(scroll_action(key(KeyCode::Char('G'), plain), false), None);
+
+        // Modified letters are not scroll shortcuts.
+        assert_eq!(
+            scroll_action(key(KeyCode::Char('g'), KeyModifiers::CONTROL), true),
+            None
+        );
+        assert_eq!(
+            scroll_action(key(KeyCode::PageUp, KeyModifiers::SHIFT), true),
+            Some(ScrollAction::PageUp)
+        );
+        let release =
+            KeyEvent::new_with_kind(KeyCode::PageUp, KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(scroll_action(release, true), None);
     }
 
     #[test]

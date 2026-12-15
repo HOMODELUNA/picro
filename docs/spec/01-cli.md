@@ -98,7 +98,9 @@ v1 暂不支持 `-r/--resume` 选择器与 `--fork`；传这些参数必须报�
 | `-na`, `--no-approve` | 本次不信任项目资源 |
 | `--offline` | 兼容参数；v1 不发起模型目录网络请求，因此无实际效果 |
 
-### 4.6 明确拒绝的 pi 参数
+### 4.6 TUI 模式与明确拒绝的 pi 参数
+
+`--tui-mode <mode>` 受支持，取值为 `fullscreen`、`inline`、`regular`（`regular` 等同于 `inline`）。默认值来自 `tuiMode` 设置（见 5.3），未设置时为 `fullscreen`；非法值报错并退出码 1。行为见 11.11。
 
 以下参数必须报错并退出码 1，不得静默忽略：
 
@@ -110,7 +112,6 @@ v1 暂不支持 `-r/--resume` 选择器与 `--fork`；传这些参数必须报�
 -e, --extension
 -ne, --no-extensions
 --theme, --use-theme, --no-themes
---tui-mode fullscreen
 --mcp, --no-mcp
 install, remove, uninstall, update, list, config, auth, mcp
 ```

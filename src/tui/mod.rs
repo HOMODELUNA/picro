@@ -1,26 +1,40 @@
-//! Inline ratatui chat UI (spec sections 11.1–11.7).
+//! Ratatui chat UI (spec sections 11.1–11.7 and 11.11).
 //!
-//! The viewport is appended below normal terminal scrollback; completed
-//! transcript lines are committed with `Terminal::insert_before` and only the
-//! last [`transcript::TAIL_LINES`] physical rows stay inside the viewport. No
-//! alternate screen is used. [`Transcript`], [`Editor`], and [`keys`] are pure
-//! so a future fullscreen viewport can reuse them with a different renderer.
+//! Two viewports share the transcript, editor, completion, and status state:
+//! Fullscreen (the v0.2 default) renders a transcript that fills the area above
+//! a bottom dock inside the alternate screen, while Inline keeps the v1
+//! behavior below normal terminal scrollback with `Terminal::insert_before`.
+//! [`Transcript`], [`Editor`], [`keys`], [`viewport`], and [`render`] are pure so
+//! both viewports render into `TestBackend` snapshots without a real terminal.
 //!
 //! This module owns only the real-terminal event loop. Rendering lives in
 //! [`render`] and is snapshot-tested with `TestBackend`.
 
 pub mod actions;
+pub mod activity;
+pub mod blocks;
 pub mod commands;
 pub mod completion;
+pub mod dock;
 pub mod editor;
+pub mod footer;
+pub mod git;
+pub mod golden;
 pub mod keys;
+pub mod markdown;
+pub mod mouse;
+pub mod pending;
 pub mod render;
+pub mod replay;
 pub mod shell;
 pub mod startup;
 pub mod status;
 pub mod terminal;
+pub mod theme;
+pub mod tool_render;
 pub mod tools;
 pub mod transcript;
+pub mod viewport;
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Stdout};
@@ -28,7 +42,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -36,6 +52,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, AssistantResult, Observer, ToolReport};
+use crate::config::settings::QuietStartup;
 use crate::error::AppError;
 use crate::exit;
 use crate::model::Model;
@@ -47,12 +64,21 @@ use crate::tools::{ToolContext, ToolSet};
 use commands::{Command, Input};
 use completion::CompletionState;
 use editor::Editor;
+use footer::FooterState;
 use keys::KeyAction;
+use keys::ScrollAction;
+use mouse::{HitTarget, hit_test};
+use pending::PendingState;
+use startup::HeaderState;
 use startup::StartupInfo;
 use status::Status;
 use terminal::TerminalGuard;
 use tools::ToolDisplay;
 use transcript::{LineKind, Transcript};
+use viewport::{ScrollView, ViewportMode};
+
+/// Redraw tick: advances the spinner and retry countdowns (spec 11.11.3).
+pub const TICK_MS: u64 = 66;
 
 /// Mutable UI state shared by the renderer and the agent observer.
 pub struct UiState {
@@ -69,6 +95,37 @@ pub struct UiState {
     pub tools: Rc<RefCell<Option<ToolDisplay>>>,
     pub completion: CompletionState,
     pub no_color: bool,
+    /// Fullscreen transcript scroll state. Inline mode leaves it unused.
+    pub scroll: ScrollView,
+    /// The resolved viewport mode for this run.
+    pub mode: ViewportMode,
+    /// Fullscreen footer values (cwd, git branch, session name, thinking).
+    pub footer: FooterState,
+    /// Fullscreen startup header and loaded-resources block.
+    pub header: HeaderState,
+    /// Queued user messages rendered at the top of the dock. Empty by default,
+    /// which collapses the section to zero rows.
+    pub pending: PendingState,
+    /// Clickable document rows recorded by the last fullscreen draw. Mouse
+    /// clicks are resolved against these regions, never against the editor.
+    pub hit_regions: Vec<mouse::HitRegion>,
+    /// Fullscreen per-block thinking collapse state. `Ctrl+T` writes here; the
+    /// renderer only reads it, so the state survives streaming updates and
+    /// resizes because it is keyed by transcript block id.
+    pub thinking: RefCell<blocks::ThinkingState>,
+    /// Fullscreen per-card tool expansion state, keyed by tool card id.
+    /// `Ctrl+O` toggles it so tool height changes never move a scrolled view.
+    pub tools_expanded: RefCell<tool_render::ToolExpandState>,
+    /// Cached Fullscreen document and per-block physical lines. Scrolling
+    /// reuses them instead of re-laying the whole history every frame.
+    pub document_cache: RefCell<render::DocumentCache>,
+    /// Shared with the observer: retry callbacks update the editor border.
+    pub activity: Rc<Cell<activity::Activity>>,
+    /// Spinner frame, advanced by [`UiState::tick`].
+    pub spinner_frame: usize,
+    /// `quietStartup` for the current run, so a replayed Inline transcript can
+    /// restore the same startup lines `/resume` and `/new` clear.
+    pub startup_quiet: QuietStartup,
 }
 
 impl UiState {
@@ -81,7 +138,173 @@ impl UiState {
             tools: Rc::new(RefCell::new(None)),
             completion: CompletionState::new(),
             no_color,
+            scroll: ScrollView::new(),
+            mode: ViewportMode::Inline,
+            footer: FooterState::default(),
+            header: HeaderState::default(),
+            pending: PendingState::new(),
+            hit_regions: Vec::new(),
+            thinking: RefCell::new(blocks::ThinkingState::new()),
+            tools_expanded: RefCell::new(tool_render::ToolExpandState::new()),
+            document_cache: RefCell::new(render::DocumentCache::default()),
+            activity: Rc::new(Cell::new(activity::Activity::Idle)),
+            spinner_frame: 0,
+            startup_quiet: QuietStartup::default(),
         }
+    }
+
+    /// Advance time-based chrome by one redraw tick.
+    ///
+    /// Keeping this out of the renderer makes every snapshot deterministic:
+    /// tests render a fixed frame while the event loop animates the spinner and
+    /// counts down retries.
+    pub fn tick(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        let activity = self.activity.get();
+        self.activity.set(activity.tick(TICK_MS));
+    }
+
+    /// Set the agent activity and keep the inline `running` flag in sync.
+    pub fn set_activity(&mut self, activity: activity::Activity) {
+        self.activity.set(activity);
+        self.status.running = activity.is_busy();
+    }
+
+    /// Apply a fullscreen scroll key.
+    pub fn apply_scroll(&mut self, action: ScrollAction) {
+        match action {
+            ScrollAction::LineUp => self.scroll.scroll_up(1),
+            ScrollAction::LineDown => self.scroll.scroll_down(1),
+            ScrollAction::PageUp => self.scroll.page_up(),
+            ScrollAction::PageDown => self.scroll.page_down(),
+            ScrollAction::Home => self.scroll.home(),
+            ScrollAction::End => self.scroll.end(),
+        }
+    }
+
+    /// Apply a mouse event and return whether the frame needs a redraw.
+    ///
+    /// The wheel scrolls the transcript. A left click resolves the document row
+    /// under the pointer against the regions recorded by the last draw and
+    /// toggles a tool card, a thinking block, or the header/resources block.
+    /// Clicks on the dock, on empty transcript rows, or with any other button
+    /// are ignored, so the editor buffer never changes because of a mouse
+    /// event. picro never implements its own copy selection: drags and button
+    /// releases are ignored, and the terminal's selection modifier (usually
+    /// Shift) keeps native text selection available while capture is on.
+    pub fn apply_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if !self.mode.is_fullscreen() {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll.wheel_up();
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll.wheel_down();
+                true
+            }
+            MouseEventKind::Down(MouseButton::Left) => self.click(mouse.row as usize),
+            _ => false,
+        }
+    }
+
+    /// Hover state and column-wise hit targets do not exist yet, so a click is
+    /// resolved by row alone and never reaches the editor.
+    fn click(&mut self, row: usize) -> bool {
+        // The transcript occupies the rows above the dock. `viewport_height`
+        // is measured by the last draw, so a click below it belongs to the
+        // dock and never to a transcript block.
+        if row >= self.scroll.viewport_height() {
+            return false;
+        }
+        let line = self.scroll.top() + row;
+        match hit_test(&self.hit_regions, line) {
+            Some(HitTarget::Tool(id)) => {
+                self.tools_expanded.borrow_mut().toggle(id);
+                true
+            }
+            Some(HitTarget::Thinking(block)) => {
+                self.thinking.borrow_mut().toggle(block);
+                true
+            }
+            Some(HitTarget::Resources) => {
+                self.header.toggle_resources();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replace the queued pending messages.
+    ///
+    /// Follow-up/steering submission is still disabled while a turn runs (spec
+    /// 11.4); this is the presentation state used by the dock and tests.
+    pub fn set_pending<I, S>(&mut self, messages: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.pending.set_messages(messages);
+    }
+
+    /// Clear the pending block, collapsing it to zero rows.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Record the startup summary for the active viewport.
+    ///
+    /// Fullscreen renders it as a header block at the top of the transcript;
+    /// Inline keeps the v1 behavior of appending plain startup lines.
+    pub fn set_startup(
+        &mut self,
+        info: &StartupInfo,
+        quiet: crate::config::settings::QuietStartup,
+    ) {
+        self.startup_quiet = quiet;
+        self.header = HeaderState::from_startup(info, quiet);
+        if self.mode.is_fullscreen() {
+            return;
+        }
+        for line in startup::lines(info, quiet) {
+            self.push(LineKind::Startup, line);
+        }
+    }
+
+    /// Replace the transcript with the startup summary and nothing else.
+    ///
+    /// `/resume` and `/new` call this before rendering their new content. The
+    /// Fullscreen header lives outside the transcript and is untouched; Inline
+    /// startup lines are re-emitted because they are ordinary transcript lines.
+    /// Rows Inline already committed to the terminal scrollback cannot be
+    /// erased, so this only clears the tail (spec 11.2).
+    pub fn reset_transcript(&mut self) {
+        self.transcript.borrow_mut().clear();
+        self.scroll = ScrollView::new();
+        *self.thinking.borrow_mut() = blocks::ThinkingState::new();
+        *self.tools_expanded.borrow_mut() = tool_render::ToolExpandState::new();
+        *self.tools.borrow_mut() = None;
+        self.pending.clear();
+        self.hit_regions.clear();
+
+        if !self.mode.is_fullscreen() {
+            if let Some(info) = self.header.info.clone() {
+                for line in startup::lines(&info, self.startup_quiet) {
+                    self.push(LineKind::Startup, line);
+                }
+            }
+        }
+    }
+
+    /// Append one session's restored history to the transcript.
+    ///
+    /// `--continue` calls this after the startup summary; `/resume` calls
+    /// [`Self::reset_transcript`] first so the previous conversation is gone.
+    pub fn replay_session(&mut self, session: &Session) {
+        let hide_thinking = self.hide_thinking.get();
+        replay::replay_session(&mut self.transcript.borrow_mut(), session, hide_thinking);
     }
 
     pub fn push(&self, kind: LineKind, text: impl Into<String>) {
@@ -98,10 +321,22 @@ impl UiState {
         self.completion.refresh(&self.editor, cwd);
     }
 
-    /// `Ctrl+T`: affect future thinking deltas only.
+    /// `Ctrl+T`: toggle thinking display.
+    ///
+    /// Inline keeps the v1 behavior: the flag only affects subsequent thinking
+    /// deltas and an info line reports the new state. Fullscreen additionally
+    /// collapses or expands the newest thinking block, so `Ctrl+T` acts on the
+    /// block the user is currently looking at; the per-block state is keyed by
+    /// block id and therefore survives streaming deltas.
     pub fn toggle_thinking(&self) {
         let hidden = !self.hide_thinking.get();
         self.hide_thinking.set(hidden);
+        if self.mode.is_fullscreen() {
+            if let Some(block) = self.transcript.borrow().last_thinking_block() {
+                self.thinking.borrow_mut().toggle(block);
+            }
+            return;
+        }
         self.push(
             LineKind::Info,
             format!(
@@ -111,8 +346,20 @@ impl UiState {
         );
     }
 
-    /// `Ctrl+O`: append the full most-recent tool result as a new block.
+    /// `Ctrl+O`: expand the most-recent tool output.
+    ///
+    /// Inline keeps the v1 behavior of appending the complete result as a new
+    /// block. Fullscreen toggles the newest tool card instead, so a second press
+    /// collapses it again and the scroll position stays where the user left it.
     pub fn expand_last_tool(&self) {
+        if self.mode.is_fullscreen() {
+            let id = self.transcript.borrow().last_tool().map(|tool| tool.id);
+            if let Some(id) = id {
+                self.tools_expanded.borrow_mut().toggle(id);
+            }
+            return;
+        }
+
         let tools = self.tools.borrow();
         let Some(display) = tools.as_ref() else {
             self.push(LineKind::Info, "no tool output to expand");
@@ -140,18 +387,20 @@ pub fn no_color_from_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
 }
 
-/// Run the inline UI until the user exits or SIGINT arrives.
+/// Run the UI until the user exits or SIGINT arrives.
 pub async fn run(
     provider: &dyn Provider,
     mut base: PreparedBase,
     initial_input: String,
 ) -> Result<i32, AppError> {
     let no_color = no_color_from_env();
+    let mode = resolved_viewport_mode(&base);
     let mut ui = UiState::new(
         Status::new(&base.request.model),
         base.hide_thinking_block,
         no_color,
     );
+    ui.mode = mode;
 
     let info = StartupInfo::new(
         &base.request.model.qualified_id(),
@@ -162,9 +411,11 @@ pub async fn run(
         &base.context_files,
         startup::ResourceCounts::new(base.skills.len(), base.prompt_templates.len()),
     );
-    for line in startup::lines(&info, base.quiet_startup) {
-        ui.push(LineKind::Startup, line);
-    }
+    ui.set_startup(&info, base.quiet_startup);
+    // Opening an existing session (`--continue` or `--session`) starts with the
+    // restored conversation instead of an empty transcript (TUI-08). A fresh
+    // session has no projected history, so nothing is replayed.
+    replay_startup_history(&mut ui, &base.session);
     ui.completion.set_extras(commands::resource_candidates(
         &base.skills,
         &base.prompt_templates,
@@ -177,19 +428,24 @@ pub async fn run(
     }
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
+    ui.footer = FooterState::detect(&base.context.cwd, base.request.thinking.as_str());
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
 
     terminal::install_panic_hook();
-    let _guard = TerminalGuard::new()?;
+    let _guard = TerminalGuard::new(mode)?;
 
     let size = crossterm::terminal::size()
         .map_err(|err| AppError::runtime(format!("cannot read the terminal size: {err}")))?;
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::with_options(
-        backend,
-        TerminalOptions {
-            viewport: Viewport::Inline(render::viewport_height(size.1)),
-        },
-    )
+    let mut terminal = match mode {
+        ViewportMode::Inline => Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Inline(render::viewport_height(size.1)),
+            },
+        ),
+        ViewportMode::Fullscreen => Terminal::new(backend),
+    }
     .map_err(|err| AppError::runtime(format!("cannot start the TUI: {err}")))?;
 
     let mut events = EventStream::new();
@@ -198,11 +454,14 @@ pub async fn run(
     let mut pending = Pending::None;
 
     loop {
-        redraw(&mut terminal, &ui)?;
+        redraw(&mut terminal, &mut ui)?;
 
         let action = tokio::select! {
             maybe = events.next() => idle_event(maybe, &mut ui, &base.context.cwd)?,
-            _ = ticker.tick() => KeyAction::Ignore,
+            _ = ticker.tick() => {
+                ui.tick();
+                KeyAction::Ignore
+            },
             _ = sigint.recv() => return Err(AppError::interrupted("SIGINT")),
         };
 
@@ -339,8 +598,33 @@ pub async fn run(
         }
     }
 
-    leave_viewport(&mut terminal);
+    if mode.is_fullscreen() {
+        let _ = terminal.show_cursor();
+    } else {
+        leave_viewport(&mut terminal);
+    }
     Ok(exit::OK)
+}
+
+/// Replay the restored history of an already-open session at startup.
+///
+/// The session projection is the source of truth: only a session whose
+/// provider context is non-empty (`--continue`/`--session`) renders history, so
+/// a brand-new session with just its system entry stays empty.
+pub(crate) fn replay_startup_history(ui: &mut UiState, session: &Session) {
+    if session.history().is_empty() {
+        return;
+    }
+    ui.replay_session(session);
+}
+
+/// Resolve `--tui-mode` over `tuiMode`, defaulting to Fullscreen.
+fn resolved_viewport_mode(base: &PreparedBase) -> ViewportMode {
+    resolve_viewport_mode(base.cli.tui_mode.as_deref(), base.settings.tui_mode)
+}
+
+fn resolve_viewport_mode(cli: Option<&str>, setting: ViewportMode) -> ViewportMode {
+    cli.and_then(ViewportMode::parse).unwrap_or(setting)
 }
 
 /// A numbered selection awaiting the next input.
@@ -449,11 +733,11 @@ async fn submit_prompt(
                 ui.push(LineKind::Error, format!("error: {message}"));
             } else if result.stop_reason == Some(StopReason::Length) {
                 ui.push(
-                    LineKind::Error,
+                    LineKind::Truncated,
                     "error: response was truncated (stopReason: length)",
                 );
             } else if result.stop_reason == Some(StopReason::Aborted) {
-                ui.push(LineKind::Info, "aborted");
+                ui.push(LineKind::Aborted, "aborted");
             } else {
                 turn_completed = true;
             }
@@ -461,7 +745,7 @@ async fn submit_prompt(
         TurnOutcome::Completed(Err(err)) => {
             ui.push(LineKind::Error, format!("error: {err}"));
         }
-        TurnOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
+        TurnOutcome::Aborted => ui.push(LineKind::Aborted, "aborted"),
         TurnOutcome::Sigint => {
             return Err(AppError::interrupted("SIGINT"));
         }
@@ -631,9 +915,10 @@ async fn run_turn(
         conversation.clone(),
         ui.tools.clone(),
         ui.hide_thinking.clone(),
-    );
+    )
+    .with_activity(ui.activity.clone());
 
-    ui.status.running = true;
+    ui.set_activity(activity::Activity::Working);
     redraw(terminal, ui)?;
 
     let outcome = {
@@ -653,7 +938,7 @@ async fn run_turn(
                 maybe = events.next() => {
                     match maybe {
                         Some(Ok(Event::Key(key))) => {
-                            match keys::handle(&mut ui.editor, key, true) {
+                            match handle_ui_key(ui, key, true) {
                                 KeyAction::Abort => {
                                     cancel.cancel();
                                     break TurnOutcome::Aborted;
@@ -662,6 +947,9 @@ async fn run_turn(
                                 KeyAction::ToggleThinking => ui.toggle_thinking(),
                                 _ => {}
                             }
+                        }
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            ui.apply_mouse(mouse);
                         }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
@@ -676,7 +964,7 @@ async fn run_turn(
                         }
                     }
                 }
-                _ = ticker.tick() => {}
+                _ = ticker.tick() => ui.tick(),
                 _ = sigint.recv() => {
                     cancel.cancel();
                     break TurnOutcome::Sigint;
@@ -686,7 +974,7 @@ async fn run_turn(
         }
     };
 
-    ui.status.running = false;
+    ui.set_activity(activity::Activity::Idle);
     // If the future was dropped mid-stream, the observer never saw
     // `message_end`; close the partial line so the next response starts fresh.
     ui.transcript.borrow_mut().finish_stream();
@@ -737,7 +1025,7 @@ async fn run_compaction(
         return Ok(());
     };
 
-    ui.status.running = true;
+    ui.set_activity(activity::Activity::Compacting);
     redraw(terminal, ui)?;
 
     let outcome = {
@@ -754,12 +1042,15 @@ async fn run_compaction(
                 maybe = events.next() => {
                     match maybe {
                         Some(Ok(Event::Key(key))) => {
-                            match keys::handle(&mut ui.editor, key, true) {
+                            match handle_ui_key(ui, key, true) {
                                 KeyAction::Abort => break CompactionOutcome::Aborted,
                                 KeyAction::ToggleToolExpand => ui.expand_last_tool(),
                                 KeyAction::ToggleThinking => ui.toggle_thinking(),
                                 _ => {}
                             }
+                        }
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            ui.apply_mouse(mouse);
                         }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
@@ -774,14 +1065,14 @@ async fn run_compaction(
                         }
                     }
                 }
-                _ = ticker.tick() => {}
+                _ = ticker.tick() => ui.tick(),
                 _ = sigint.recv() => break CompactionOutcome::Sigint,
             }
             redraw(terminal, ui)?;
         }
     };
 
-    ui.status.running = false;
+    ui.set_activity(activity::Activity::Idle);
     match outcome {
         CompactionOutcome::Done(Ok(summary)) => {
             if let Err(err) = actions::apply_compaction(base, ui, plan, summary) {
@@ -791,7 +1082,7 @@ async fn run_compaction(
         CompactionOutcome::Done(Err(err)) => {
             ui.push(LineKind::Error, format!("error: {err}"));
         }
-        CompactionOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
+        CompactionOutcome::Aborted => ui.push(LineKind::Aborted, "aborted"),
         CompactionOutcome::Sigint => return Err(AppError::interrupted("SIGINT")),
     }
     Ok(())
@@ -817,7 +1108,7 @@ async fn run_shell_command(
     let cancel = CancellationToken::new();
     let cwd = base.context.cwd.clone();
     let shell = base.context.shell.clone();
-    ui.status.running = true;
+    ui.set_activity(activity::Activity::Working);
     redraw(terminal, ui)?;
 
     let result = {
@@ -827,12 +1118,15 @@ async fn run_shell_command(
                 result = future.as_mut() => break result,
                 maybe = events.next() => {
                     match maybe {
-                        Some(Ok(Event::Key(key))) => match keys::handle(&mut ui.editor, key, true) {
+                        Some(Ok(Event::Key(key))) => match handle_ui_key(ui, key, true) {
                             KeyAction::Abort => cancel.cancel(),
                             KeyAction::ToggleToolExpand => ui.expand_last_tool(),
                             KeyAction::ToggleThinking => ui.toggle_thinking(),
                             _ => {}
                         },
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            ui.apply_mouse(mouse);
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
                             cancel.cancel();
@@ -848,7 +1142,7 @@ async fn run_shell_command(
                         }
                     }
                 }
-                _ = ticker.tick() => {}
+                _ = ticker.tick() => ui.tick(),
                 _ = sigint.recv() => {
                     cancel.cancel();
                     let _ = future.as_mut().await;
@@ -859,7 +1153,7 @@ async fn run_shell_command(
         }
     };
 
-    ui.status.running = false;
+    ui.set_activity(activity::Activity::Idle);
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -869,7 +1163,7 @@ async fn run_shell_command(
     };
 
     if outcome.cancelled {
-        ui.push(LineKind::Info, "aborted");
+        ui.push(LineKind::Aborted, "aborted");
         return Ok(());
     }
 
@@ -912,11 +1206,11 @@ async fn run_shell_command(
 }
 
 /// Placeholder result matching `session`'s interrupted-history repair.
-const MISSING_TOOL_RESULT: &str = "No result was recorded for this tool call.";
+pub(crate) const MISSING_TOOL_RESULT: &str = "No result was recorded for this tool call.";
 
 /// Append an error result for every retained assistant tool call that has no
 /// following result before the next non-tool-result message.
-fn repair_missing_tool_results(messages: &mut Vec<Message>) {
+pub(crate) fn repair_missing_tool_results(messages: &mut Vec<Message>) {
     let mut repaired = Vec::with_capacity(messages.len());
     let mut pending: Vec<(String, String)> = Vec::new();
 
@@ -972,6 +1266,8 @@ struct UiObserver {
     conversation: Rc<RefCell<Vec<Message>>>,
     tools: Rc<RefCell<Option<ToolDisplay>>>,
     hide_thinking: Rc<Cell<bool>>,
+    /// Shared with the UI: retries show up in the editor border (spec 11.11.3).
+    activity: Rc<Cell<activity::Activity>>,
     saw_text: Cell<bool>,
     /// Whether any thinking delta arrived, visible or not. The fallback render
     /// only applies when the provider sent no deltas at all, so toggling
@@ -991,9 +1287,16 @@ impl UiObserver {
             conversation,
             tools,
             hide_thinking,
+            activity: Rc::new(Cell::new(activity::Activity::Idle)),
             saw_text: Cell::new(false),
             saw_thinking_delta: Cell::new(false),
         }
+    }
+
+    /// Share the UI's activity cell so retry callbacks update the editor border.
+    fn with_activity(mut self, activity: Rc<Cell<activity::Activity>>) -> Self {
+        self.activity = activity;
+        self
     }
 }
 
@@ -1052,12 +1355,12 @@ impl Observer for UiObserver {
     }
 
     fn tool_start(&self, call: &ToolCall) {
-        self.transcript
-            .borrow_mut()
-            .push(LineKind::Tool, tools::call_line(call));
+        let mut transcript = self.transcript.borrow_mut();
+        let block = transcript.push(LineKind::Tool, tools::call_line(call));
+        transcript.start_tool(&call.id, &call.name, call.arguments.clone(), block);
     }
 
-    fn tool_end(&self, call: &ToolCall, output: &crate::tools::ToolOutput, _duration: Duration) {
+    fn tool_end(&self, call: &ToolCall, output: &crate::tools::ToolOutput, duration: Duration) {
         let display = ToolDisplay::new(call, output);
         let kind = if display.is_error {
             LineKind::ToolError
@@ -1067,16 +1370,25 @@ impl Observer for UiObserver {
         let (preview, hidden) = display.preview();
 
         let mut transcript = self.transcript.borrow_mut();
+        let mut blocks = Vec::new();
         if preview.is_empty() {
-            transcript.push(kind, "  (no output)");
+            blocks.push(transcript.push(kind, "  (no output)"));
         } else {
             for line in preview {
-                transcript.push(kind, format!("  {line}"));
+                blocks.push(transcript.push(kind, format!("  {line}")));
             }
         }
         if hidden > 0 {
-            transcript.push(kind, format!("  {}", tools::truncation_hint(hidden)));
+            blocks.push(transcript.push(kind, format!("  {}", tools::truncation_hint(hidden))));
         }
+        transcript.finish_tool(
+            &call.id,
+            &call.name,
+            &call.arguments,
+            output,
+            duration,
+            blocks,
+        );
         drop(transcript);
 
         *self.tools.borrow_mut() = Some(display);
@@ -1095,6 +1407,11 @@ impl Observer for UiObserver {
     }
 
     fn retry_start(&self, attempt: usize, max_attempts: usize, delay_ms: u64, error_message: &str) {
+        self.activity.set(activity::Activity::Retrying {
+            attempt,
+            max_attempts,
+            remaining_ms: delay_ms,
+        });
         let mut transcript = self.transcript.borrow_mut();
         transcript.finish_stream();
         transcript.push(
@@ -1104,6 +1421,13 @@ impl Observer for UiObserver {
     }
 
     fn retry_end(&self, success: bool, attempt: usize, final_error: Option<&str>) {
+        // A successful retry means the turn keeps streaming; a failed one ends
+        // the turn, which resets the activity to idle.
+        self.activity.set(if success {
+            activity::Activity::Working
+        } else {
+            activity::Activity::Idle
+        });
         let mut transcript = self.transcript.borrow_mut();
         transcript.finish_stream();
         if success {
@@ -1148,7 +1472,7 @@ fn idle_event(
                     _ => {}
                 }
             }
-            let action = keys::handle(&mut ui.editor, key, false);
+            let action = handle_ui_key(ui, key, false);
             if !matches!(
                 action,
                 KeyAction::Send | KeyAction::Exit | KeyAction::Ignore
@@ -1162,6 +1486,13 @@ fn idle_event(
             ui.completion.clear();
             Ok(keys::handle_paste(&mut ui.editor, &text))
         }
+        Some(Ok(Event::Mouse(mouse))) => {
+            if ui.apply_mouse(mouse) {
+                Ok(KeyAction::Redraw)
+            } else {
+                Ok(KeyAction::Ignore)
+            }
+        }
         Some(Ok(_)) => Ok(KeyAction::Ignore),
         Some(Err(err)) => Err(AppError::runtime(format!(
             "cannot read terminal input: {err}"
@@ -1170,8 +1501,32 @@ fn idle_event(
     }
 }
 
+/// Apply a key to the fullscreen scroll view or the editor.
+///
+/// Only Fullscreen mode consults [`keys::scroll_action`], so Inline keeps every
+/// v1 editing shortcut exactly as before.
+fn handle_ui_key(ui: &mut UiState, key: KeyEvent, running: bool) -> KeyAction {
+    if ui.mode.is_fullscreen() {
+        if let Some(action) = keys::scroll_action(key, ui.editor.is_empty()) {
+            ui.apply_scroll(action);
+            return KeyAction::Redraw;
+        }
+    }
+    keys::handle(&mut ui.editor, key, running)
+}
+
 /// Commit lines that left the tail, then redraw the viewport.
-fn redraw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, ui: &UiState) -> Result<(), AppError> {
+fn redraw(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    ui: &mut UiState,
+) -> Result<(), AppError> {
+    if ui.mode.is_fullscreen() {
+        terminal
+            .draw(|frame| render::draw_fullscreen(frame, ui))
+            .map_err(|err| AppError::runtime(format!("cannot draw the TUI: {err}")))?;
+        return Ok(());
+    }
+
     let area = terminal.get_frame().area();
     let width = area.width as usize;
     let layout =

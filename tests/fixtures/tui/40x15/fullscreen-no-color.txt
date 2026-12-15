@@ -1,0 +1,15 @@
+                                       │
+Ink inline code and bold stay readable.│
+                                       │
+  fn main() { println!("hi"); }        │
+                                       │
+✓ bash $ cargo test tui            1.5s█
+  running 164 tests                    █
+  test result: ok                      █
+                                       █
+! warning: no color is set             █
+────────────────────────────────────────
+
+────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k … openai/gpt-5.1 • medium

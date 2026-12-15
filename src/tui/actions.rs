@@ -20,6 +20,7 @@ use crate::tools::{self, ShellSettings, ToolSet};
 
 use super::UiState;
 use super::commands::{self, ModelMatchError};
+use super::footer;
 use super::shell;
 use super::status::{format_cost, format_tokens};
 use super::transcript::LineKind;
@@ -93,6 +94,9 @@ pub fn switch_model(
 
     ui.status.set_model(&model);
     ui.status.set_context(&base.request.messages);
+    // `Ctrl+L` and `/model` share this path, so the footer's model and thinking
+    // side must update here instead of only on the next turn (TUI-09).
+    ui.footer.thinking = thinking_level.as_str().to_string();
     ui.push(
         LineKind::Info,
         format!(
@@ -147,6 +151,8 @@ pub fn set_thinking(
     base.session
         .append_thinking_level_change(resolved.as_str())
         .map_err(|err| err.to_string())?;
+    // The fullscreen footer shows the level next to the model (spec 11.11.3).
+    ui.footer.thinking = resolved.as_str().to_string();
     ui.push(LineKind::Info, format!("thinking: {}", resolved.as_str()));
     Ok(())
 }
@@ -405,7 +411,7 @@ pub fn reload_resources(base: &mut PreparedBase, ui: &mut UiState) -> Result<(),
     ));
 
     for warning in warnings.iter().chain(diagnostics.messages()) {
-        ui.push(LineKind::Info, format!("warning: {warning}"));
+        ui.push(LineKind::Warning, format!("warning: {warning}"));
     }
     if previous_model.qualified_id() != base.request.model.qualified_id() {
         ui.push(
@@ -481,7 +487,10 @@ pub fn append_shell_context(
     Ok(())
 }
 
-/// `/new`: start a fresh session in the same cwd while keeping the transcript.
+/// `/new`: start a fresh session in the same cwd and clear the old chat.
+///
+/// The startup summary is preserved: the Fullscreen header state is untouched
+/// and Inline re-emits its startup lines (see [`UiState::reset_transcript`]).
 pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), String> {
     let cwd = base.context.cwd.clone();
     let persisted = base.session.is_persisted();
@@ -515,9 +524,13 @@ pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), Stri
 
     base.request.messages = conversation_messages(&base.system_prompt, Vec::new());
     base.context = base.context.clone().with_session(id.clone(), file.clone());
+    // A new session has no `/name` yet, so the footer drops the old label.
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
 
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
+    // The previous conversation must not survive into the new session.
+    ui.reset_transcript();
     ui.push(
         LineKind::Info,
         format!("new session: {id}  {}", location(file.as_deref())),
@@ -591,8 +604,14 @@ pub fn resume_session(
     }
     base.request.messages = messages;
     base.context = base.context.clone().with_session(id.clone(), file.clone());
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
+    // Replace the previous conversation with the selected session's history.
+    // The startup header and resource summary stay: Fullscreen keeps its header
+    // state and Inline re-emits the startup lines.
+    ui.reset_transcript();
+    ui.replay_session(&base.session);
     ui.push(
         LineKind::Info,
         format!(
@@ -675,7 +694,11 @@ pub fn session_info(base: &PreparedBase, ui: &UiState) {
 }
 
 /// `/name <name>`: record and report the session display name.
-pub fn set_session_name(base: &mut PreparedBase, ui: &UiState, name: &str) -> Result<(), String> {
+pub fn set_session_name(
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+    name: &str,
+) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("usage: /name <name>".to_string());
@@ -689,7 +712,9 @@ pub fn set_session_name(base: &mut PreparedBase, ui: &UiState, name: &str) -> Re
         .last()
         .and_then(|entry| entry.data.get("name"))
         .and_then(|value| value.as_str())
-        .unwrap_or(name);
+        .unwrap_or(name)
+        .to_string();
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
     ui.push(LineKind::Info, format!("session name: {recorded}"));
     Ok(())
 }
@@ -827,6 +852,39 @@ mod tests {
             .collect()
     }
 
+    /// Append one assistant message through the production session path.
+    fn append_assistant(
+        session: &mut Session,
+        text: &str,
+        thinking: &str,
+        calls: &[crate::provider::ToolCall],
+        stop_reason: &str,
+    ) {
+        let usage = crate::provider::Usage {
+            input: 10,
+            output: 5,
+            total_tokens: 15,
+            ..crate::provider::Usage::default()
+        };
+        let cost = crate::model::Cost::default();
+        session
+            .append_assistant(&crate::session::AssistantRecord {
+                api: "openai-completions",
+                provider: "openai",
+                model: "gpt-5.1",
+                thinking_level: None,
+                text,
+                thinking,
+                tool_calls: calls,
+                usage: &usage,
+                cost: &cost,
+                stop_reason,
+                response_model: None,
+                error_message: None,
+            })
+            .unwrap();
+    }
+
     #[test]
     fn trust_saves_the_canonical_cwd_and_asks_for_a_restart() {
         let models = vec![model("alpha", "one", true)];
@@ -885,6 +943,13 @@ mod tests {
         assert_eq!(ui.status.model, "two");
         assert_eq!(ui.status.input, 42, "cumulative usage is not reset");
         assert_eq!(ui.status.output, 7);
+        // The footer's model side is driven by `status` and `footer.thinking`,
+        // so a selection through `Ctrl+L` is visible immediately.
+        assert_eq!(ui.footer.thinking, "medium");
+        assert_eq!(
+            footer::model_text(&ui.footer, &ui.status),
+            "alpha/two • medium"
+        );
         assert_eq!(
             base.session.entries().last().unwrap().entry_type,
             "model_change"
@@ -893,6 +958,29 @@ mod tests {
         let text = texts(&ui).join("\n");
         assert!(text.contains("model: alpha/two  thinking=medium"));
         assert!(!text.contains("sk-test"), "credentials must not be printed");
+    }
+
+    #[test]
+    fn the_model_selector_and_footer_share_the_switch_path() {
+        let models = vec![model("alpha", "one", true), model("alpha", "two", true)];
+        let (_root, mut base) = fixture(models.clone(), false);
+        let mut ui = ui(&models[0]);
+        ui.footer = footer::FooterState::new("/work", "off");
+
+        let listed = list_models(&base, &ui);
+        assert_eq!(listed, models);
+        let text = texts(&ui).join("\n");
+        assert!(text.contains("1. alpha/one (current)"), "{text}");
+        assert!(text.contains("2. alpha/two"), "{text}");
+        assert!(text.contains("select a model by number"), "{text}");
+
+        // The numbered selection calls the same switch path as `/model`.
+        switch_model(&mut base, &mut ui, &listed[1].qualified_id()).unwrap();
+        assert_eq!(ui.footer.thinking, "medium");
+        assert_eq!(
+            footer::model_text(&ui.footer, &ui.status),
+            "alpha/two • medium"
+        );
     }
 
     #[test]
@@ -969,9 +1057,9 @@ mod tests {
     fn session_names_and_info_are_reported() {
         let models = vec![model("alpha", "one", true)];
         let (_root, mut base) = fixture(models.clone(), false);
-        let ui = ui(&models[0]);
+        let mut ui = ui(&models[0]);
 
-        set_session_name(&mut base, &ui, "  named session  ").unwrap();
+        set_session_name(&mut base, &mut ui, "  named session  ").unwrap();
         assert_eq!(
             base.session.entries().last().unwrap().entry_type,
             "session_info"
@@ -988,7 +1076,7 @@ mod tests {
         assert!(text.contains("messages: 0"));
         assert!(text.contains("cost: $0.000"));
 
-        let err = set_session_name(&mut base, &ui, "   ").unwrap_err();
+        let err = set_session_name(&mut base, &mut ui, "   ").unwrap_err();
         assert!(err.contains("usage: /name"));
     }
 
@@ -1000,6 +1088,8 @@ mod tests {
         let old_id = base.session.id().to_string();
         ui.status.input = 99;
         ui.status.output = 5;
+        ui.transcript.borrow_mut().push_user("stale previous chat");
+        ui.push(LineKind::Info, "stale status line");
 
         new_session(&mut base, &mut ui).unwrap();
 
@@ -1016,6 +1106,10 @@ mod tests {
         assert_eq!(ui.status.output, 0);
         let text = texts(&ui).join("\n");
         assert!(text.contains("new session:"));
+        // The previous session's blocks must not survive `/new`.
+        assert!(!text.contains("stale previous chat"), "{text}");
+        assert!(!text.contains("stale status line"), "{text}");
+        assert_eq!(ui.footer.session, None);
     }
 
     #[test]
@@ -1069,7 +1163,89 @@ mod tests {
             matches!(&base.request.messages[1], Message::User { content } if content == "hello history")
         );
         assert_eq!(base.context.session_id.as_deref(), Some("resume-me"));
-        assert!(texts(&ui).join("\n").contains("resumed session: resume-me"));
+        let transcript = texts(&ui).join("\n");
+        assert!(transcript.contains("resumed session: resume-me"));
+        // The restored conversation is replayed, not just reported.
+        assert!(transcript.contains("> hello history"), "{transcript}");
+        assert!(
+            transcript.find("hello history").unwrap()
+                < transcript.find("resumed session:").unwrap()
+        );
+    }
+
+    #[test]
+    fn resuming_a_session_clears_the_old_chat_and_replays_the_history() {
+        let models = vec![model("alpha", "one", true)];
+        let (_root, mut base) = fixture(models.clone(), true);
+        let mut ui = ui(&models[0]);
+
+        let mut selected = Session::create_in(
+            &base.session_dir,
+            &base.context.cwd,
+            Some("history-demo"),
+            &mut Diagnostics::new(),
+        )
+        .unwrap();
+        selected.append_user("hello history").unwrap();
+        let call = crate::provider::ToolCall {
+            id: "call-1".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({ "path": "notes.txt" }),
+        };
+        append_assistant(
+            &mut selected,
+            "reading the notes",
+            "need the file first",
+            std::slice::from_ref(&call),
+            "toolUse",
+        );
+        selected
+            .append_tool_result(&call, "note body", false, None)
+            .unwrap();
+        append_assistant(&mut selected, "finished reading", "", &[], "stop");
+        selected.append_session_info("History demo").unwrap();
+        drop(selected);
+
+        // The previous conversation and the listing output must not survive.
+        ui.transcript
+            .borrow_mut()
+            .push_user("stale previous conversation");
+        ui.push(LineKind::Info, "stale status line");
+
+        let sessions = list_sessions(&base, &ui);
+        let summary = sessions
+            .iter()
+            .find(|session| session.id == "history-demo")
+            .expect("the created session is listed");
+        resume_session(&mut base, &mut ui, summary).unwrap();
+
+        let transcript = texts(&ui).join("\n");
+        assert!(
+            !transcript.contains("stale previous conversation"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("stale status line"), "{transcript}");
+        assert!(
+            !transcript.contains("select a session by number"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("> hello history"), "{transcript}");
+        assert!(
+            transcript.contains("[thinking] need the file first"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("reading the notes"), "{transcript}");
+        assert!(transcript.contains("  note body"), "{transcript}");
+        assert!(transcript.contains("finished reading"), "{transcript}");
+        assert!(transcript.contains("resumed session: history-demo"));
+        assert!(
+            transcript.find("hello history").unwrap()
+                < transcript.find("resumed session:").unwrap()
+        );
+        // The footer session name and usage are refreshed from the session.
+        assert_eq!(ui.footer.session.as_deref(), Some("History demo"));
+        assert_eq!(ui.status.input, 20);
+        assert_eq!(ui.status.output, 10);
     }
 
     fn skill(name: &str, location: std::path::PathBuf) -> skills::Skill {
@@ -1456,6 +1632,34 @@ mod tests {
         let text = texts(&ui).join("\n");
         assert!(text.contains("reloaded:"), "{text}");
         assert!(text.contains("1 prompts,"), "{text}");
+    }
+
+    #[test]
+    fn reload_keeps_the_current_session_and_transcript() {
+        let models = vec![model("alpha", "one", true)];
+        let (root, mut base) = fixture(models.clone(), true);
+        let agent = root.path().join("agent");
+        write_models_json(&agent, "one");
+        base.cli =
+            Cli::try_parse_normalized_from(["picro", "--agent-dir", agent.to_str().unwrap()])
+                .unwrap();
+        let session_id = base.session.id().to_string();
+        let mut ui = ui(&models[0]);
+        ui.transcript
+            .borrow_mut()
+            .push_user("keep this conversation");
+        ui.push(LineKind::Info, "keep this status");
+
+        reload_resources(&mut base, &mut ui).unwrap();
+
+        assert_eq!(base.session.id(), session_id);
+        let transcript = texts(&ui).join("\n");
+        assert!(
+            transcript.contains("> keep this conversation"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("keep this status"), "{transcript}");
+        assert!(transcript.contains("reloaded:"), "{transcript}");
     }
 
     #[test]

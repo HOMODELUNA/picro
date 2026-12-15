@@ -140,6 +140,29 @@ mod tests {
         assert_eq!(diagnostics.messages(), ["first", "second"]);
     }
 
+    /// The config layer sits below the UI (spec section 14.1), so an enum the
+    /// settings need (`ViewportMode`) must be defined here, not imported from
+    /// `tui`.
+    #[test]
+    fn config_never_depends_on_the_tui_module() {
+        // The needle is assembled at runtime so this test's own source does not
+        // trip the check.
+        let needle = ["crate", "::", "tui"].concat();
+        for (name, source) in [
+            ("settings.rs", include_str!("settings.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+            ("trust.rs", include_str!("trust.rs")),
+            ("auth.rs", include_str!("auth.rs")),
+            ("models_json.rs", include_str!("models_json.rs")),
+            ("paths.rs", include_str!("paths.rs")),
+        ] {
+            assert!(
+                !source.contains(&needle),
+                "config/{name} must not depend on the tui module"
+            );
+        }
+    }
+
     #[test]
     fn missing_agent_directory_is_a_config_error_for_unreadable_paths() {
         let dir = tempfile::tempdir().unwrap();

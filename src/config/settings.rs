@@ -15,6 +15,38 @@ use crate::model::ThinkingLevel;
 /// Built-in default tools (spec section 8.1).
 pub const DEFAULT_TOOLS: [&str; 4] = ["read", "bash", "edit", "write"];
 
+/// How the interactive UI presents the transcript (spec section 11.11).
+///
+/// The value is resolved from `tuiMode` (spec section 5.3) or `--tui-mode`
+/// (spec section 4.6). It lives here, with the other settings enums, so the
+/// `config` layer never depends on `tui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportMode {
+    /// Alternate screen with a transcript that fills the area above the dock.
+    #[default]
+    Fullscreen,
+    /// The v1 inline viewport that commits finished lines to the scrollback.
+    Inline,
+}
+
+impl ViewportMode {
+    /// Parse a `tuiMode` setting or `--tui-mode` value.
+    ///
+    /// `regular` is pi's legacy name for the inline viewport and maps to
+    /// [`ViewportMode::Inline`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fullscreen" => Some(Self::Fullscreen),
+            "inline" | "regular" => Some(Self::Inline),
+            _ => None,
+        }
+    }
+
+    pub fn is_fullscreen(self) -> bool {
+        self == Self::Fullscreen
+    }
+}
+
 /// `quietStartup` values (spec section 11.7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuietStartup {
@@ -122,6 +154,9 @@ pub struct Settings {
     /// `defaultProjectTrust`: how an unresolved project trust decision is
     /// handled. User-level only; project settings cannot change it.
     pub default_project_trust: DefaultProjectTrust,
+    /// `tuiMode`: the interactive viewport (spec section 11.11). Fullscreen is
+    /// the v0.2 default; `regular` maps to the Inline compatibility mode.
+    pub tui_mode: ViewportMode,
 }
 
 impl Default for Settings {
@@ -144,6 +179,7 @@ impl Default for Settings {
             enable_skill_commands: true,
             prompts: Vec::new(),
             default_project_trust: DefaultProjectTrust::Ask,
+            tui_mode: ViewportMode::Fullscreen,
         }
     }
 }
@@ -210,6 +246,7 @@ struct RawSettings {
     enable_skill_commands: Option<bool>,
     prompts: Option<Vec<String>>,
     default_project_trust: Option<String>,
+    tui_mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -485,6 +522,15 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         },
     };
 
+    let tui_mode = match raw.tui_mode.as_deref() {
+        None => ViewportMode::Fullscreen,
+        Some(value) => ViewportMode::parse(value).ok_or_else(|| {
+            AppError::config(format!(
+                "invalid tuiMode value '{value}'; expected one of fullscreen, inline, regular"
+            ))
+        })?,
+    };
+
     Ok(Settings {
         default_provider: raw.default_provider,
         default_model: raw.default_model,
@@ -503,6 +549,7 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         enable_skill_commands: raw.enable_skill_commands.unwrap_or(true),
         prompts: raw.prompts.unwrap_or_default(),
         default_project_trust,
+        tui_mode,
     })
 }
 
@@ -631,6 +678,50 @@ mod tests {
             assert_eq!(settings.quiet_startup, expected);
             assert!(warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn parses_tui_mode_with_fullscreen_as_the_default() {
+        let (settings, warnings) = parse_json(json!({}));
+        assert_eq!(settings.tui_mode, ViewportMode::Fullscreen);
+        assert!(warnings.is_empty());
+
+        for (value, expected) in [
+            ("fullscreen", ViewportMode::Fullscreen),
+            ("inline", ViewportMode::Inline),
+            ("regular", ViewportMode::Inline),
+        ] {
+            let (settings, warnings) = parse_json(json!({ "tuiMode": value }));
+            assert_eq!(settings.tui_mode, expected, "{value}");
+            assert!(warnings.is_empty());
+        }
+
+        let mut diagnostics = Diagnostics::new();
+        let err = parse(&json!({ "tuiMode": "split" }), &mut diagnostics).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("tuiMode"));
+    }
+
+    #[test]
+    fn project_tui_mode_overrides_the_user_setting() {
+        let agent = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            paths::settings_path(agent.path()),
+            json!({ "tuiMode": "fullscreen" }).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join(".pi")).unwrap();
+        fs::write(
+            project.path().join(".pi").join("settings.json"),
+            json!({ "tuiMode": "regular" }).to_string(),
+        )
+        .unwrap();
+
+        let mut diagnostics = Diagnostics::new();
+        let settings =
+            load_with_project(agent.path(), Some(project.path()), &mut diagnostics).unwrap();
+        assert_eq!(settings.tui_mode, ViewportMode::Inline);
     }
 
     #[test]

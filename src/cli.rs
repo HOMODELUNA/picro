@@ -319,12 +319,9 @@ impl Cli {
         }
 
         if let Some(tui_mode) = self.tui_mode.as_deref() {
-            if tui_mode == "fullscreen" {
-                return Err(AppError::unsupported("--tui-mode fullscreen"));
-            }
-            if tui_mode != "inline" {
+            if crate::tui::viewport::ViewportMode::parse(tui_mode).is_none() {
                 return Err(AppError::argument(format!(
-                    "invalid value '{tui_mode}' for '--tui-mode <inline>'"
+                    "invalid value '{tui_mode}' for '--tui-mode <fullscreen|inline|regular>'"
                 )));
             }
         }
@@ -698,8 +695,11 @@ mod tests {
             assert!(cli.validate().is_err(), "{args:?} should be rejected");
         }
 
-        assert!(parse(&["--tui-mode", "fullscreen"]).validate().is_err());
+        assert!(parse(&["--tui-mode", "fullscreen"]).validate().is_ok());
         assert!(parse(&["--tui-mode", "inline"]).validate().is_ok());
+        assert!(parse(&["--tui-mode", "regular"]).validate().is_ok());
+        assert!(parse(&["--tui-mode", "split"]).validate().is_err());
+        assert!(parse(&["--tui-mode"]).validate().is_err());
     }
 
     #[test]

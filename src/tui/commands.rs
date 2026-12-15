@@ -48,6 +48,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "show session information",
     },
     CommandSpec {
+        name: "compact",
+        description: "summarize older context; optional focus",
+    },
+    CommandSpec {
         name: "quit",
         description: "exit picro",
     },
@@ -70,6 +74,7 @@ pub enum Command {
     Resume,
     Name(Option<String>),
     Session,
+    Compact(Option<String>),
     Quit,
     Unsupported(String),
     Unknown(String),
@@ -126,6 +131,7 @@ fn parse_command(rest: &str) -> Command {
         "resume" => Command::Resume,
         "name" => Command::Name(argument),
         "session" => Command::Session,
+        "compact" => Command::Compact(argument),
         "quit" | "exit" => Command::Quit,
         name if UNSUPPORTED.contains(&name) => Command::Unsupported(name.to_string()),
         name => Command::Unknown(name.to_string()),
@@ -325,6 +331,13 @@ mod tests {
         assert_eq!(
             classify("/name my session"),
             Input::Command(Command::Name(Some("my session".to_string())))
+        );
+        assert_eq!(classify("/compact"), Input::Command(Command::Compact(None)));
+        assert_eq!(
+            classify("/compact  focus on the failing tests  "),
+            Input::Command(Command::Compact(Some(
+                "focus on the failing tests".to_string()
+            )))
         );
         assert_eq!(classify("/quit"), Input::Command(Command::Quit));
         assert_eq!(classify("/exit"), Input::Command(Command::Quit));

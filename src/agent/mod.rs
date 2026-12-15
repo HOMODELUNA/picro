@@ -93,9 +93,10 @@ impl AssistantResult {
 
 /// Estimate tokens for context accounting, not billing (spec section 7.3).
 ///
-/// `tokens(message) = ceil(chars / 4)`.
+/// `tokens(message) = ceil(chars / 4)`. The implementation lives with context
+/// compaction so the status line and summaries share one heuristic.
 pub fn estimate_tokens(text: &str) -> u64 {
-    (text.chars().count() as u64).div_ceil(4)
+    crate::session::compaction::estimate_tokens(text)
 }
 
 /// Consume one provider stream into an [`AssistantResult`].

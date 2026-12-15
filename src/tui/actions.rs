@@ -9,14 +9,15 @@ use std::path::Path;
 use crate::config::Diagnostics;
 use crate::config::auth;
 use crate::model::{Model, ThinkingLevel, thinking};
-use crate::modes::setup::PreparedBase;
+use crate::modes::setup::{PreparedBase, conversation_messages};
 use crate::provider::Message;
+use crate::session::compaction::{self, CompactionPlan, CompactionResult, CompactionSummary};
 use crate::session::{self, Session, SessionSummary};
 
 use super::UiState;
 use super::commands::{self, ModelMatchError};
 use super::shell;
-use super::status::format_cost;
+use super::status::{format_cost, format_tokens};
 use super::transcript::LineKind;
 
 /// List available models as a numbered selection and return them.
@@ -216,9 +217,7 @@ pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), Stri
         base.session_dir = session_dir;
     }
 
-    base.request.messages = vec![Message::System {
-        content: base.system_prompt.clone(),
-    }];
+    base.request.messages = conversation_messages(&base.system_prompt, Vec::new());
     base.context = base.context.clone().with_session(id.clone(), file.clone());
 
     ui.status.set_context(&base.request.messages);
@@ -287,11 +286,7 @@ pub fn resume_session(
     let id = session.id().to_string();
     let file = session.file().map(Path::to_path_buf);
 
-    let mut messages = Vec::with_capacity(history.len() + 1);
-    messages.push(Message::System {
-        content: base.system_prompt.clone(),
-    });
-    messages.extend(history);
+    let messages = conversation_messages(&base.system_prompt, history);
 
     let old = std::mem::replace(&mut base.session, session);
     drop(old);
@@ -310,6 +305,52 @@ pub fn resume_session(
         ),
     );
     Ok(())
+}
+
+/// Whether a completed turn pushes the conversation over the compaction
+/// threshold.
+///
+/// The check is gated by `compaction.enabled` and needs a known context window;
+/// callers run it at most once per turn.
+pub fn auto_compaction_due(base: &PreparedBase) -> bool {
+    let context_window = base.request.model.context_window;
+    base.settings.compaction.enabled
+        && context_window > 0
+        && compaction::should_compact(
+            compaction::estimate_context_tokens(&base.request.messages),
+            context_window,
+            &base.settings.compaction,
+        )
+}
+
+/// Apply a successful compaction, rebuild the request from the new projection,
+/// and report the size change.
+///
+/// The compaction entry is only written here, after the summary request has
+/// succeeded. The request messages are replaced (not extended) so the next turn
+/// starts with the checkpoint, the summary, and the retained entries.
+pub fn apply_compaction(
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+    plan: CompactionPlan,
+    summary: CompactionSummary,
+) -> Result<CompactionResult, String> {
+    let result = compaction::apply(&mut base.session, plan, summary, &base.system_prompt)
+        .map_err(|err| err.to_string())?;
+    base.request.messages =
+        conversation_messages(&base.system_prompt, base.session.history().to_vec());
+    ui.status.set_context(&base.request.messages);
+    ui.status.set_usage(&base.session.usage());
+    ui.push(
+        LineKind::Info,
+        format!(
+            "compacted: {} → {} tokens · {}",
+            format_tokens(result.tokens_before),
+            format_tokens(result.tokens_after),
+            format_cost(result.usage.cost.total),
+        ),
+    );
+    Ok(result)
 }
 
 /// `/session`: show file, ID, message count, and usage.
@@ -791,5 +832,106 @@ mod tests {
         resume_session(&mut base, &mut ui, &summary).unwrap();
         assert_eq!(base.session.id(), old_id);
         assert!(texts(&ui).join("\n").contains("already open"));
+    }
+
+    #[test]
+    fn automatic_compaction_due_checks_the_threshold_and_gates() {
+        let models = vec![model("alpha", "one", true)];
+        let (_root, mut base) = fixture(models.clone(), false);
+
+        base.request.model.context_window = 100;
+        base.settings.compaction = crate::config::settings::CompactionSettings {
+            enabled: true,
+            reserve_tokens: 10,
+            keep_recent_tokens: 20,
+        };
+        base.request.messages = vec![Message::User {
+            content: "x".repeat(500),
+        }];
+        assert!(auto_compaction_due(&base));
+
+        base.settings.compaction.enabled = false;
+        assert!(!auto_compaction_due(&base));
+
+        base.settings.compaction.enabled = true;
+        base.request.model.context_window = 0;
+        assert!(!auto_compaction_due(&base));
+    }
+
+    #[test]
+    fn applying_a_compaction_rebuilds_the_request_from_the_session() {
+        use crate::provider::Usage;
+        use crate::session::SessionUsage;
+
+        let models = vec![model("alpha", "one", true)];
+        let (_root, mut base) = fixture(models.clone(), false);
+        let mut ui = ui(&models[0]);
+
+        base.settings.compaction = crate::config::settings::CompactionSettings {
+            enabled: true,
+            reserve_tokens: 10,
+            keep_recent_tokens: 4,
+        };
+        base.session
+            .append_user(&"old question ".repeat(20))
+            .unwrap();
+        let kept = base.session.append_user("recent question").unwrap();
+        let plan = compaction::prepare(&base.session, &base.settings.compaction).unwrap();
+        assert_eq!(plan.first_kept_entry_id, kept);
+
+        let usage = SessionUsage::from_turn(
+            &Usage {
+                input: 10,
+                output: 5,
+                total_tokens: 15,
+                ..Usage::default()
+            },
+            &base.request.model.cost,
+        );
+        let result = apply_compaction(
+            &mut base,
+            &mut ui,
+            plan,
+            CompactionSummary {
+                text: "the summary".to_string(),
+                usage,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.first_kept_entry_id, kept);
+        assert_eq!(
+            base.session.entries().last().unwrap().entry_type,
+            "compaction"
+        );
+
+        // The request is replaced by the projection: exactly one system
+        // checkpoint, then the summary, then the retained message.
+        assert_eq!(base.request.messages.len(), 3);
+        assert_eq!(
+            base.request
+                .messages
+                .iter()
+                .filter(|message| matches!(message, Message::System { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            &base.request.messages[0],
+            Message::System { content } if content == "sys"
+        ));
+        assert!(matches!(
+            &base.request.messages[1],
+            Message::User { content } if content.contains("the summary")
+        ));
+        assert!(matches!(
+            &base.request.messages[2],
+            Message::User { content } if content == "recent question"
+        ));
+
+        assert_eq!(ui.status.input, 10);
+        assert_eq!(ui.status.output, 5);
+        assert!(ui.status.context_tokens > 0);
+        assert!(texts(&ui).join("\n").contains("compacted:"));
     }
 }

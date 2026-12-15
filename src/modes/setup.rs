@@ -203,11 +203,7 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
     session.record_system_prompt(&system_sections, &declarations)?;
 
     let history = session.history().to_vec();
-    let mut provider_messages = Vec::with_capacity(history.len() + 1);
-    provider_messages.push(Message::System {
-        content: system_prompt.clone(),
-    });
-    provider_messages.extend(history);
+    let provider_messages = conversation_messages(&system_prompt, history);
 
     let request = ChatRequest {
         model: selected.model,
@@ -235,6 +231,25 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         hide_thinking_block,
         quiet_startup,
     })
+}
+
+/// Build the request messages from the current system prompt and session
+/// history.
+///
+/// A compaction checkpoint is itself a leading system message, so the current
+/// prompt is only prepended when the projection does not already start with a
+/// system checkpoint. This keeps exactly one leading system message after
+/// compaction and on resume.
+pub fn conversation_messages(system_prompt: &str, history: Vec<Message>) -> Vec<Message> {
+    let has_checkpoint = matches!(history.first(), Some(Message::System { .. }));
+    let mut messages = Vec::with_capacity(history.len() + usize::from(!has_checkpoint));
+    if !has_checkpoint {
+        messages.push(Message::System {
+            content: system_prompt.to_string(),
+        });
+    }
+    messages.extend(history);
+    messages
 }
 
 /// Merge piped stdin, the first positional, and the remaining positionals per
@@ -313,6 +328,51 @@ mod tests {
             collect_messages(Some(" \n\n"), &messages).unwrap(),
             ["hello"]
         );
+    }
+
+    #[test]
+    fn conversation_messages_prepend_one_system_prompt_only_without_a_checkpoint() {
+        let plain = conversation_messages(
+            "current prompt",
+            vec![
+                Message::User {
+                    content: "hello".to_string(),
+                },
+                Message::Assistant {
+                    content: Some("hi".to_string()),
+                    tool_calls: Vec::new(),
+                },
+            ],
+        );
+        assert_eq!(plain.len(), 3);
+        assert!(matches!(
+            &plain[0],
+            Message::System { content } if content == "current prompt"
+        ));
+
+        // A compaction checkpoint already carries the system prompt, so it is
+        // not prepended a second time.
+        let compacted = conversation_messages(
+            "current prompt",
+            vec![
+                Message::System {
+                    content: "checkpoint".to_string(),
+                },
+                Message::User {
+                    content: "summary".to_string(),
+                },
+            ],
+        );
+        assert_eq!(compacted.len(), 2);
+        assert!(matches!(
+            &compacted[0],
+            Message::System { content } if content == "checkpoint"
+        ));
+
+        // An empty history starts with exactly one system message.
+        let fresh = conversation_messages("current prompt", Vec::new());
+        assert_eq!(fresh.len(), 1);
+        assert!(matches!(&fresh[0], Message::System { .. }));
     }
 
     #[test]

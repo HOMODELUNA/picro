@@ -3,10 +3,10 @@
 //! The line is pure formatting so it can be snapshot-tested with known model
 //! metadata and usage numbers.
 
-use crate::agent;
 use crate::model::Model;
 use crate::provider::Message;
 use crate::session::SessionUsage;
+pub use crate::session::compaction::estimate_context_tokens;
 
 /// Everything shown in the status line.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,35 +86,6 @@ impl Status {
             self.line()
         }
     }
-}
-
-/// Estimated context size of the provider messages (spec section 7.3).
-pub fn estimate_context_tokens(messages: &[Message]) -> u64 {
-    messages
-        .iter()
-        .map(|message| match message {
-            Message::System { content } | Message::User { content } => {
-                agent::estimate_tokens(content)
-            }
-            Message::Assistant {
-                content,
-                tool_calls,
-            } => {
-                let text = content.as_deref().map_or(0, agent::estimate_tokens);
-                let calls = tool_calls
-                    .iter()
-                    .map(|call| {
-                        agent::estimate_tokens(&call.name)
-                            + agent::estimate_tokens(&call.arguments.to_string())
-                    })
-                    .sum::<u64>();
-                text + calls
-            }
-            Message::ToolResult { content, name, .. } => {
-                agent::estimate_tokens(content) + agent::estimate_tokens(name)
-            }
-        })
-        .sum()
 }
 
 /// Compact token count: `300`, `1.2k`, `1.2m`.

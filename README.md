@@ -294,4 +294,4 @@ cargo build --release
 
 ## 12. 许可
 
-尚未选定许可证，暂不提供明确的再分发授权条款。
+MIT License，见仓库根目录 [LICENSE](LICENSE)。`Cargo.toml` 声明 `license = "MIT"`。

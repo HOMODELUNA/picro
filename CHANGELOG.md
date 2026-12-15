@@ -11,6 +11,7 @@
 
 - `--mode rpc`：常驻子进程 JSONL 协议（stdin 命令、stdout 响应与事件），供 IDE 与脚本驱动。命令：`prompt`、`follow_up`、`abort`、`new_session`、`get_state`、`get_messages`、`get_last_assistant_text`、`get_commands`、`set_model`、`cycle_model`、`get_available_models`、`set_thinking_level`、`cycle_thinking_level`、`get_available_thinking_levels`、`switch_session`、`get_session_stats`、`set_session_name`、`compact`、`set_auto_compaction`、`set_auto_retry`、`set_follow_up_mode`、`abort_retry`、`bash`、`abort_bash`。事件在 JSON 模式基础上增加 `bash_execution_update`、`queue_update`、`compaction_start`/`compaction_end`。
 - `docs/spec/11-rpc.md`（第 18 章）：帧规则、响应信封、命令表、事件、并发与关闭语义。
+- slash 命令补全支持模糊（子序列）回退：`/sim` 可补出 `/skill:simplified-…`，前缀命中仍按声明顺序排在模糊命中之前。只打 `/` 的候选顺序、`@` 路径补全与 5 行上限保持不变。
 
 ### Limitations
 

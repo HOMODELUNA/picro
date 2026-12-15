@@ -717,11 +717,22 @@ fn the_completion_overlay_sits_above_the_editor() {
     let mut ui = ui(false, false);
     ui.editor.set_text("/m");
     ui.refresh_completion(std::path::Path::new("/nowhere"));
+    assert_eq!(ui.completion.len(), 4);
     let (text, cursor) = snapshot(&ui, 80, 10);
     let rows = rows(&text);
-    assert!(rows[7].contains("> /model"), "{}", rows[7]);
-    assert!(rows[7].contains("list models"), "{}", rows[7]);
-    assert!(rows[8].starts_with("/m"));
+
+    // `/m` is a prefix of `/model` and a subsequence of `compact`, `name`, and
+    // `resume`, so the overlay is four rows directly above the editor, with the
+    // prefix hit selected on top.
+    let first = rows
+        .iter()
+        .position(|row| row.contains("> /model"))
+        .expect("selected first candidate");
+    assert!(rows[first].contains("list models"), "{}", rows[first]);
+    assert!(rows[first + 1].contains("/compact"), "{}", rows[first + 1]);
+    assert!(rows[first + 2].contains("/name"), "{}", rows[first + 2]);
+    assert!(rows[first + 3].contains("/resume"), "{}", rows[first + 3]);
+    assert!(rows[first + 4].starts_with("/m"));
     assert_eq!(cursor, ratatui::layout::Position { x: 2, y: 8 });
     assert_eq!(
         rows[9],

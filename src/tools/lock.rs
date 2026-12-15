@@ -24,6 +24,10 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
 /// Callers must be on a blocking thread: the lock is a `std::sync::Mutex`, so
 /// acquiring it from an async task would stall the runtime. `edit` calls this
 /// inside `tokio::task::spawn_blocking`, and `write` will do the same.
+///
+/// The lock is **not reentrant**: `f` must not call `with_file_lock` again for
+/// the same file, not even through another spelling of its path (the key is
+/// canonical), or it deadlocks on the per-path mutex.
 pub(crate) fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     let key = lock_key(path);
     let mutex = {
@@ -36,17 +40,58 @@ pub(crate) fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Canonicalize when possible so `./a.txt` and `/work/a.txt` share one lock;
-/// a path that does not exist yet (the `write` tool creates files) falls back
-/// to its absolute form.
+/// Canonicalize when possible so `./a.txt` and `/work/a.txt` share one lock.
+///
+/// A path that does not exist yet (the `write` tool creates files) is resolved
+/// through its nearest existing ancestor: canonicalize the parent, then append
+/// the missing components. `sub/../x.txt` therefore shares the key of `x.txt`
+/// even before the file exists.
 fn lock_key(path: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+
+    let mut missing = Vec::new();
+    let mut current = absolute.as_path();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(current) {
+            return missing
+                .iter()
+                .rev()
+                .fold(canonical, |directory, name| directory.join(name));
+        }
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
     }
-    if path.is_absolute() {
-        return path.to_path_buf();
+
+    normalize_lexically(&absolute)
+}
+
+/// Resolve `.` and `..` without touching the file system.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component);
+                }
+            }
+            other => normalized.push(other),
+        }
     }
-    std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    normalized
 }
 
 /// Acquire a mutex, ignoring poisoning.
@@ -97,5 +142,47 @@ mod tests {
         // Same lock key for the same file, different keys across files.
         assert_eq!(lock_key(&first), lock_key(&first));
         assert_ne!(lock_key(&first), lock_key(&second));
+    }
+
+    #[test]
+    fn spellings_of_a_missing_path_share_one_lock_key() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let base = dir.path().join("x.txt");
+        let dotted = dir.path().join("./x.txt");
+        let parented = dir.path().join("sub/../x.txt");
+
+        assert_eq!(lock_key(&base), lock_key(&dotted));
+        assert_eq!(lock_key(&base), lock_key(&parented));
+
+        // An existing file and every spelling of it agree too.
+        fs::write(&base, "x").unwrap();
+        assert_eq!(lock_key(&base), lock_key(&dotted));
+        assert_eq!(lock_key(&base), lock_key(&parented));
+    }
+
+    #[test]
+    fn a_missing_directory_is_normalized_lexically() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = fs::canonicalize(dir.path()).unwrap();
+        let plain = canonical_dir.join("gone.txt");
+
+        assert_eq!(
+            lock_key(&plain),
+            lock_key(&canonical_dir.join("./gone.txt"))
+        );
+        // Neither `new` nor the file exists, so the `..` is resolved lexically.
+        assert_eq!(
+            lock_key(&plain),
+            lock_key(&canonical_dir.join("new/../gone.txt"))
+        );
+    }
+
+    #[test]
+    fn a_missing_path_under_an_existing_directory_is_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = lock_key(&dir.path().join("gone.txt"));
+        assert!(key.is_absolute(), "{} should be absolute", key.display());
+        assert!(key.ends_with("gone.txt"));
     }
 }

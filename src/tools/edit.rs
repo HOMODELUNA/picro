@@ -3,12 +3,15 @@
 //! Every `edits[].oldText` is matched against the *original* file, never
 //! against the result of an earlier edit in the same call. Matching happens on
 //! LF-normalized text so a CRLF file can be edited with LF `oldText`, while the
-//! file keeps its own line ending and a leading BOM. Writes go through a
-//! temporary file in the target directory followed by a rename, so an
-//! interrupted edit never leaves a truncated file behind; the original mode is
-//! copied onto the replacement. Mutations of one path are serialized by
-//! [`with_file_lock`]. The success message carries no diff, but the structured
-//! `details` do (`diff`, `patch`, `firstChangedLine`) for the UI.
+//! bytes the edit does not touch keep their own line endings (CRLF, LF, or lone
+//! CR) and a leading BOM is preserved. Writes go through a temporary file in
+//! the target directory followed by a rename, so an interrupted edit never
+//! leaves a truncated file behind; the original mode is copied onto the
+//! replacement. A symlinked path is resolved first, so the real target is
+//! rewritten and the symlink stays a symlink. Mutations of one path are
+//! serialized by [`with_file_lock`]. The success message carries no diff, but
+//! the structured `details` do (`diff`, `patch`, `firstChangedLine`) for the
+//! UI.
 
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -136,7 +139,11 @@ fn run_edit(context: &ToolContext, arguments: EditArguments) -> ToolOutput {
         edits,
     } = arguments;
     let path = resolve_path(&context.cwd, &raw_path);
-    with_file_lock(&path, || edit_file(&path, &raw_path, &edits))
+    // Edit the symlink target, not the link: renaming the temporary file onto
+    // the link itself would replace the link with a regular file. Canonicalize
+    // also makes the lock key match every other spelling of the same file.
+    let target = fs::canonicalize(&path).unwrap_or(path);
+    with_file_lock(&target, || edit_file(&target, &raw_path, &edits))
 }
 
 /// Read, apply, and atomically rewrite one file.
@@ -177,25 +184,31 @@ fn edit_file(path: &Path, display_path: &str, edits: &[ReplaceEdit]) -> ToolOutp
     };
 
     let (bom, text) = strip_bom(&raw);
-    let ending = detect_line_ending(text);
     let base = normalize_to_lf(text);
-    let updated = match apply_edits(&base, edits, display_path) {
-        Ok(updated) => updated,
+    let applied = match apply_edits(&base, edits, display_path) {
+        Ok(applied) => applied,
         Err(message) => return ToolOutput::error(message),
     };
 
-    if base == updated {
+    if base == applied.new_content {
         return ToolOutput::error(no_change_message(display_path, edits.len()));
     }
 
-    let final_content = format!("{bom}{}", restore_line_endings(&updated, ending));
+    // The diff describes `base` -> `new_content` (both LF); the file itself
+    // keeps every byte the replacements do not cover.
+    let written = if text == base {
+        applied.new_content.clone()
+    } else {
+        apply_replacements_to_original(text, &applied.replacements)
+    };
+    let final_content = format!("{bom}{written}");
     let permissions = preserved_permissions(&metadata);
     if let Err(err) = write_atomically(path, &final_content, permissions) {
         return ToolOutput::error(format!("Could not write {display_path}: {err}"));
     }
 
-    let (diff, first_changed_line) = generate_diff_string(&base, &updated);
-    let patch = generate_unified_patch(display_path, &base, &updated);
+    let (diff, first_changed_line) = generate_diff_string(&base, &applied.new_content);
+    let patch = generate_unified_patch(display_path, &base, &applied.new_content);
     let details = json!({
         "diff": diff,
         "patch": patch,
@@ -219,9 +232,17 @@ struct MatchedEdit {
     new_text: String,
 }
 
-/// Match every edit against `base` and apply them from the end so byte offsets
-/// stay valid.
-fn apply_edits(base: &str, edits: &[ReplaceEdit], path: &str) -> Result<String, String> {
+/// All edits applied to the LF-normalized original content.
+struct AppliedEdits {
+    /// Sorted, non-overlapping replacements in normalized byte offsets.
+    replacements: Vec<MatchedEdit>,
+    /// The normalized content with all replacements applied.
+    new_content: String,
+}
+
+/// Match every edit against `base`; the result also carries the normalized
+/// content with the replacements applied.
+fn apply_edits(base: &str, edits: &[ReplaceEdit], path: &str) -> Result<AppliedEdits, String> {
     let mut matched = Vec::with_capacity(edits.len());
 
     for (index, edit) in edits.iter().enumerate() {
@@ -234,20 +255,26 @@ fn apply_edits(base: &str, edits: &[ReplaceEdit], path: &str) -> Result<String, 
             ));
         }
 
-        let mut occurrences = base.match_indices(old_text.as_str());
-        let Some((start, _)) = occurrences.next() else {
-            return Err(format!(
-                "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
-            ));
-        };
-
-        let count = 1 + occurrences.count();
-        if count > 1 {
-            return Err(format!(
-                "Found {count} occurrences of edits[{index}] in {path}. Each oldText must be unique. Please provide more context to make it unique."
-            ));
+        // Every occurrence, including overlapping ones: `aa` occurs twice in
+        // `aaa`, so accepting it would edit an ambiguous region.
+        let count = count_occurrences(base, &old_text);
+        match count {
+            0 => {
+                return Err(format!(
+                    "Found 0 occurrences of edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
+                ));
+            }
+            1 => {}
+            count => {
+                return Err(format!(
+                    "Found {count} occurrences of edits[{index}] in {path}. Each oldText must be unique. Please provide more context to make it unique."
+                ));
+            }
         }
 
+        let start = base
+            .find(old_text.as_str())
+            .expect("a single occurrence has a match");
         matched.push(MatchedEdit {
             index,
             start,
@@ -272,22 +299,21 @@ fn apply_edits(base: &str, edits: &[ReplaceEdit], path: &str) -> Result<String, 
         result.replace_range(edit.start..edit.end, &edit.new_text);
     }
 
-    Ok(result)
+    Ok(AppliedEdits {
+        replacements: matched,
+        new_content: result,
+    })
 }
 
-/// The line ending the file already uses (spec section 8.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineEnding {
-    Lf,
-    Crlf,
-}
-
-/// CRLF only when the first newline is a CRLF; a mixed file is treated as LF.
-fn detect_line_ending(content: &str) -> LineEnding {
-    match (content.find("\r\n"), content.find('\n')) {
-        (Some(crlf), Some(lf)) if crlf < lf => LineEnding::Crlf,
-        _ => LineEnding::Lf,
-    }
+/// Count every occurrence of `needle` in `haystack`, including overlapping
+/// ones, by testing each character boundary.
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(haystack.len()))
+        .filter(|&index| haystack[index..].starts_with(needle))
+        .count()
 }
 
 /// Normalize CRLF and lone CR to LF for matching.
@@ -295,11 +321,81 @@ fn normalize_to_lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Put the file's line ending back before writing.
-fn restore_line_endings(text: &str, ending: LineEnding) -> String {
-    match ending {
-        LineEnding::Crlf => text.replace('\n', "\r\n"),
-        LineEnding::Lf => text.to_string(),
+/// Apply replacements matched in `normalize_to_lf(original)` to `original`
+/// itself, so text outside the replaced ranges keeps its exact bytes, line
+/// endings included.
+///
+/// Line breaks inside `newText` get the line ending of the line where the
+/// replacement starts; normalization of the result equals the replacements
+/// applied to the normalized content.
+fn apply_replacements_to_original(original: &str, replacements: &[MatchedEdit]) -> String {
+    // Only CRLF changes length when normalizing: the LF of the n-th CRLF (at
+    // original offset p) sits at p - n in the normalized text. Adding the
+    // number of CRLFs before a normalized offset gives the original offset.
+    let mut crlf_before = 0usize;
+    let mut next_crlf = original.find("\r\n");
+    let mut to_original = |offset: usize| -> usize {
+        while let Some(crlf) = next_crlf {
+            if crlf - crlf_before >= offset {
+                break;
+            }
+            crlf_before += 1;
+            next_crlf = original[crlf + 2..]
+                .find("\r\n")
+                .map(|found| crlf + 2 + found);
+        }
+        offset + crlf_before
+    };
+
+    let mut result = String::with_capacity(original.len());
+    let mut ends_with_cr = false;
+    let mut push = |part: &str| {
+        if part.is_empty() {
+            return;
+        }
+        // A CR before a seam and an LF after it would merge into one CRLF line
+        // break (a kept lone CR followed by inserted text starting with LF, or
+        // both sides of a deleted range). Adding an LF keeps the CR its own
+        // line break, so the written file shows the line breaks the diff shows.
+        if ends_with_cr && part.starts_with('\n') {
+            result.push('\n');
+        }
+        result.push_str(part);
+        ends_with_cr = part.ends_with('\r');
+    };
+
+    let mut position = 0;
+    for replacement in replacements {
+        let start = to_original(replacement.start);
+        push(&original[position..start]);
+        let ending = get_line_ending_at(original, start);
+        let new_text = if ending == "\n" {
+            replacement.new_text.clone()
+        } else {
+            replacement.new_text.replace('\n', ending)
+        };
+        push(&new_text);
+        position = to_original(replacement.end);
+    }
+    push(&original[position..]);
+
+    result
+}
+
+/// Line ending of the line containing `offset`: its own LF or CRLF, or that of
+/// the line before for an unterminated last line. A lone CR only counts in
+/// files without any LF (classic Mac line endings); elsewhere it is more likely
+/// a control character inside a line.
+fn get_line_ending_at(content: &str, offset: usize) -> &'static str {
+    let line_feed = content[offset..]
+        .find('\n')
+        .map(|found| offset + found)
+        .or_else(|| content[..offset].rfind('\n'));
+    match line_feed {
+        None if content.contains('\r') => "\r",
+        None => "\n",
+        Some(index) if content[..index].ends_with('\r') => "\r\n",
+        Some(_) => "\n",
     }
 }
 
@@ -350,14 +446,9 @@ fn preserved_permissions(metadata: &fs::Metadata) -> fs::Permissions {
 /// the new file (1-indexed).
 fn generate_diff_string(old_content: &str, new_content: &str) -> (String, usize) {
     let diff = TextDiff::from_lines(old_content, new_content);
-    let width = diff
-        .old_slices()
-        .len()
-        .max(diff.new_slices().len())
-        .to_string()
-        .len();
     let old_lines = diff.old_slices();
     let new_lines = diff.new_slices();
+    let width = old_lines.len().max(new_lines.len()).to_string().len();
 
     let mut output = Vec::new();
     let mut first_changed_line = 0;
@@ -432,7 +523,17 @@ fn generate_diff_string(old_content: &str, new_content: &str) -> (String, usize)
         }
     }
 
-    (output.join("\n"), first_changed_line)
+    // A pure trailing deletion reports the line after the last kept line; the
+    // new file may not have it, so clamp to its last line (or line 1 when it
+    // is empty).
+    if first_changed_line == 0 {
+        (output.join("\n"), 0)
+    } else {
+        (
+            output.join("\n"),
+            first_changed_line.min(new_lines.len().max(1)),
+        )
+    }
 }
 
 /// A standard unified patch used by the UI (`---`/`+++`/`@@`).
@@ -559,9 +660,23 @@ mod tests {
         assert!(output.is_error);
         assert_eq!(
             output.content,
-            "Could not find edits[0] in notes.txt. The oldText must match exactly including all whitespace and newlines."
+            "Found 0 occurrences of edits[0] in notes.txt. The oldText must match exactly including all whitespace and newlines."
         );
         assert_eq!(read(&dir, "notes.txt"), "alpha\n");
+    }
+
+    #[tokio::test]
+    async fn overlapping_occurrences_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), "aaa\n").unwrap();
+
+        let output = edit_one(&dir, "notes.txt", "aa", "b").await;
+        assert!(output.is_error);
+        assert_eq!(
+            output.content,
+            "Found 2 occurrences of edits[0] in notes.txt. Each oldText must be unique. Please provide more context to make it unique."
+        );
+        assert_eq!(read(&dir, "notes.txt"), "aaa\n");
     }
 
     #[tokio::test]
@@ -664,13 +779,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lone_carriage_returns_are_normalized_to_lf() {
+    async fn mixed_line_endings_keep_every_untouched_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "one\r\ntwo\nthree\r\nfour\n";
+        fs::write(dir.path().join("mixed.txt"), original).unwrap();
+
+        let output = edit_one(&dir, "mixed.txt", "three", "THREE").await;
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(read(&dir, "mixed.txt"), "one\r\ntwo\nTHREE\r\nfour\n");
+    }
+
+    #[tokio::test]
+    async fn inserted_newlines_use_the_line_ending_of_the_replaced_line() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("dos.txt"), "a\r\nb\r\nc\r\n").unwrap();
+
+        let output = edit_one(&dir, "dos.txt", "b", "B1\nB2").await;
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(read(&dir, "dos.txt"), "a\r\nB1\r\nB2\r\nc\r\n");
+    }
+
+    #[tokio::test]
+    async fn lone_carriage_returns_are_preserved_and_used_for_new_lines() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("old-mac.txt"), "alpha\rbeta\r").unwrap();
 
-        let output = edit_one(&dir, "old-mac.txt", "alpha\nbeta", "ALPHA\nBETA").await;
-        assert!(!output.is_error, "{}", output.content);
-        assert_eq!(read(&dir, "old-mac.txt"), "ALPHA\nBETA\n");
+        let unchanged = edit_one(&dir, "old-mac.txt", "beta", "BETA").await;
+        assert!(!unchanged.is_error, "{}", unchanged.content);
+        assert_eq!(read(&dir, "old-mac.txt"), "alpha\rBETA\r");
+
+        let inserted = edit_one(&dir, "old-mac.txt", "alpha", "ALPHA\nONE").await;
+        assert!(!inserted.is_error, "{}", inserted.content);
+        assert_eq!(read(&dir, "old-mac.txt"), "ALPHA\rONE\rBETA\r");
     }
 
     #[tokio::test]
@@ -884,12 +1024,33 @@ mod tests {
     }
 
     #[test]
-    fn line_ending_detection_uses_the_first_newline() {
-        assert_eq!(detect_line_ending("a\nb\n"), LineEnding::Lf);
-        assert_eq!(detect_line_ending("a\r\nb\r\n"), LineEnding::Crlf);
-        assert_eq!(detect_line_ending("a\r\nb\n"), LineEnding::Crlf);
-        assert_eq!(detect_line_ending("a\nb\r\n"), LineEnding::Lf);
-        assert_eq!(detect_line_ending("no newline"), LineEnding::Lf);
+    fn a_pure_trailing_deletion_clamps_the_first_changed_line() {
+        let (diff, first) = generate_diff_string("a\nb\n", "a\n");
+        assert_eq!(first, 1);
+        assert_eq!(diff, " 1 a\n-2 b");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editing_a_symlink_updates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, "alpha\nbeta\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+
+        let output = edit_one(&dir, "link.txt", "beta", "BETA").await;
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(
+            output.content,
+            "Successfully replaced 1 block(s) in link.txt."
+        );
+        assert!(
+            fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the symlink must survive the edit"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "alpha\nBETA\n");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "alpha\nBETA\n");
     }
 
     #[test]

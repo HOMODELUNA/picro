@@ -82,6 +82,16 @@ impl AppError {
         }
     }
 
+    /// An argument error whose message is fixed by the spec and therefore
+    /// printed as `picro: <message>` without the category prefix.
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            category: ErrorCategory::Argument,
+            message: message.into(),
+            bare: true,
+        }
+    }
+
     pub fn category(&self) -> ErrorCategory {
         self.category
     }
@@ -124,6 +134,13 @@ mod tests {
             err.to_string(),
             "picro: --mode rpc is not supported in this build"
         );
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn plain_errors_keep_the_spec_message() {
+        let err = AppError::plain("image input is not supported");
+        assert_eq!(err.to_string(), "picro: image input is not supported");
         assert_eq!(err.exit_code(), 1);
     }
 

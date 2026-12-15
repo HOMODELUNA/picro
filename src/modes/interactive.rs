@@ -35,7 +35,11 @@ pub async fn run(
     provider: &dyn Provider,
     diagnostics: &mut Diagnostics,
 ) -> Result<i32, AppError> {
-    let base = setup::prepare_base(cli, diagnostics)?;
+    let base = setup::prepare_base(
+        cli,
+        crate::config::trust::TrustContext::INTERACTIVE,
+        diagnostics,
+    )?;
     let initial_input = cli.message_args().collect::<Vec<_>>().join("\n");
     tui::run(provider, base, initial_input).await
 }

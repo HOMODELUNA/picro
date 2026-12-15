@@ -55,12 +55,15 @@ pub struct Skill {
 ///
 /// A skill whose name was already taken by an earlier source is skipped with a
 /// warning. `enabled == false` (`--no-skills`) disables discovery and the
-/// configured paths entirely.
+/// configured paths entirely. `project_trusted == false` skips project
+/// `.pi/skills` and project/ancestor `.agents/skills`; agent and user-level
+/// resources still load.
 pub fn load(
     agent_dir: &Path,
     cwd: &Path,
     cli_paths: &[String],
     settings_paths: &[String],
+    project_trusted: bool,
     enabled: bool,
     diagnostics: &mut Diagnostics,
 ) -> Vec<Skill> {
@@ -71,6 +74,7 @@ pub fn load(
         home.as_deref(),
         cli_paths,
         settings_paths,
+        project_trusted,
         enabled,
         diagnostics,
     )
@@ -84,6 +88,7 @@ pub fn load_with_home(
     home: Option<&Path>,
     cli_paths: &[String],
     settings_paths: &[String],
+    project_trusted: bool,
     enabled: bool,
     diagnostics: &mut Diagnostics,
 ) -> Vec<Skill> {
@@ -93,11 +98,15 @@ pub fn load_with_home(
 
     let mut files = Vec::new();
 
-    // 1-2: the agent directory, then the project's `.pi/skills`.
+    // 1: the agent directory is a user/global resource, never gated.
     collect_directory(&agent_dir.join("skills"), &mut files, diagnostics);
-    collect_directory(&cwd.join(".pi").join("skills"), &mut files, diagnostics);
 
-    // 3: user-level `.agents/skills`.
+    // 2: the project's `.pi/skills`, only when the project is trusted.
+    if project_trusted {
+        collect_directory(&cwd.join(".pi").join("skills"), &mut files, diagnostics);
+    }
+
+    // 3: user-level `.agents/skills`, always trusted.
     if let Some(home) = home {
         collect_directory(
             &home.join(".agents").join("skills"),
@@ -106,12 +115,16 @@ pub fn load_with_home(
         );
     }
 
-    // 4-5: `.agents/skills` from the project up to the repository root.
-    for dir in ancestor_agents_skill_dirs(cwd) {
-        collect_directory(&dir, &mut files, diagnostics);
+    // 4-5: `.agents/skills` from the project up to the repository root, only
+    // when the project is trusted.
+    if project_trusted {
+        for dir in ancestor_agents_skill_dirs(cwd) {
+            collect_directory(&dir, &mut files, diagnostics);
+        }
     }
 
-    // 6-7: explicit paths from `--skill` and `settings.skills`.
+    // 6-7: explicit paths from `--skill` and `settings.skills`. CLI paths are
+    // always explicit; project settings paths only exist when trusted.
     for raw in cli_paths.iter().chain(settings_paths.iter()) {
         collect_explicit(cwd, raw, &mut files, diagnostics);
     }
@@ -489,7 +502,16 @@ mod tests {
             .map(|value| value.to_string())
             .collect::<Vec<_>>();
         let mut diagnostics = Diagnostics::new();
-        let skills = load_with_home(agent, cwd, home, &cli, &settings, true, &mut diagnostics);
+        let skills = load_with_home(
+            agent,
+            cwd,
+            home,
+            &cli,
+            &settings,
+            true,
+            true,
+            &mut diagnostics,
+        );
         (skills, diagnostics.messages().to_vec())
     }
 
@@ -558,6 +580,64 @@ mod tests {
             ]
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn untrusted_projects_keep_user_skills_but_skip_project_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        write(
+            &agent.join("skills/agent-skill/SKILL.md"),
+            &skill_file("agent-skill", "from the agent dir"),
+        );
+        write(
+            &project.join(".pi/skills/project-skill/SKILL.md"),
+            &skill_file("project-skill", "from the project"),
+        );
+        write(
+            &home.join(".agents/skills/home-skill/SKILL.md"),
+            &skill_file("home-skill", "from home"),
+        );
+        write(
+            &project.join(".agents/skills/ancestor-skill/SKILL.md"),
+            &skill_file("ancestor-skill", "from an ancestor"),
+        );
+
+        let mut diagnostics = Diagnostics::new();
+        let untrusted = load_with_home(
+            &agent,
+            &project,
+            Some(&home),
+            &[],
+            &[],
+            false,
+            true,
+            &mut diagnostics,
+        );
+        assert_eq!(names(&untrusted), ["agent-skill", "home-skill"]);
+
+        let trusted = load_with_home(
+            &agent,
+            &project,
+            Some(&home),
+            &[],
+            &[],
+            true,
+            true,
+            &mut diagnostics,
+        );
+        assert_eq!(
+            names(&trusted),
+            [
+                "agent-skill",
+                "project-skill",
+                "home-skill",
+                "ancestor-skill"
+            ]
+        );
     }
 
     #[test]
@@ -838,6 +918,7 @@ mod tests {
             None,
             &["extra".to_string()],
             &["extra".to_string()],
+            true,
             false,
             &mut diagnostics,
         );

@@ -242,8 +242,14 @@ pub fn reload_resources(base: &mut PreparedBase, ui: &mut UiState) -> Result<(),
     let cli = base.cli.clone();
     let cwd = base.context.cwd.clone();
     let mut diagnostics = Diagnostics::new();
-    let config =
-        config::load(cli.agent_dir.as_deref(), &mut diagnostics).map_err(|err| err.to_string())?;
+    // Reuse this session's trust decision: `/trust` saves a decision but never
+    // reloads project resources mid-session (pi asks for a restart).
+    let config = config::load_with_project(
+        &base.agent_dir,
+        base.project_trusted.then_some(cwd.as_path()),
+        &mut diagnostics,
+    )
+    .map_err(|err| err.to_string())?;
 
     // Resolve every fallible piece first.
     let tool_selection = tools::Selection::from_cli(&cli, config.settings.default_tools.as_deref());
@@ -254,6 +260,7 @@ pub fn reload_resources(base: &mut PreparedBase, ui: &mut UiState) -> Result<(),
         &cwd,
         &cli.skill,
         &config.settings.skills,
+        base.project_trusted,
         !cli.no_skills,
         &mut diagnostics,
     );
@@ -262,18 +269,22 @@ pub fn reload_resources(base: &mut PreparedBase, ui: &mut UiState) -> Result<(),
         &cwd,
         &cli.prompt_template,
         &config.settings.prompts,
+        base.project_trusted,
         !cli.no_prompt_templates,
         &mut diagnostics,
     );
-    let options = prompt::options_from_cli(
+    let mut options = prompt::options_from_cli_at(
         &cli,
         declarations.clone(),
         &config.agent_dir,
+        &cwd,
         cli.no_context_files,
         skills.clone(),
         &mut diagnostics,
     )
     .map_err(|err| err.to_string())?;
+    prompt::apply_system_prompt_files(&mut options, &config.agent_dir, &cwd, base.project_trusted)
+        .map_err(|err| err.to_string())?;
     let section_list = prompt::sections(&options);
     let system_prompt = prompt::build(&options);
     let context_files = options
@@ -418,6 +429,26 @@ pub fn reload_resources(base: &mut PreparedBase, ui: &mut UiState) -> Result<(),
             } else {
                 ""
             }
+        ),
+    );
+    Ok(())
+}
+
+/// `/trust`: save a trusted decision for the current canonical directory.
+///
+/// Resources are not reloaded here. pi asks for a restart so the newly trusted
+/// settings and resources cannot take effect behind the user's back.
+pub fn save_project_trust(base: &PreparedBase, ui: &UiState) -> Result<(), String> {
+    let cwd = base.context.cwd.clone();
+    let store = crate::config::trust::TrustStore::new(&base.agent_dir);
+    store
+        .set(&cwd, true)
+        .map_err(|err| format!("cannot save the trust decision: {err}"))?;
+    ui.push(
+        LineKind::Info,
+        format!(
+            "saved trust decision for {}; restart picro for it to take effect",
+            cwd.display()
         ),
     );
     Ok(())
@@ -763,6 +794,8 @@ mod tests {
             tools: ToolSet::new(Vec::new()),
             context,
             session,
+            agent_dir: root.path().join("agent"),
+            project_trusted: false,
             models,
             auth: AuthFile::default(),
             settings: Settings::default(),
@@ -791,6 +824,46 @@ mod tests {
             .iter()
             .map(|line| line.text.clone())
             .collect()
+    }
+
+    #[test]
+    fn trust_saves_the_canonical_cwd_and_asks_for_a_restart() {
+        let models = vec![model("alpha", "one", true)];
+        let (_root, base) = fixture(models.clone(), false);
+        let ui = ui(&models[0]);
+
+        save_project_trust(&base, &ui).unwrap();
+
+        let store = crate::config::trust::TrustStore::new(&base.agent_dir);
+        let entry = store.get(&base.context.cwd).unwrap().unwrap();
+        assert!(entry.decision);
+        assert_eq!(
+            entry.path,
+            std::fs::canonicalize(&base.context.cwd).unwrap()
+        );
+
+        let text = std::fs::read_to_string(base.agent_dir.join("trust.json")).unwrap();
+        assert!(text.contains(&entry.path.display().to_string()));
+
+        let transcript = texts(&ui).join("\n");
+        assert!(transcript.contains("saved trust decision"), "{transcript}");
+        assert!(transcript.contains("restart picro"), "{transcript}");
+        // The in-session trust state is unchanged.
+        assert!(!base.project_trusted);
+    }
+
+    #[test]
+    fn a_failed_trust_save_is_reported_and_leaves_no_file() {
+        let models = vec![model("alpha", "one", true)];
+        let (root, mut base) = fixture(models.clone(), false);
+        let ui = ui(&models[0]);
+        let not_a_directory = root.path().join("blocked");
+        std::fs::write(&not_a_directory, "file").unwrap();
+        base.agent_dir = not_a_directory;
+
+        let err = save_project_trust(&base, &ui).unwrap_err();
+        assert!(err.contains("cannot save the trust decision"), "{err}");
+        assert!(texts(&ui).is_empty());
     }
 
     #[test]

@@ -48,12 +48,14 @@ pub struct PromptTemplate {
 /// Discover prompt templates from every configured location.
 ///
 /// `enabled == false` (`--no-prompt-templates`) disables discovery *and* the
-/// configured paths, matching `--no-skills`.
+/// configured paths, matching `--no-skills`. `project_trusted == false` skips
+/// the project's `.pi/prompts`; agent and explicit resources still load.
 pub fn load(
     agent_dir: &Path,
     cwd: &Path,
     cli_paths: &[String],
     settings_paths: &[String],
+    project_trusted: bool,
     enabled: bool,
     diagnostics: &mut Diagnostics,
 ) -> Vec<PromptTemplate> {
@@ -63,9 +65,13 @@ pub fn load(
 
     let mut files = Vec::new();
 
-    // 1-2: the agent directory, then the project's `.pi/prompts`.
+    // 1: the agent directory is a user/global resource, never gated.
     collect_directory(&agent_dir.join("prompts"), &mut files, diagnostics);
-    collect_directory(&cwd.join(".pi").join("prompts"), &mut files, diagnostics);
+
+    // 2: the project's `.pi/prompts`, only when the project is trusted.
+    if project_trusted {
+        collect_directory(&cwd.join(".pi").join("prompts"), &mut files, diagnostics);
+    }
 
     // 3-4: explicit paths from `--prompt-template` and `settings.prompts`.
     for raw in cli_paths.iter().chain(settings_paths.iter()) {
@@ -611,7 +617,7 @@ mod tests {
             .iter()
             .map(|value| value.to_string())
             .collect::<Vec<_>>();
-        let templates = load(agent, cwd, &cli, &settings, true, &mut diagnostics);
+        let templates = load(agent, cwd, &cli, &settings, true, true, &mut diagnostics);
         (templates, diagnostics.messages().to_vec())
     }
 
@@ -898,6 +904,36 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_projects_skip_project_templates_but_keep_agent_and_explicit_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        let cwd = temp.path().join("project");
+        write(&agent.join("prompts/agent.md"), "Agent.");
+        write(&cwd.join(".pi/prompts/project.md"), "Project.");
+        write(&temp.path().join("extra/cli.md"), "Cli.");
+        let cli = vec![temp.path().join("extra").to_str().unwrap().to_string()];
+
+        let mut diagnostics = Diagnostics::new();
+        let untrusted = load(&agent, &cwd, &cli, &[], false, true, &mut diagnostics);
+        assert_eq!(
+            untrusted
+                .iter()
+                .map(|template| template.name.as_str())
+                .collect::<Vec<_>>(),
+            ["agent", "cli"]
+        );
+
+        let trusted = load(&agent, &cwd, &cli, &[], true, true, &mut diagnostics);
+        assert_eq!(
+            trusted
+                .iter()
+                .map(|template| template.name.as_str())
+                .collect::<Vec<_>>(),
+            ["agent", "project", "cli"]
+        );
+    }
+
+    #[test]
     fn a_later_duplicate_name_is_skipped() {
         let temp = tempfile::tempdir().unwrap();
         let agent = temp.path().join("agent");
@@ -1118,6 +1154,7 @@ mod tests {
             &cwd,
             &[temp.path().join("extra").to_str().unwrap().to_string()],
             &[temp.path().join("extra").to_str().unwrap().to_string()],
+            true,
             false,
             &mut diagnostics,
         );

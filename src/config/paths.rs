@@ -54,6 +54,11 @@ pub fn auth_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join("auth.json")
 }
 
+/// `<agent-dir>/trust.json`
+pub fn trust_path(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("trust.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +111,6 @@ mod tests {
         assert_eq!(settings_path(agent), PathBuf::from("/agent/settings.json"));
         assert_eq!(models_path(agent), PathBuf::from("/agent/models.json"));
         assert_eq!(auth_path(agent), PathBuf::from("/agent/auth.json"));
+        assert_eq!(trust_path(agent), PathBuf::from("/agent/trust.json"));
     }
 }

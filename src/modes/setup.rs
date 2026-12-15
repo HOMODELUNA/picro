@@ -7,12 +7,12 @@
 //! [`super::json::run`] add their own output handling on top of [`Prepared`].
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::Cli;
 use crate::config::auth::{self, AuthFile};
-use crate::config::settings::{QuietStartup, Settings};
-use crate::config::{self, Diagnostics};
+use crate::config::settings::{self, QuietStartup, Settings};
+use crate::config::{self, Diagnostics, trust};
 use crate::error::AppError;
 use crate::model::Model;
 use crate::model::resolve::{self, Selection};
@@ -48,6 +48,11 @@ pub struct PreparedBase {
     pub tools: ToolSet,
     pub context: ToolContext,
     pub session: session::Session,
+    /// Resolved agent directory, used by `/trust` and `/reload`.
+    pub agent_dir: PathBuf,
+    /// Whether project settings and resources were trusted for this run.
+    /// `/trust` never changes this mid-session; restart picro to apply it.
+    pub project_trusted: bool,
     /// Filtered models available to `/model` and `Ctrl+L` (respects
     /// `--models`/`enabledModels`).
     pub models: Vec<Model>,
@@ -96,6 +101,7 @@ pub fn read_stdin() -> Result<Option<String>, AppError> {
 pub fn prepare(
     cli: &Cli,
     stdin: Option<String>,
+    trust_context: trust::TrustContext,
     diagnostics: &mut Diagnostics,
 ) -> Result<Prepared, AppError> {
     if cli.file_args().next().is_some() {
@@ -106,7 +112,7 @@ pub fn prepare(
     // reported as an argument error even when the configuration is broken.
     let messages = collect_messages(stdin.as_deref(), &cli.positionals)?;
 
-    let mut base = prepare_base(cli, diagnostics)?;
+    let mut base = prepare_base(cli, trust_context, diagnostics)?;
     // Prompt templates expand in print/JSON mode too, so a `/<name> args`
     // message is the same normal user message as in the TUI (spec 9.8).
     let messages = messages
@@ -142,8 +148,36 @@ pub fn prepare(
 /// The request messages are the system prompt followed by the session history;
 /// callers append this turn's user message (and, for interactive mode, the
 /// assistant and tool-result messages the agent produced).
-pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<PreparedBase, AppError> {
-    let config = config::load(cli.agent_dir.as_deref(), diagnostics)?;
+pub fn prepare_base(
+    cli: &Cli,
+    trust_context: trust::TrustContext,
+    diagnostics: &mut Diagnostics,
+) -> Result<PreparedBase, AppError> {
+    let cwd = prompt::current_dir()?;
+    prepare_base_at(cli, &cwd, trust_context, diagnostics)
+}
+
+/// Testable form of [`prepare_base`] with an explicit working directory.
+///
+/// Trust is resolved before any project settings or resources are loaded. The
+/// project `sessionDir` is the one exception from spec 5.2: it is read before
+/// trust because pi selects the session before asking.
+pub fn prepare_base_at(
+    cli: &Cli,
+    cwd: &Path,
+    trust_context: trust::TrustContext,
+    diagnostics: &mut Diagnostics,
+) -> Result<PreparedBase, AppError> {
+    let project_session_dir = settings::read_project_session_dir(cwd);
+    let run = config::load_for_run(
+        cli.agent_dir.as_deref(),
+        cwd,
+        trust::cli_override(cli.approve, cli.no_approve),
+        trust_context,
+        diagnostics,
+    )?;
+    let config = run.config;
+    let project_trusted = run.project_trusted;
     let selection = Selection {
         provider: cli.provider.as_deref(),
         model: cli.model.as_deref(),
@@ -164,30 +198,38 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
     let tool_selection = tools::Selection::from_cli(cli, config.settings.default_tools.as_deref());
     let tool_set = ToolSet::from_selection(&tool_selection)?;
     let declarations = tool_set.declarations();
-    let cwd = prompt::current_dir()?;
     let skills = prompt::skills::load(
         &config.agent_dir,
-        &cwd,
+        cwd,
         &cli.skill,
         &config.settings.skills,
+        project_trusted,
         !cli.no_skills,
         diagnostics,
     );
     let prompt_templates = prompt::templates::load(
         &config.agent_dir,
-        &cwd,
+        cwd,
         &cli.prompt_template,
         &config.settings.prompts,
+        project_trusted,
         !cli.no_prompt_templates,
         diagnostics,
     );
-    let prompt_options = prompt::options_from_cli(
+    let mut prompt_options = prompt::options_from_cli_at(
         cli,
         declarations.clone(),
         &config.agent_dir,
+        cwd,
         cli.no_context_files,
         skills.clone(),
         diagnostics,
+    )?;
+    prompt::apply_system_prompt_files(
+        &mut prompt_options,
+        &config.agent_dir,
+        cwd,
+        project_trusted,
     )?;
     let context_files = prompt_options
         .project_context
@@ -210,7 +252,10 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
     let mut session_options =
         session::OpenOptions::new(prompt_options.cwd.clone(), &config.agent_dir).with_process_env();
     session_options.cli_session_dir = cli.session_dir.clone();
-    session_options.settings_session_dir = config.settings.session_dir.clone();
+    // The project `sessionDir` applies before trust (spec 5.2); for a trusted
+    // project the merged settings already contain it.
+    session_options.settings_session_dir =
+        project_session_dir.or_else(|| config.settings.session_dir.clone());
     session_options.continue_session = cli.continue_session;
     session_options.session = cli.session.as_deref();
     session_options.session_id = cli.session_id.as_deref();
@@ -258,6 +303,8 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         tools: tool_set,
         context: tool_context,
         session,
+        agent_dir: config.agent_dir,
+        project_trusted,
         models,
         auth: auth_file,
         settings: config.settings,
@@ -431,5 +478,307 @@ mod tests {
 
         let err = collect_messages(Some("\n"), &["  ".to_string()]).unwrap_err();
         assert_eq!(err.exit_code(), 1);
+    }
+
+    fn write(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn skill(name: &str) -> String {
+        format!("---\nname: {name}\ndescription: The {name} skill.\n---\n\nBody.\n")
+    }
+
+    /// Agent resources plus a project with settings, skills, prompts, an
+    /// ancestor `.agents/skills`, `AGENTS.md`, and a custom session directory.
+    fn project_fixture() -> (tempfile::TempDir, Cli, PathBuf, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let project = root.path().join("project");
+        let sessions = root.path().join("custom-sessions");
+
+        write(
+            &agent.join("models.json"),
+            r#"{"providers":{"alpha":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","apiKey":"test-key","models":[{"id":"user-model"},{"id":"project-model"}]}}}"#,
+        );
+        write(
+            &agent.join("settings.json"),
+            r#"{"defaultModel":"user-model"}"#,
+        );
+        write(
+            &agent.join("skills/agent-skill/SKILL.md"),
+            &skill("agent-skill"),
+        );
+
+        write(&project.join("AGENTS.md"), "Project rules.\n");
+        write(
+            &project.join(".pi/settings.json"),
+            &format!(
+                r#"{{"defaultModel":"project-model","sessionDir":"{}"}}"#,
+                sessions.display()
+            ),
+        );
+        write(
+            &project.join(".pi/skills/project-skill/SKILL.md"),
+            &skill("project-skill"),
+        );
+        write(
+            &project.join(".pi/prompts/project-template.md"),
+            "Project template.",
+        );
+        write(&project.join(".pi/SYSTEM.md"), "Project system.\n");
+        write(&project.join(".pi/APPEND_SYSTEM.md"), "Project append.\n");
+        write(
+            &project.join(".agents/skills/ancestor-skill/SKILL.md"),
+            &skill("ancestor-skill"),
+        );
+
+        let cli = Cli::try_parse_normalized_from([
+            "picro",
+            "--agent-dir",
+            agent.to_str().unwrap(),
+            "--no-session",
+        ])
+        .unwrap();
+        (root, cli, agent, project, sessions)
+    }
+
+    fn skill_names(base: &PreparedBase) -> Vec<&str> {
+        base.skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn untrusted_projects_load_only_user_resources_but_still_load_agents_md() {
+        let (_root, cli, agent, project, sessions) = project_fixture();
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::NON_INTERACTIVE,
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(!base.project_trusted);
+        assert_eq!(base.request.model.id, "user-model");
+        let skills = skill_names(&base);
+        assert!(skills.contains(&"agent-skill"), "{skills:?}");
+        assert!(!skills.contains(&"project-skill"), "{skills:?}");
+        assert!(!skills.contains(&"ancestor-skill"), "{skills:?}");
+        assert!(base.prompt_templates.is_empty());
+        assert!(
+            !agent.join("trust.json").exists(),
+            "a non-interactive ask must not write trust.json"
+        );
+
+        // AGENTS.md is never gated.
+        assert!(
+            base.context_files
+                .iter()
+                .any(|path| path.ends_with("AGENTS.md")),
+            "{:?}",
+            base.context_files
+        );
+        assert!(base.system_prompt.contains("Project rules."));
+        assert!(!base.system_prompt.contains("Project system."));
+        assert!(!base.system_prompt.contains("Project append."));
+
+        // The project sessionDir is read before trust (spec 5.2).
+        assert_eq!(base.session_dir, sessions);
+    }
+
+    #[test]
+    fn approve_flag_loads_project_settings_skills_and_prompts() {
+        let (_root, cli, _agent, project, _sessions) = project_fixture();
+        let cli = Cli::try_parse_normalized_from([
+            "picro",
+            "--agent-dir",
+            cli.agent_dir.as_ref().unwrap().to_str().unwrap(),
+            "--no-session",
+            "--approve",
+        ])
+        .unwrap();
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::NON_INTERACTIVE,
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(base.project_trusted);
+        assert_eq!(base.request.model.id, "project-model");
+        let skills = skill_names(&base);
+        for name in ["agent-skill", "project-skill", "ancestor-skill"] {
+            assert!(skills.contains(&name), "missing {name}: {skills:?}");
+        }
+        assert_eq!(base.prompt_templates.len(), 1);
+        assert_eq!(base.prompt_templates[0].name, "project-template");
+        assert!(base.system_prompt.contains("The project-skill skill."));
+        assert!(base.system_prompt.contains("Project system."));
+        assert!(base.system_prompt.contains("Project append."));
+    }
+
+    #[test]
+    fn no_approve_overrides_a_saved_trusted_decision() {
+        let (_root, cli, agent, project, _sessions) = project_fixture();
+        let store = trust::TrustStore::new(&agent);
+        store.set(&project, true).unwrap();
+        let cli = Cli::try_parse_normalized_from([
+            "picro",
+            "--agent-dir",
+            cli.agent_dir.as_ref().unwrap().to_str().unwrap(),
+            "--no-session",
+            "--no-approve",
+        ])
+        .unwrap();
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::NON_INTERACTIVE,
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(!base.project_trusted);
+        assert_eq!(base.request.model.id, "user-model");
+        let skills = skill_names(&base);
+        assert!(skills.contains(&"agent-skill"), "{skills:?}");
+        assert!(!skills.contains(&"project-skill"), "{skills:?}");
+    }
+
+    #[test]
+    fn a_saved_untrusted_decision_blocks_project_resources() {
+        let (_root, cli, agent, project, _sessions) = project_fixture();
+        trust::TrustStore::new(&agent).set(&project, false).unwrap();
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::NON_INTERACTIVE,
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(!base.project_trusted);
+        assert_eq!(base.request.model.id, "user-model");
+        let skills = skill_names(&base);
+        assert!(skills.contains(&"agent-skill"), "{skills:?}");
+        assert!(!skills.contains(&"project-skill"), "{skills:?}");
+    }
+
+    #[test]
+    fn default_project_trust_always_applies_without_a_prompt() {
+        let (_root, cli, agent, project, _sessions) = project_fixture();
+        write(
+            &agent.join("settings.json"),
+            r#"{"defaultModel":"user-model","defaultProjectTrust":"always"}"#,
+        );
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::with_answer(false),
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(base.project_trusted);
+        assert_eq!(base.request.model.id, "project-model");
+        assert!(!agent.join("trust.json").exists());
+    }
+
+    #[test]
+    fn default_project_trust_never_ignores_interactive_yes() {
+        let (_root, cli, agent, project, _sessions) = project_fixture();
+        write(
+            &agent.join("settings.json"),
+            r#"{"defaultModel":"user-model","defaultProjectTrust":"never"}"#,
+        );
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::with_answer(true),
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(!base.project_trusted);
+        assert_eq!(base.request.model.id, "user-model");
+        assert!(!agent.join("trust.json").exists());
+    }
+
+    #[test]
+    fn an_interactive_yes_saves_trust_and_loads_project_resources() {
+        let (_root, cli, agent, project, _sessions) = project_fixture();
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::with_answer(true),
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(base.project_trusted);
+        assert_eq!(base.request.model.id, "project-model");
+        assert_eq!(
+            trust::TrustStore::new(&agent)
+                .get(&project)
+                .unwrap()
+                .map(|entry| entry.decision),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_project_without_protected_resources_needs_no_trust_file() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let project = root.path().join("project");
+        write(
+            &agent.join("models.json"),
+            r#"{"providers":{"alpha":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","apiKey":"test-key","models":[{"id":"only"}]}}}"#,
+        );
+        write(&project.join("AGENTS.md"), "rules\n");
+        let cli = Cli::try_parse_normalized_from([
+            "picro",
+            "--agent-dir",
+            agent.to_str().unwrap(),
+            "--no-session",
+        ])
+        .unwrap();
+        let mut diagnostics = Diagnostics::new();
+
+        let base = prepare_base_at(
+            &cli,
+            &project,
+            trust::TrustContext::with_answer(false),
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert!(base.project_trusted);
+        assert!(!agent.join("trust.json").exists());
+        assert!(
+            base.context_files
+                .iter()
+                .any(|path| path.ends_with("AGENTS.md"))
+        );
     }
 }

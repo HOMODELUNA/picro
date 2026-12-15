@@ -75,6 +75,29 @@ pub fn options_from_cli(
     skills: Vec<skills::Skill>,
     diagnostics: &mut Diagnostics,
 ) -> Result<SystemPromptOptions, AppError> {
+    let cwd = current_dir()?;
+    options_from_cli_at(
+        cli,
+        tools,
+        agent_dir,
+        &cwd,
+        no_context_files,
+        skills,
+        diagnostics,
+    )
+}
+
+/// Testable form of [`options_from_cli`] with an explicit working directory.
+#[allow(clippy::too_many_arguments)]
+pub fn options_from_cli_at(
+    cli: &Cli,
+    tools: Vec<ToolDeclaration>,
+    agent_dir: &Path,
+    cwd: &Path,
+    no_context_files: bool,
+    skills: Vec<skills::Skill>,
+    diagnostics: &mut Diagnostics,
+) -> Result<SystemPromptOptions, AppError> {
     let preamble = cli
         .system_prompt
         .as_deref()
@@ -85,23 +108,72 @@ pub fn options_from_cli(
         .iter()
         .map(|value| resolve_text_or_file(value))
         .collect::<Result<Vec<_>, _>>()?;
-    let cwd = current_dir()?;
 
     let project_context = if no_context_files {
         Vec::new()
     } else {
-        context_files::discover(agent_dir, &cwd, diagnostics)?
+        context_files::discover(agent_dir, cwd, diagnostics)?
     };
 
     Ok(SystemPromptOptions {
         preamble,
         addendum,
         tools,
-        cwd,
+        cwd: cwd.to_path_buf(),
         docs: docs::resolve(),
         project_context,
         skills,
     })
+}
+
+/// Apply `SYSTEM.md` and `APPEND_SYSTEM.md` on top of CLI prompt options.
+///
+/// A trusted project's `.pi/SYSTEM.md`/`.pi/APPEND_SYSTEM.md` wins over the
+/// agent-directory file, but explicit `--system-prompt`/`--append-system-prompt`
+/// values win over both (spec sections 5.6 and 9.1/9.2). Untrusted projects
+/// contribute no system files, so only the agent directory is considered.
+pub fn apply_system_prompt_files(
+    options: &mut SystemPromptOptions,
+    agent_dir: &Path,
+    cwd: &Path,
+    project_trusted: bool,
+) -> Result<(), AppError> {
+    if options.preamble.is_none() {
+        if let Some(path) = discover_system_file(agent_dir, cwd, "SYSTEM.md", project_trusted) {
+            options.preamble = Some(read_system_file(&path)?);
+        }
+    }
+
+    if options.addendum.is_empty() {
+        if let Some(path) =
+            discover_system_file(agent_dir, cwd, "APPEND_SYSTEM.md", project_trusted)
+        {
+            options.addendum.push(read_system_file(&path)?);
+        }
+    }
+
+    Ok(())
+}
+
+fn discover_system_file(
+    agent_dir: &Path,
+    cwd: &Path,
+    name: &str,
+    project_trusted: bool,
+) -> Option<PathBuf> {
+    if project_trusted {
+        let project = cwd.join(".pi").join(name);
+        if project.is_file() {
+            return Some(project);
+        }
+    }
+    let agent = agent_dir.join(name);
+    agent.is_file().then_some(agent)
+}
+
+fn read_system_file(path: &Path) -> Result<String, AppError> {
+    std::fs::read_to_string(path)
+        .map_err(|err| AppError::config(format!("cannot read {}: {err}", path.display())))
 }
 
 /// The process working directory, as an absolute path.
@@ -424,8 +496,16 @@ mod tests {
         .unwrap();
 
         let mut diagnostics = Diagnostics::new();
-        let skills =
-            skills::load_with_home(&agent, &project, None, &[], &[], true, &mut diagnostics);
+        let skills = skills::load_with_home(
+            &agent,
+            &project,
+            None,
+            &[],
+            &[],
+            true,
+            true,
+            &mut diagnostics,
+        );
         assert_eq!(skills.len(), 2);
 
         let cli = Cli::try_parse_normalized_from(["picro", "hi"]).unwrap();
@@ -616,6 +696,44 @@ mod tests {
             "From the file."
         );
         assert_eq!(resolve_text_or_file("Just text.").unwrap(), "Just text.");
+    }
+
+    #[test]
+    fn system_files_follow_project_trust_and_cli_priority() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(project.join(".pi")).unwrap();
+        std::fs::write(agent.join("SYSTEM.md"), "Agent system.").unwrap();
+        std::fs::write(agent.join("APPEND_SYSTEM.md"), "Agent append.").unwrap();
+        std::fs::write(project.join(".pi/SYSTEM.md"), "Project system.").unwrap();
+        std::fs::write(project.join(".pi/APPEND_SYSTEM.md"), "Project append.").unwrap();
+
+        let base = SystemPromptOptions {
+            cwd: project.clone(),
+            ..options()
+        };
+
+        let mut untrusted = base.clone();
+        apply_system_prompt_files(&mut untrusted, &agent, &project, false).unwrap();
+        assert_eq!(untrusted.preamble.as_deref(), Some("Agent system."));
+        assert_eq!(untrusted.addendum, ["Agent append."]);
+
+        let mut trusted = base.clone();
+        apply_system_prompt_files(&mut trusted, &agent, &project, true).unwrap();
+        assert_eq!(trusted.preamble.as_deref(), Some("Project system."));
+        assert_eq!(trusted.addendum, ["Project append."]);
+
+        // Explicit CLI prompt options win over both files.
+        let mut overridden = SystemPromptOptions {
+            preamble: Some("CLI system.".to_string()),
+            addendum: vec!["CLI append.".to_string()],
+            ..base
+        };
+        apply_system_prompt_files(&mut overridden, &agent, &project, true).unwrap();
+        assert_eq!(overridden.preamble.as_deref(), Some("CLI system."));
+        assert_eq!(overridden.addendum, ["CLI append."]);
     }
 
     #[test]

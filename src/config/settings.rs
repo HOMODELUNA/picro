@@ -27,6 +27,18 @@ pub enum QuietStartup {
     Header,
 }
 
+/// How an unresolved project trust decision is handled (spec section 5.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DefaultProjectTrust {
+    /// Ask in interactive mode; print and JSON mode treat this as `never`.
+    #[default]
+    Ask,
+    /// Trust project resources without asking.
+    Always,
+    /// Never load project resources unless `--approve` is used.
+    Never,
+}
+
 /// Automatic compaction settings (spec sections 5.3 and 10.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionSettings {
@@ -81,6 +93,9 @@ pub struct Settings {
     /// `prompts`: additional prompt template files or directories. User and
     /// project lists are concatenated by [`merge`] (spec sections 5.2 and 9.8).
     pub prompts: Vec<String>,
+    /// `defaultProjectTrust`: how an unresolved project trust decision is
+    /// handled. User-level only; project settings cannot change it.
+    pub default_project_trust: DefaultProjectTrust,
 }
 
 impl Default for Settings {
@@ -101,6 +116,7 @@ impl Default for Settings {
             skills: Vec::new(),
             enable_skill_commands: true,
             prompts: Vec::new(),
+            default_project_trust: DefaultProjectTrust::Ask,
         }
     }
 }
@@ -165,6 +181,7 @@ struct RawSettings {
     skills: Option<Vec<String>>,
     enable_skill_commands: Option<bool>,
     prompts: Option<Vec<String>>,
+    default_project_trust: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -205,7 +222,11 @@ pub fn load_with_project(
 
     if let Some(project_dir) = project_dir {
         let project_path = project_dir.join(".pi").join("settings.json");
-        if let Some(project) = read_optional_value(&project_path)? {
+        if let Some(mut project) = read_optional_value(&project_path)? {
+            // `defaultProjectTrust` is user-level only (spec section 5.3).
+            if let Some(object) = project.as_object_mut() {
+                object.remove("defaultProjectTrust");
+            }
             value = merge(value, project);
         }
     }
@@ -227,6 +248,22 @@ fn read_optional_value(path: &PathBuf) -> Result<Option<Value>, AppError> {
             path.display()
         ))),
     }
+}
+
+/// Read only the project `sessionDir` before trust is resolved (spec 5.2).
+///
+/// The rest of an untrusted project's settings must not be loaded early, so this
+/// extracts the single key without merging or validating the other members. An
+/// unreadable or malformed project file yields `None`; a trusted run reports the
+/// real error through [`load_with_project`].
+pub fn read_project_session_dir(project_dir: &Path) -> Option<PathBuf> {
+    let path = project_dir.join(".pi").join("settings.json");
+    let text = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()?;
+    value
+        .get("sessionDir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
 }
 
 /// Deep-merge `overlay` onto `base` and return the result.
@@ -366,6 +403,18 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         },
     };
 
+    let default_project_trust = match raw.default_project_trust.as_deref() {
+        None => DefaultProjectTrust::Ask,
+        Some("ask") => DefaultProjectTrust::Ask,
+        Some("always") => DefaultProjectTrust::Always,
+        Some("never") => DefaultProjectTrust::Never,
+        Some(other) => {
+            return Err(AppError::config(format!(
+                "invalid defaultProjectTrust value '{other}'; expected one of ask, always, never"
+            )));
+        }
+    };
+
     Ok(Settings {
         default_provider: raw.default_provider,
         default_model: raw.default_model,
@@ -382,6 +431,7 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         skills: raw.skills.unwrap_or_default(),
         enable_skill_commands: raw.enable_skill_commands.unwrap_or(true),
         prompts: raw.prompts.unwrap_or_default(),
+        default_project_trust,
     })
 }
 
@@ -740,6 +790,87 @@ mod tests {
             settings.default_tools,
             Some(vec!["read".to_string(), "grep".to_string()])
         );
+    }
+
+    #[test]
+    fn parses_default_project_trust_and_rejects_unknown_values() {
+        let (settings, warnings) = parse_json(json!({}));
+        assert_eq!(settings.default_project_trust, DefaultProjectTrust::Ask);
+        assert!(warnings.is_empty());
+
+        for (value, expected) in [
+            ("ask", DefaultProjectTrust::Ask),
+            ("always", DefaultProjectTrust::Always),
+            ("never", DefaultProjectTrust::Never),
+        ] {
+            let (settings, warnings) = parse_json(json!({ "defaultProjectTrust": value }));
+            assert_eq!(settings.default_project_trust, expected);
+            assert!(warnings.is_empty());
+        }
+
+        let mut diagnostics = Diagnostics::new();
+        let err = parse(
+            &json!({ "defaultProjectTrust": "sometimes" }),
+            &mut diagnostics,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("defaultProjectTrust"));
+    }
+
+    #[test]
+    fn project_settings_cannot_override_default_project_trust() {
+        let agent = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            paths::settings_path(agent.path()),
+            json!({ "defaultProjectTrust": "never" }).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join(".pi")).unwrap();
+        fs::write(
+            project.path().join(".pi").join("settings.json"),
+            json!({ "defaultProjectTrust": "always", "defaultModel": "project-model" }).to_string(),
+        )
+        .unwrap();
+
+        let mut diagnostics = Diagnostics::new();
+        let settings =
+            load_with_project(agent.path(), Some(project.path()), &mut diagnostics).unwrap();
+        assert_eq!(
+            settings.default_project_trust,
+            DefaultProjectTrust::Never,
+            "the user-level value wins"
+        );
+        assert_eq!(settings.default_model.as_deref(), Some("project-model"));
+    }
+
+    #[test]
+    fn project_session_dir_is_read_before_trust_without_parsing_the_rest() {
+        let project = tempfile::tempdir().unwrap();
+        assert_eq!(read_project_session_dir(project.path()), None);
+
+        fs::create_dir_all(project.path().join(".pi")).unwrap();
+        fs::write(
+            project.path().join(".pi").join("settings.json"),
+            json!({ "sessionDir": "/custom/sessions", "defaultModel": "ignored" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_project_session_dir(project.path()),
+            Some(PathBuf::from("/custom/sessions"))
+        );
+
+        // Malformed or non-string values are ignored by the early read; a
+        // trusted run still reports the real parse error later.
+        fs::write(project.path().join(".pi").join("settings.json"), "{ nope").unwrap();
+        assert_eq!(read_project_session_dir(project.path()), None);
+        fs::write(
+            project.path().join(".pi").join("settings.json"),
+            json!({ "sessionDir": 42 }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_project_session_dir(project.path()), None);
     }
 
     #[test]

@@ -215,12 +215,44 @@ pub fn prepare(session: &Session, settings: &CompactionSettings) -> Option<Compa
     let mut diagnostics = Diagnostics::new();
     // `Session::history` is only refreshed on open and after compaction; appends
     // keep the request messages in the caller. Project the branch directly so
-    // `tokensBefore` reflects the live conversation.
+    // `tokensBefore` reflects the live conversation. Callers that have the full
+    // provider request (including its system prompt) should use
+    // [`prepare_with_tokens`] so the recorded size is complete.
     let tokens_before = estimate_context_tokens(&project(&branch, &mut diagnostics));
+    prepare_plan(session, settings, tokens_before)
+}
+
+/// Build a plan using a caller-supplied pre-compaction context size.
+///
+/// The TUI passes the estimate for its complete request, which includes the
+/// system prompt. `prepare` can only project the session branch and therefore
+/// omits ordinary system entries; both produce the same cut point.
+pub fn prepare_with_tokens(
+    session: &Session,
+    settings: &CompactionSettings,
+    tokens_before: u64,
+) -> Option<CompactionPlan> {
+    prepare_plan(session, settings, tokens_before)
+}
+
+fn prepare_plan(
+    session: &Session,
+    settings: &CompactionSettings,
+    tokens_before: u64,
+) -> Option<CompactionPlan> {
+    let branch = session.branch();
+    let mut diagnostics = Diagnostics::new();
     let context = build_context_entries(&branch);
+    // Ordinary system messages are prompt state, not conversation. They can
+    // appear anywhere on the branch after /reload or a model/tool change; do
+    // not let one become the only thing in the summarized range or a cut point.
+    let active = context
+        .into_iter()
+        .filter(|entry| !is_system_entry(entry))
+        .collect::<Vec<_>>();
 
     // A previous compaction is always projected first by the context builder.
-    let (start, previous_summary, previous_details) = match context.first() {
+    let (start, previous_summary, previous_details) = match active.first() {
         Some(entry) if entry.entry_type == "compaction" => (
             1,
             entry
@@ -234,16 +266,16 @@ pub fn prepare(session: &Session, settings: &CompactionSettings) -> Option<Compa
         _ => (0, None, CompactionDetails::default()),
     };
 
-    if context.len() <= start + 1 {
+    if active.len() <= start + 1 {
         return None;
     }
 
-    let cut = find_cut_point(&context, start, settings.keep_recent_tokens)?;
+    let cut = find_cut_point(&active, start, settings.keep_recent_tokens)?;
     if cut <= start {
         return None;
     }
 
-    let first_kept_entry_id = context[cut].id.clone();
+    let first_kept_entry_id = active[cut].id.clone();
     if first_kept_entry_id.is_empty() {
         return None;
     }
@@ -251,7 +283,7 @@ pub fn prepare(session: &Session, settings: &CompactionSettings) -> Option<Compa
     // Older compaction entries can survive inside the retained range; they
     // contribute a stale summary to neither the new summary input nor the file
     // lists.
-    let summarizable = context[start..cut]
+    let summarizable = active[start..cut]
         .iter()
         .copied()
         .filter(|entry| entry.entry_type != "compaction")
@@ -300,6 +332,11 @@ fn find_cut_point(context: &[&Entry], start: usize, keep_recent_tokens: u64) -> 
         }
     }
     Some(cut)
+}
+
+/// Whether this entry is a system prompt/state message rather than conversation.
+fn is_system_entry(entry: &Entry) -> bool {
+    matches!(entry.message(), Some(SessionMessage::System { .. }))
 }
 
 /// Whether an entry may start the retained range.
@@ -968,6 +1005,40 @@ mod tests {
         assert_eq!(plan.messages_to_summarize.len(), 2);
         assert!(plan.tokens_before > 0);
         assert!(plan.previous_summary.is_none());
+    }
+
+    #[test]
+    fn system_prompt_entries_do_not_block_compaction() {
+        let mut session = session();
+        session
+            .record_system_prompt(
+                &[("preamble".to_string(), "the system prompt".to_string())],
+                &[],
+            )
+            .unwrap();
+        session.append_user(&padded("u1-", 40)).unwrap();
+        append_assistant(&mut session, &padded("a1-", 40));
+        session.append_user(&padded("u2-", 40)).unwrap();
+        append_assistant(&mut session, &padded("a2-", 40));
+
+        let plan = prepare(&session, &settings(15)).expect("a plan despite system state");
+        assert!(plan.tokens_before > 0);
+        assert_eq!(
+            prepare_with_tokens(&session, &settings(15), 12_345)
+                .expect("a plan with a supplied estimate")
+                .tokens_before,
+            12_345
+        );
+        assert!(matches!(
+            plan.messages_to_summarize.first(),
+            Some(Message::User { .. })
+        ));
+        assert!(
+            session
+                .entries()
+                .iter()
+                .any(|entry| entry.id == plan.first_kept_entry_id)
+        );
     }
 
     #[test]

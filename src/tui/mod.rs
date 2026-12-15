@@ -719,7 +719,12 @@ async fn run_compaction(
     instructions: Option<&str>,
     announce_empty: bool,
 ) -> Result<(), AppError> {
-    let Some(plan) = session::compaction::prepare(&base.session, &base.settings.compaction) else {
+    let tokens_before = session::compaction::estimate_context_tokens(&base.request.messages);
+    let Some(plan) = session::compaction::prepare_with_tokens(
+        &base.session,
+        &base.settings.compaction,
+        tokens_before,
+    ) else {
         if announce_empty {
             ui.push(LineKind::Info, "nothing to compact");
         }

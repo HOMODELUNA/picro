@@ -199,39 +199,29 @@ pub fn command_candidates_with(token: &str, extras: &[DynamicCommand]) -> Vec<Co
         )
         .collect::<Vec<_>>();
 
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     if prefix.is_empty() {
         return all
             .into_iter()
+            .filter(|(name, _)| seen.insert(name.to_lowercase()))
             .map(|(name, description)| candidate(name, description))
             .collect();
     }
 
-    let mut seen: Vec<String> = Vec::new();
     let mut ranked: Vec<(&str, &str)> = Vec::new();
     for (name, description) in all.iter().copied() {
         let key = name.to_lowercase();
-        if key.starts_with(&prefix) && !seen.contains(&key) {
-            seen.push(key);
+        if key.starts_with(&prefix) && seen.insert(key) {
             ranked.push((name, description));
         }
     }
 
-    let mut fuzzy = all
-        .iter()
-        .copied()
-        .filter(|(name, _)| !seen.contains(&name.to_lowercase()))
-        .filter_map(|(name, description)| {
-            let key = name.to_lowercase();
-            super::fuzzy::score(&prefix, name).map(|score| (score, key, name, description))
-        })
-        .collect::<Vec<_>>();
-    fuzzy.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    for (_, key, name, description) in fuzzy {
-        if seen.contains(&key) {
-            continue;
+    let names = all.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+    for index in super::fuzzy::rank(&prefix, &names) {
+        let (name, description) = all[index];
+        if seen.insert(name.to_lowercase()) {
+            ranked.push((name, description));
         }
-        seen.push(key);
-        ranked.push((name, description));
     }
 
     ranked
@@ -500,9 +490,9 @@ mod tests {
 
     #[test]
     fn command_completion_filters_and_adds_an_argument_space() {
+        // `/mo` has no fuzzy rival, so the list is exactly one entry.
+        assert_eq!(labels_for_prefix("/mo", &[]), ["/model"]);
         let candidates = command_candidates("/mo");
-        // Fuzzy hits may follow `/model`, but never outrank it.
-        assert!(!candidates.is_empty());
         assert_eq!(candidates[0].text, "/model ");
         assert_eq!(candidates[0].label(), "/model");
         assert!(candidates[0].description.contains("model"));

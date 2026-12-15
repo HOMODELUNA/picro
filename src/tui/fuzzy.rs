@@ -1,20 +1,31 @@
 //! Fuzzy (subsequence) matching for slash-command completion.
 //!
-//! The scoring mirrors `@earendil-works/pi-tui`'s `dist/fuzzy.js` so that both
-//! implementations pick the same first candidate for a query: consecutive
-//! matches are rewarded, gaps and later positions are penalized, word
-//! boundaries are rewarded, and an exact match wins outright. Comparisons are
+//! The scoring mirrors `@earendil-works/pi-tui`'s `dist/fuzzy.js`, so a query
+//! scores a name the same way in both implementations: consecutive matches are
+//! rewarded, gaps and later positions are penalized, word boundaries are
+//! rewarded, and an exact match wins outright. Comparisons are
 //! case-insensitive.
 //!
 //! Scores are integral here instead of floating point; every pi term is scaled
 //! by ten (`-5` → `-50`, `+0.1 * i` → `+i`) so the ordering and the tie sets are
 //! identical. Lower is better.
 //!
-//! pi additionally retries the query with letters and digits swapped (its
-//! `gpt4`/`4gpt` model-name fallback). Slash command names have no such
-//! scenario, so that half is deliberately omitted.
+//! Two deliberate differences from pi, both because slash-command completion
+//! only ever ranks a single token:
+//!
+//! - pi splits the query on whitespace and `/` and requires every token to
+//!   match; [`score`] matches the whole query as one subsequence.
+//! - pi retries the query with letters and digits swapped (its `gpt4`/`4gpt`
+//!   model-name fallback); [`score`] has no such fallback.
+//!
+//! Ordering also differs by design: pi ranks every command with
+//! `fuzzyFilter`, while picro keeps prefix hits in front of fuzzy hits (see
+//! `super::commands::command_candidates_with`). Only the scoring is shared.
 
-/// Characters that end a word for the boundary bonus (pi's `/[\s\-_./:]/`).
+/// Characters that end a word for the boundary bonus.
+///
+/// This is the ASCII subset of pi's `/[\s\-_./:]/`; command names are ASCII, so
+/// the exotic whitespace pi's `\s` also accepts never appears here.
 const WORD_SEPARATORS: &[char] = &[' ', '\t', '\n', '\r', '-', '_', '.', '/', ':'];
 
 /// Score `query` against `text`; `None` when `query` is not a subsequence.
@@ -79,19 +90,22 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
 
 /// Indices of the `names` that `query` matches, best first.
 ///
-/// Ties keep the input order. A blank query matches everything in input order,
+/// Ties break on the lowercased name, so the result does not depend on the
+/// caller's input order. A blank query matches everything in input order,
 /// matching pi's "empty query filters nothing" behavior.
 pub fn rank(query: &str, names: &[&str]) -> Vec<usize> {
     if query.trim().is_empty() {
         return (0..names.len()).collect();
     }
-    let mut scored: Vec<(i32, usize)> = names
+    let mut scored: Vec<(i32, String, usize)> = names
         .iter()
         .enumerate()
-        .filter_map(|(index, name)| score(query, name).map(|score| (score, index)))
+        .filter_map(|(index, name)| {
+            score(query, name).map(|score| (score, name.to_lowercase(), index))
+        })
         .collect();
-    scored.sort_by_key(|&(score, index)| (score, index));
-    scored.into_iter().map(|(_, index)| index).collect()
+    scored.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    scored.into_iter().map(|(_, _, index)| index).collect()
 }
 
 #[cfg(test)]
@@ -178,11 +192,12 @@ mod tests {
     }
 
     #[test]
-    fn rank_orders_by_score_and_keeps_input_order_on_ties() {
+    fn rank_orders_by_score_then_lowercased_name() {
         // The better score wins regardless of input order.
         assert_eq!(rank("mod", &["mo-del", "models"]), [1, 0]);
-        // Equal scores stay in input order, whatever the order is.
+        // Equal scores break on the name, whatever the input order is.
         assert_eq!(rank("sim", &["sim-x", "sim-y"]), [0, 1]);
-        assert_eq!(rank("sim", &["sim-y", "sim-x"]), [0, 1]);
+        assert_eq!(rank("sim", &["sim-y", "sim-x"]), [1, 0]);
+        assert_eq!(rank("sim", &["Skill:sim-Y", "skill:sim-x"]), [1, 0]);
     }
 }

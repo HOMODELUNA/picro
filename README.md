@@ -267,6 +267,25 @@ cargo test
 cargo build --release
 ```
 
+### 静态 musl 二进制
+
+发布产物是两份完全静态的 musl 二进制（x86_64 与 aarch64）。`reqwest` 使用 `rustls`，`ring` 需要面向 musl 的 C 编译器：
+
+```bash
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+# x86_64：musl-tools 提供 musl-gcc
+cargo build --release --target x86_64-unknown-linux-musl
+
+# aarch64：需要 aarch64 的 musl 交叉工具链（例如 musl.cc 的 aarch64-linux-musl-cross）
+export PATH="/opt/aarch64-linux-musl-cross/bin:$PATH"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+export CC_aarch64_unknown_linux_musl=/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+cargo build --release --target aarch64-unknown-linux-musl
+```
+
+产物：`target/<target>/release/picro`，`file` 显示 `statically linked` / `static-pie linked`。
+
 - 规格：`docs/spec/`（01 CLI、02 配置、03 模型、04 agent、05 工具、06 提示词、07 会话、08 TUI、09 协议、10 架构）。
 - 用户文档：`docs/tui.md`（TUI 模式、按键、选择器、窄屏降级）。
 - 测试约定：不访问网络、不读写真实 `~/.pi`、不启动真实终端（PTY 测试用临时目录 + 假 provider）。

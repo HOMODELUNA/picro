@@ -6,23 +6,14 @@
 //! the normal result of a crash in the middle of an append.
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 
 use crate::error::AppError;
 
 use super::entry::{Entry, SessionHeader};
-
-/// How long to keep retrying a busy lock before reporting a conflict.
-///
-/// A short retry covers the window in which a child process forked by this
-/// process (for example from the `bash` tool) still shares the open file
-/// description. A real second process still fails with an error.
-const LOCK_RETRY: Duration = Duration::from_millis(250);
-const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// An exclusively locked session file opened for appending.
 #[derive(Debug)]
@@ -59,7 +50,7 @@ impl Store {
                 ))
             })?;
 
-        lock_exclusive(&file).map_err(|err| {
+        file.try_lock_exclusive().map_err(|err| {
             AppError::runtime(format!(
                 "session file is in use by another process: {} ({err})",
                 path.display()
@@ -108,20 +99,6 @@ impl Store {
                 self.path.display()
             ))
         })
-    }
-}
-
-/// Take the exclusive lock, retrying a transient busy result briefly.
-fn lock_exclusive(file: &File) -> std::io::Result<()> {
-    let deadline = Instant::now() + LOCK_RETRY;
-    loop {
-        match file.try_lock_exclusive() {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(LOCK_RETRY_INTERVAL);
-            }
-            Err(err) => return Err(err),
-        }
     }
 }
 

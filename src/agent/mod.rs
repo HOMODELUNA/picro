@@ -4,9 +4,9 @@
 //! [`AssistantResult`]. [`run`] drives the `toolUse` loop: every round appends
 //! the assistant message and one tool result per call (in call order), then
 //! requests the next round until the provider stops asking for tools. When a
-//! session is supplied, every assistant message, tool result, and the
-//! cumulative usage are persisted as session entries (spec sections 7.1 and
-//! 10.6).
+//! session is supplied, every assistant message and tool result is persisted as
+//! session entries (spec sections 7.1 and 10.6); usage totals come from the
+//! assistant messages themselves, matching pi.
 
 use std::collections::BTreeMap;
 
@@ -163,8 +163,8 @@ pub async fn run_turn(
 /// are results, not errors: the model decides what to do next.
 ///
 /// When `session` is present, the complete assistant message is persisted before
-/// the tool results (even for provider errors and aborts), followed by the
-/// cumulative `usage` entry, so an interrupted turn is still recoverable.
+/// the tool results (even for provider errors and aborts), so an interrupted
+/// turn is still recoverable.
 ///
 /// The returned [`AssistantResult`] is the last round's message with `usage`
 /// accumulated over every main request in the turn.
@@ -216,7 +216,7 @@ pub async fn run(
         let outputs = tools.execute(context, &result.tool_calls).await;
         for (call, output) in result.tool_calls.iter().zip(outputs) {
             if let Some(session) = session.as_deref_mut() {
-                session.append_tool_result(call, &output)?;
+                session.append_tool_result(call, &output.content, output.is_error)?;
             }
             messages.push(Message::ToolResult {
                 tool_call_id: call.id.clone(),
@@ -230,7 +230,7 @@ pub async fn run(
     unreachable!("the loop returns on or before the last permitted round")
 }
 
-/// Write the complete assistant message and the cumulative usage entry.
+/// Write the complete assistant message.
 fn persist_assistant(
     session: &mut Session,
     request: &ChatRequest,
@@ -256,7 +256,6 @@ fn persist_assistant(
         response_model: result.response_model.as_deref(),
         error_message: result.error_message.as_deref(),
     })?;
-    session.append_usage(turn_usage, &request.model.cost)?;
     Ok(())
 }
 
@@ -747,14 +746,14 @@ mod tests {
         .unwrap();
         assert_eq!(result.usage.input, 12);
 
-        // assistant, usage, toolResult, assistant, usage
+        // assistant, toolResult, assistant
         let entries = session.entries();
         assert_eq!(
             entries
                 .iter()
                 .map(|entry| entry.entry_type.as_str())
                 .collect::<Vec<_>>(),
-            ["message", "usage", "message", "message", "usage"]
+            ["message", "message", "message"]
         );
         for pair in entries.windows(2) {
             assert_eq!(pair[1].parent_id.as_deref(), Some(pair[0].id.as_str()));
@@ -781,7 +780,7 @@ mod tests {
             other => panic!("expected an assistant message, got {other:?}"),
         }
 
-        match entries[2].message().unwrap() {
+        match entries[1].message().unwrap() {
             SessionMessage::ToolResult {
                 tool_call_id,
                 content,
@@ -795,9 +794,13 @@ mod tests {
             other => panic!("expected a tool result, got {other:?}"),
         }
 
+        match entries[2].message().unwrap() {
+            SessionMessage::Assistant { usage, .. } => assert_eq!(usage.input, 7),
+            other => panic!("expected an assistant message, got {other:?}"),
+        }
+
+        // Totals come from the assistant messages, not from a separate entry.
         assert_eq!(session.usage().input, 12);
-        let usage_entry = &entries[4].data["usage"];
-        assert_eq!(usage_entry["input"], 12);
     }
 
     #[tokio::test]
@@ -824,7 +827,7 @@ mod tests {
         .unwrap();
 
         assert!(result.is_error());
-        assert_eq!(session.entries().len(), 2);
+        assert_eq!(session.entries().len(), 1);
         match session.entries()[0].message().unwrap() {
             SessionMessage::Assistant {
                 stop_reason,
@@ -838,7 +841,6 @@ mod tests {
             }
             other => panic!("expected an assistant message, got {other:?}"),
         }
-        assert_eq!(session.entries()[1].entry_type, "usage");
     }
 
     #[tokio::test]

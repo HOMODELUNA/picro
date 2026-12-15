@@ -1,7 +1,7 @@
 //! Session persistence, selection, and restore tests.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -26,6 +26,28 @@ fn open_session(options: &OpenOptions<'_>) -> (Session, Diagnostics) {
     (session, diagnostics)
 }
 
+/// Reopen a session file, tolerating the short window in which a concurrently
+/// forked test child still shares the parent's exclusive lock descriptor.
+fn reopen_with(path: &Path, cwd: &Path, diagnostics: &mut Diagnostics) -> Session {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match Session::open_file(path, cwd, None, diagnostics) {
+            Ok(session) => return session,
+            Err(err)
+                if Instant::now() < deadline
+                    && err.to_string().contains("in use by another process") =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => panic!("session reopens: {err}"),
+        }
+    }
+}
+
+fn reopen(path: &Path, cwd: &Path) -> Session {
+    reopen_with(path, cwd, &mut Diagnostics::new())
+}
+
 fn read_lines(path: &Path) -> Vec<Value> {
     let text = std::fs::read_to_string(path).expect("session file");
     text.lines()
@@ -42,7 +64,7 @@ fn append_raw(path: &Path, line: &str) {
     file.write_all(line.as_bytes()).expect("append");
 }
 
-fn sections(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+fn sections(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -143,9 +165,7 @@ fn message_entries_match_the_pi_shapes() {
             error_message: None,
         })
         .unwrap();
-    session
-        .append_tool_result(&call, &ToolOutput::error("boom"))
-        .unwrap();
+    session.append_tool_result(&call, "boom", true).unwrap();
     session.append_model_change("faux", "faux-2").unwrap();
     session.append_thinking_level_change("low").unwrap();
     session
@@ -235,7 +255,11 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
 
     let read = declaration("read", "Read a file");
     let bash = declaration("bash", "Run a command");
-    let first = sections(&[("preamble", "You are picro."), ("cwd", "<cwd>/w</cwd>")]);
+    let first = sections(&[
+        ("preamble", "You are picro."),
+        ("tools", "<tools>\n(none)\n</tools>"),
+        ("cwd", "<cwd>/w</cwd>"),
+    ]);
 
     assert!(
         session
@@ -251,7 +275,21 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
     assert_eq!(system["message"]["content"], "");
     assert_eq!(
         system["message"]["sections"],
-        json!({ "preamble": "You are picro.", "cwd": "<cwd>/w</cwd>" })
+        json!({
+            "preamble": "You are picro.",
+            "tools": "<tools>\n(none)\n</tools>",
+            "cwd": "<cwd>/w</cwd>"
+        })
+    );
+    // Sections are persisted in prompt order, not alphabetically.
+    assert_eq!(
+        system["message"]["sections"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["preamble", "tools", "cwd"]
     );
     assert_eq!(
         system["message"]["toolsAdded"],
@@ -272,7 +310,10 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
     assert_eq!(read_lines(&file).len(), 2);
 
     // Only the changed section and the removed section are written.
-    let second = sections(&[("preamble", "You are picro.")]);
+    let second = sections(&[
+        ("preamble", "You are picro."),
+        ("tools", "<tools>\n(none)\n</tools>"),
+    ]);
     assert!(
         session
             .record_system_prompt(&second, std::slice::from_ref(&read))
@@ -305,32 +346,36 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
             .unwrap()
     );
     let lines = read_lines(&file);
-    assert_eq!(lines[4]["message"]["toolsRemoved"], json!(["bash"]));
+    assert_eq!(
+        lines[4]["message"]["toolsRemoved"],
+        json!([{ "name": "bash" }])
+    );
 
     // The effective state is restored from the file, so a reopened session with
     // the same prompt writes nothing.
     drop(session);
-    let reopened = Session::open_file(
-        &file,
-        &root.path().join("cwd"),
-        None,
-        &mut Diagnostics::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        reopened.system_sections(),
-        &sections(&[("preamble", "You are picro.")])
-    );
+    let reopened = reopen(&file, &root.path().join("cwd"));
+    let expected: std::collections::BTreeMap<String, String> = sections(&[
+        ("preamble", "You are picro."),
+        ("tools", "<tools>\n(none)\n</tools>"),
+    ])
+    .into_iter()
+    .collect();
+    assert_eq!(reopened.system_sections(), &expected);
     assert_eq!(reopened.tools().len(), 1);
     assert!(reopened.tools().contains_key("read"));
 }
 
 #[test]
-fn usage_entries_are_cumulative_and_restored() {
+fn usage_entries_match_the_pi_shape_and_add_up() {
     let root = temp();
     let (mut session, _) = open_session(&open_options_session(root.path()));
     let file = session.file().unwrap().to_path_buf();
-    let cost = Cost::default();
+    let cost = Cost {
+        input: 3.0,
+        output: 15.0,
+        ..Cost::default()
+    };
 
     let first = Usage {
         input: 10,
@@ -339,7 +384,16 @@ fn usage_entries_are_cumulative_and_restored() {
         cache_write: 0,
         total_tokens: 13,
     };
-    session.append_usage(&first, &cost).unwrap();
+    session
+        .append_usage(
+            "cache_warm",
+            "faux",
+            "faux-1",
+            &first,
+            &cost,
+            Some("warm up"),
+        )
+        .unwrap();
     let second = Usage {
         input: 5,
         output: 7,
@@ -347,26 +401,111 @@ fn usage_entries_are_cumulative_and_restored() {
         cache_write: 3,
         total_tokens: 15,
     };
-    session.append_usage(&second, &cost).unwrap();
+    session
+        .append_usage("cache_warm", "faux", "faux-1", &second, &cost, None)
+        .unwrap();
 
     let lines = read_lines(&file);
-    assert_eq!(lines[1]["type"], "usage");
-    assert_eq!(lines[1]["usage"]["input"], 10);
-    assert_eq!(lines[2]["usage"]["input"], 15);
-    assert_eq!(lines[2]["usage"]["output"], 9);
-    assert_eq!(lines[2]["usage"]["cacheWrite"], 3);
-    assert_eq!(lines[2]["usage"]["totalTokens"], 28);
+    assert_eq!(
+        lines[1],
+        json!({
+            "type": "usage",
+            "id": lines[1]["id"],
+            "parentId": null,
+            "timestamp": lines[1]["timestamp"],
+            "kind": "cache_warm",
+            "provider": "faux",
+            "model": "faux-1",
+            "usage": {
+                "input": 10,
+                "output": 2,
+                "cacheRead": 1,
+                "cacheWrite": 0,
+                "totalTokens": 13,
+                "cost": {
+                    "input": 0.000_03,
+                    "output": 0.000_03,
+                    "cacheRead": 0.0,
+                    "cacheWrite": 0.0,
+                    "total": 0.000_06
+                }
+            },
+            "note": "warm up"
+        })
+    );
+    // Each entry is incremental and the note is optional.
+    assert_eq!(lines[2]["usage"]["input"], 5);
+    assert!(lines[2].get("note").is_none());
+    assert_eq!(session.usage().input, 15);
+    assert_eq!(session.usage().total_tokens, 28);
 
     drop(session);
-    let reopened = Session::open_file(
-        &file,
-        &root.path().join("cwd"),
-        None,
-        &mut Diagnostics::new(),
-    )
-    .unwrap();
+    let reopened = reopen(&file, &root.path().join("cwd"));
     assert_eq!(reopened.usage().input, 15);
+    assert_eq!(reopened.usage().output, 9);
     assert_eq!(reopened.usage().total_tokens, 28);
+}
+
+#[test]
+fn usage_totals_sum_assistant_messages_and_usage_entries() {
+    let root = temp();
+    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let file = session.file().unwrap().to_path_buf();
+
+    let usage = Usage {
+        input: 10,
+        output: 2,
+        cache_read: 1,
+        cache_write: 0,
+        total_tokens: 13,
+    };
+    session
+        .append_assistant(&AssistantRecord {
+            api: "openai-completions",
+            provider: "faux",
+            model: "faux-1",
+            thinking_level: None,
+            text: "answer",
+            thinking: "",
+            tool_calls: &[],
+            usage: &usage,
+            cost: &Cost::default(),
+            stop_reason: StopReason::Stop.as_str(),
+            response_model: None,
+            error_message: None,
+        })
+        .unwrap();
+    let extra = Usage {
+        input: 5,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        total_tokens: 5,
+    };
+    session
+        .append_usage(
+            "cache_warm",
+            "faux",
+            "faux-1",
+            &extra,
+            &Cost::default(),
+            None,
+        )
+        .unwrap();
+
+    // The assistant message contributes directly; there is no cumulative entry.
+    assert_eq!(session.usage().input, 15);
+    let lines = read_lines(&file);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1]["message"]["role"], "assistant");
+    assert_eq!(lines[1]["message"]["usage"]["input"], 10);
+    assert_eq!(lines[2]["type"], "usage");
+    assert_eq!(lines[2]["usage"]["input"], 5);
+
+    drop(session);
+    let reopened = reopen(&file, &root.path().join("cwd"));
+    assert_eq!(reopened.usage().input, 15);
+    assert_eq!(reopened.usage().total_tokens, 18);
 }
 
 #[test]
@@ -396,19 +535,11 @@ fn history_is_restored_from_the_linear_parent_chain() {
         error_message: None,
     };
     session.append_assistant(&record).unwrap();
-    session
-        .append_tool_result(&call, &ToolOutput::success("ok"))
-        .unwrap();
+    session.append_tool_result(&call, "ok", false).unwrap();
     session.append_user("thanks").unwrap();
     drop(session);
 
-    let reopened = Session::open_file(
-        &file,
-        &root.path().join("cwd"),
-        None,
-        &mut Diagnostics::new(),
-    )
-    .unwrap();
+    let reopened = reopen(&file, &root.path().join("cwd"));
 
     assert_eq!(
         reopened.history(),
@@ -434,6 +565,133 @@ fn history_is_restored_from_the_linear_parent_chain() {
 }
 
 #[test]
+fn an_empty_error_assistant_is_skipped_on_restore() {
+    let root = temp();
+    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let file = session.file().unwrap().to_path_buf();
+
+    session.append_user("hi").unwrap();
+    session
+        .append_assistant(&AssistantRecord {
+            api: "openai-completions",
+            provider: "faux",
+            model: "faux-1",
+            thinking_level: None,
+            text: "",
+            thinking: "",
+            tool_calls: &[],
+            usage: &Usage::default(),
+            cost: &Cost::default(),
+            stop_reason: StopReason::Error.as_str(),
+            response_model: None,
+            error_message: Some("provider failed before the first token"),
+        })
+        .unwrap();
+    session.append_user("again").unwrap();
+    drop(session);
+
+    let mut diagnostics = Diagnostics::new();
+    let reopened = reopen_with(&file, root.path(), &mut diagnostics);
+    assert_eq!(
+        reopened.history(),
+        [
+            Message::User {
+                content: "hi".to_string()
+            },
+            Message::User {
+                content: "again".to_string()
+            },
+        ]
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["ignoring an empty assistant session message"]
+    );
+
+    // Persisting after the repair keeps the usable history.
+    let mut reopened = reopened;
+    reopened.append_user("third").unwrap();
+    drop(reopened);
+    let reopened = reopen(&file, root.path());
+    assert_eq!(reopened.history().len(), 3);
+}
+
+#[test]
+fn missing_tool_results_are_synthesized_before_the_next_message() {
+    let root = temp();
+    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let file = session.file().unwrap().to_path_buf();
+
+    session.append_user("run both").unwrap();
+    let first = ToolCall {
+        id: "call-a".to_string(),
+        name: "bash".to_string(),
+        arguments: json!({ "command": "echo a" }),
+    };
+    let second = ToolCall {
+        id: "call-b".to_string(),
+        name: "read".to_string(),
+        arguments: json!({ "path": "b.txt" }),
+    };
+    session
+        .append_assistant(&AssistantRecord {
+            api: "openai-completions",
+            provider: "faux",
+            model: "faux-1",
+            thinking_level: None,
+            text: "running",
+            thinking: "",
+            tool_calls: &[first.clone(), second.clone()],
+            usage: &Usage::default(),
+            cost: &Cost::default(),
+            stop_reason: StopReason::ToolUse.as_str(),
+            response_model: None,
+            error_message: None,
+        })
+        .unwrap();
+    // Only the first call finished before the process was interrupted.
+    session.append_tool_result(&first, "a done", false).unwrap();
+    session.append_user("continue").unwrap();
+    drop(session);
+
+    let reopened = reopen(&file, root.path());
+    assert_eq!(
+        reopened.history(),
+        [
+            Message::User {
+                content: "run both".to_string()
+            },
+            Message::Assistant {
+                content: Some("running".to_string()),
+                tool_calls: vec![first, second],
+            },
+            Message::ToolResult {
+                tool_call_id: "call-a".to_string(),
+                name: "bash".to_string(),
+                content: "a done".to_string(),
+                is_error: false,
+            },
+            Message::ToolResult {
+                tool_call_id: "call-b".to_string(),
+                name: "read".to_string(),
+                content: MISSING_TOOL_RESULT.to_string(),
+                is_error: true,
+            },
+            Message::User {
+                content: "continue".to_string()
+            },
+        ]
+    );
+
+    // A second open and append keeps the repaired history stable.
+    let mut reopened = reopened;
+    reopened.append_user("later").unwrap();
+    drop(reopened);
+    let reopened = reopen(&file, root.path());
+    assert_eq!(reopened.history().len(), 6);
+}
+
+#[test]
 fn pending_assistants_are_skipped_and_unknown_types_warn_once() {
     let root = temp();
     let (session, _) = open_session(&open_options_session(root.path()));
@@ -455,7 +713,7 @@ fn pending_assistants_are_skipped_and_unknown_types_warn_once() {
     );
 
     let mut diagnostics = Diagnostics::new();
-    let reopened = Session::open_file(&file, root.path(), None, &mut diagnostics).unwrap();
+    let reopened = reopen_with(&file, root.path(), &mut diagnostics);
     assert_eq!(reopened.id(), id);
     assert_eq!(
         reopened.history(),
@@ -470,7 +728,7 @@ fn pending_assistants_are_skipped_and_unknown_types_warn_once() {
 
     // A second read does not repeat the warning within the same diagnostics sink.
     drop(reopened);
-    Session::open_file(&file, root.path(), None, &mut diagnostics).unwrap();
+    reopen_with(&file, root.path(), &mut diagnostics);
     assert_eq!(diagnostics.messages().len(), 1);
 }
 
@@ -485,7 +743,7 @@ fn a_truncated_last_line_is_tolerated_and_terminated_before_appending() {
     append_raw(&file, "{\"type\":\"message\",\"id\":\"trunc");
 
     let mut diagnostics = Diagnostics::new();
-    let mut reopened = Session::open_file(&file, root.path(), None, &mut diagnostics).unwrap();
+    let mut reopened = reopen_with(&file, root.path(), &mut diagnostics);
     assert_eq!(reopened.history().len(), 1);
     reopened.append_user("two").unwrap();
     drop(reopened);
@@ -541,25 +799,87 @@ fn an_in_memory_session_writes_nothing() {
 }
 
 #[test]
-fn continue_picks_the_most_recent_session() {
+fn continue_picks_the_most_recent_matching_session_without_sleeping() {
     let root = temp();
     let dir = root.path().join("sessions");
     let cwd = root.path().join("cwd");
+    let other_cwd = root.path().join("other");
 
     let older = Session::create_in(&dir, &cwd, Some("older-1"), &mut Diagnostics::new()).unwrap();
     let older_file = older.file().unwrap().to_path_buf();
     drop(older);
-    std::thread::sleep(std::time::Duration::from_millis(10));
     let newer = Session::create_in(&dir, &cwd, Some("newer-1"), &mut Diagnostics::new()).unwrap();
     let newer_file = newer.file().unwrap().to_path_buf();
     drop(newer);
+    let unrelated =
+        Session::create_in(&dir, &other_cwd, Some("other-1"), &mut Diagnostics::new()).unwrap();
+    let unrelated_file = unrelated.file().unwrap().to_path_buf();
+    drop(unrelated);
+
+    set_mtime(&older_file, 1_000);
+    set_mtime(&newer_file, 2_000);
+    // The unrelated cwd is newest, but there is no fallback to it.
+    set_mtime(&unrelated_file, 3_000);
 
     let mut options = open_options_session(root.path());
     options.continue_session = true;
     let (session, _) = open_session(&options);
     assert_eq!(session.file(), Some(newer_file.as_path()));
     assert_eq!(session.id(), "newer-1");
-    assert_ne!(session.file(), Some(older_file.as_path()));
+
+    // With no matching cwd, --continue reports that nothing can be continued.
+    drop(session);
+    let err = {
+        let mut options = open_options_session(root.path());
+        options.cwd = root.path().join("elsewhere");
+        options.continue_session = true;
+        open(&options, &mut Diagnostics::new()).unwrap_err()
+    };
+    assert!(err.to_string().contains("no session to continue"));
+}
+
+#[test]
+fn continue_uses_the_file_name_to_break_mtime_ties() {
+    let root = temp();
+    let dir = root.path().join("sessions");
+    let cwd = root.path().join("cwd");
+
+    let first = Session::create_in(&dir, &cwd, Some("tie-a"), &mut Diagnostics::new()).unwrap();
+    let first_file = first.file().unwrap().to_path_buf();
+    drop(first);
+    let second = Session::create_in(&dir, &cwd, Some("tie-b"), &mut Diagnostics::new()).unwrap();
+    let second_file = second.file().unwrap().to_path_buf();
+    drop(second);
+
+    set_mtime(&first_file, 1_000);
+    set_mtime(&second_file, 1_000);
+
+    let expected = [&first_file, &second_file]
+        .into_iter()
+        .min_by_key(|path| path.file_name().map(|name| name.to_os_string()))
+        .unwrap()
+        .clone();
+
+    let mut options = open_options_session(root.path());
+    options.continue_session = true;
+    let (session, _) = open_session(&options);
+    assert_eq!(session.file(), Some(expected.as_path()));
+}
+
+/// Set a file's mtime without touching its contents.
+fn set_mtime(path: &Path, seconds: u64) {
+    use std::fs::FileTimes;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open session file");
+    file.set_times(
+        FileTimes::new().set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+        ),
+    )
+    .expect("set mtime");
 }
 
 #[test]

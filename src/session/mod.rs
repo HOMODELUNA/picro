@@ -23,10 +23,10 @@ use crate::config::Diagnostics;
 use crate::error::AppError;
 use crate::model::Cost;
 use crate::provider::{Message, ToolCall, ToolDeclaration, Usage};
-use crate::tools::ToolOutput;
 
 pub use entry::{
-    ContentBlock, Entry, SessionCost, SessionHeader, SessionMessage, SessionTool, SessionUsage,
+    ContentBlock, Entry, SessionCost, SessionHeader, SessionMessage, SessionTool, SessionToolRef,
+    SessionUsage,
 };
 pub use paths::{SESSION_DIR_ENV, default_session_dir, encode_session_cwd, session_file_name};
 pub use store::Store;
@@ -247,18 +247,29 @@ fn find_sessions(dir: &Path, query: &str, mode: MatchMode) -> Vec<PathBuf> {
 
 /// The most recently modified session in `dir` for `cwd`.
 ///
-/// Files whose header records this cwd win; a file with no cwd is accepted. When
-/// nothing matches the cwd, the newest valid session is used.
+/// Only files whose header records this cwd, or records no cwd at all, are
+/// candidates; there is no fallback to an unrelated session. Ties on mtime are
+/// broken by file name so the choice is deterministic.
 fn latest_session(dir: &Path, cwd: &Path) -> Option<PathBuf> {
     let mut files = session_files(dir);
-    files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+    files.sort_by(|left, right| {
+        right
+            .modified
+            .cmp(&left.modified)
+            .then_with(|| file_name(&left.path).cmp(&file_name(&right.path)))
+    });
 
     let cwd_text = cwd.to_string_lossy();
     files
-        .iter()
+        .into_iter()
         .find(|file| file.cwd.is_empty() || file.cwd.as_str() == cwd_text)
-        .or_else(|| files.first())
-        .map(|file| file.path.clone())
+        .map(|file| file.path)
+}
+
+fn file_name(path: &Path) -> std::ffi::OsString {
+    path.file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default()
 }
 
 /// Header data and mtime for every readable session file in `dir`.
@@ -598,6 +609,9 @@ impl Session {
     }
 
     /// Append a complete assistant message, including provider errors and aborts.
+    ///
+    /// The turn's usage and cost are added to [`Session::usage`]; pi derives its
+    /// totals from assistant messages, so no separate cumulative entry is written.
     pub fn append_assistant(&mut self, record: &AssistantRecord<'_>) -> Result<String, AppError> {
         let mut content = Vec::new();
         if !record.thinking.is_empty() {
@@ -610,43 +624,66 @@ impl Session {
             content.push(ContentBlock::tool_call(call));
         }
 
-        self.append_message(SessionMessage::Assistant {
+        let usage = SessionUsage::from_turn(record.usage, record.cost);
+        let id = self.append_message(SessionMessage::Assistant {
             content,
             api: record.api.to_string(),
             provider: record.provider.to_string(),
             model: record.model.to_string(),
-            usage: SessionUsage::from_turn(record.usage, record.cost),
+            usage,
             stop_reason: record.stop_reason.to_string(),
             response_model: record.response_model.map(str::to_string),
             error_message: record.error_message.map(str::to_string),
             thinking_level: record.thinking_level.map(str::to_string),
             timestamp: now_ms(),
-        })
+        })?;
+        self.usage.add(&usage);
+        Ok(id)
     }
 
     /// Append a tool result in the original tool-call order.
     pub fn append_tool_result(
         &mut self,
         call: &ToolCall,
-        output: &ToolOutput,
+        content: &str,
+        is_error: bool,
     ) -> Result<String, AppError> {
         self.append_message(SessionMessage::tool_result(
             call.id.clone(),
             call.name.clone(),
-            output.content.clone(),
-            output.is_error,
+            content,
+            is_error,
             now_ms(),
         ))
     }
 
-    /// Add one turn's usage to the cumulative total and append a `usage` entry.
-    pub fn append_usage(&mut self, usage: &Usage, cost: &Cost) -> Result<String, AppError> {
-        self.usage.add(&SessionUsage::from_turn(usage, cost));
-        let value = serde_json::to_value(self.usage)
+    /// Append model-attributed usage that is not an assistant message.
+    ///
+    /// This writes pi's incremental `usage` entry shape; the totals are the sum
+    /// of every assistant message and usage entry on the branch.
+    pub fn append_usage(
+        &mut self,
+        kind: &str,
+        provider: &str,
+        model: &str,
+        usage: &Usage,
+        cost: &Cost,
+        note: Option<&str>,
+    ) -> Result<String, AppError> {
+        let turn = SessionUsage::from_turn(usage, cost);
+        let value = serde_json::to_value(turn)
             .map_err(|err| AppError::runtime(format!("cannot encode session usage: {err}")))?;
         let mut data = Map::new();
+        data.insert("kind".to_string(), Value::String(kind.to_string()));
+        data.insert("provider".to_string(), Value::String(provider.to_string()));
+        data.insert("model".to_string(), Value::String(model.to_string()));
         data.insert("usage".to_string(), value);
-        self.append_entry("usage", data)
+        if let Some(note) = note {
+            data.insert("note".to_string(), Value::String(note.to_string()));
+        }
+        let id = self.append_entry("usage", data)?;
+        self.usage.add(&turn);
+        Ok(id)
     }
 
     /// Record a model switch (`model_change`).
@@ -680,24 +717,26 @@ impl Session {
 
     /// Write only the changed system prompt sections and tool declarations.
     ///
-    /// Returns whether an entry was written. The first call writes everything;
-    /// later calls write a diff against the effective state restored from the
-    /// session's `system` messages.
+    /// `sections` is the ordered list from [`crate::prompt::sections`]. Changed
+    /// sections are stored in that order, followed by removed sections. Returns
+    /// whether an entry was written. The first call writes everything; later
+    /// calls write a diff against the effective state restored from the session's
+    /// `system` messages.
     pub fn record_system_prompt(
         &mut self,
-        sections: &BTreeMap<String, String>,
+        sections: &[(String, String)],
         tools: &[ToolDeclaration],
     ) -> Result<bool, AppError> {
         let mut diff = SystemDiff::default();
 
         for (key, value) in sections {
             if self.system_sections.get(key) != Some(value) {
-                diff.sections.insert(key.clone(), Some(value.clone()));
+                diff.sections.push((key.clone(), Some(value.clone())));
             }
         }
         for key in self.system_sections.keys() {
-            if !sections.contains_key(key) {
-                diff.sections.insert(key.clone(), None);
+            if !sections.iter().any(|(name, _)| name == key) {
+                diff.sections.push((key.clone(), None));
             }
         }
 
@@ -709,7 +748,7 @@ impl Session {
         }
         for name in self.tools.keys() {
             if !tools.iter().any(|tool| tool.name == *name) {
-                diff.tools_removed.push(name.clone());
+                diff.tools_removed.push(SessionToolRef::new(name.clone()));
             }
         }
 
@@ -746,8 +785,8 @@ impl Session {
         for tool in diff.tools_added {
             self.tools.insert(tool.name.clone(), tool);
         }
-        for name in diff.tools_removed {
-            self.tools.remove(&name);
+        for tool in diff.tools_removed {
+            self.tools.remove(&tool.name);
         }
 
         Ok(true)
@@ -769,9 +808,19 @@ fn sanitize_name(name: &str) -> String {
     result.trim().to_string()
 }
 
+/// Placeholder result for a tool call that has no stored result.
+const MISSING_TOOL_RESULT: &str = "No result was recorded for this tool call.";
+
 /// Convert the linear parent chain into provider messages.
+///
+/// Two kinds of interrupted history are repaired so the result is acceptable to
+/// a provider: an assistant message with no text, thinking, or tool calls is
+/// skipped, and every tool call without a stored result gets an error result
+/// before the next non-tool-result message.
 fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
     let mut messages = Vec::new();
+    // Tool calls of the last assistant message that still need a result.
+    let mut pending: Vec<(String, String)> = Vec::new();
 
     for entry in chain {
         if !KNOWN_ENTRY_TYPES.contains(&entry.entry_type.as_str()) {
@@ -795,14 +844,18 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
         };
 
         match message {
-            SessionMessage::User { content, .. } => messages.push(Message::User {
-                content: content.text(),
-            }),
+            SessionMessage::User { content, .. } => {
+                flush_missing_results(&mut messages, &mut pending);
+                messages.push(Message::User {
+                    content: content.text(),
+                });
+            }
             SessionMessage::Assistant {
                 content,
                 stop_reason,
                 ..
             } => {
+                flush_missing_results(&mut messages, &mut pending);
                 if stop_reason == "pending" {
                     continue;
                 }
@@ -813,6 +866,10 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
                         _ => None,
                     })
                     .collect::<String>();
+                let thinking = content.iter().any(|block| match block {
+                    ContentBlock::Thinking { thinking, .. } => !thinking.trim().is_empty(),
+                    _ => false,
+                });
                 let tool_calls = content
                     .iter()
                     .filter_map(|block| match block {
@@ -827,8 +884,19 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
                         }),
                         _ => None,
                     })
-                    .collect();
+                    .collect::<Vec<_>>();
 
+                // A provider error or abort before the first token leaves an
+                // assistant message that cannot be sent back.
+                if text.is_empty() && !thinking && tool_calls.is_empty() {
+                    diagnostics.warn_once("ignoring an empty assistant session message");
+                    continue;
+                }
+
+                pending = tool_calls
+                    .iter()
+                    .map(|call| (call.id.clone(), call.name.clone()))
+                    .collect();
                 messages.push(Message::Assistant {
                     content: (!text.is_empty()).then_some(text),
                     tool_calls,
@@ -841,6 +909,7 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
                 is_error,
                 ..
             } => {
+                pending.retain(|(id, _)| id != &tool_call_id);
                 let text = content
                     .iter()
                     .filter_map(|block| match block {
@@ -859,19 +928,35 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
         }
     }
 
+    flush_missing_results(&mut messages, &mut pending);
     messages
 }
 
-/// The cumulative usage from the newest `usage` entry on the chain.
+/// Append an error result for every tool call that never got one.
+fn flush_missing_results(messages: &mut Vec<Message>, pending: &mut Vec<(String, String)>) {
+    for (tool_call_id, name) in pending.drain(..) {
+        messages.push(Message::ToolResult {
+            tool_call_id,
+            name,
+            content: MISSING_TOOL_RESULT.to_string(),
+            is_error: true,
+        });
+    }
+}
+
+/// The cumulative usage from the assistant messages and `usage` entries on the chain.
 fn restored_usage(chain: &[&Entry]) -> SessionUsage {
     let mut usage = SessionUsage::default();
     for entry in chain {
-        if entry.entry_type != "usage" {
-            continue;
-        }
-        if let Some(value) = entry.data.get("usage") {
-            if let Ok(parsed) = serde_json::from_value::<SessionUsage>(value.clone()) {
-                usage = parsed;
+        if entry.entry_type == "usage" {
+            if let Some(value) = entry.data.get("usage") {
+                if let Ok(parsed) = serde_json::from_value::<SessionUsage>(value.clone()) {
+                    usage.add(&parsed);
+                }
+            }
+        } else if entry.entry_type == "message" {
+            if let Some(SessionMessage::Assistant { usage: turn, .. }) = entry.message() {
+                usage.add(&turn);
             }
         }
     }
@@ -909,8 +994,8 @@ fn apply_system_state(
         for tool in tools_added {
             tools.insert(tool.name.clone(), tool);
         }
-        for name in tools_removed {
-            tools.remove(&name);
+        for tool in tools_removed {
+            tools.remove(&tool.name);
         }
     }
 }

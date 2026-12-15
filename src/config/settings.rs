@@ -279,7 +279,8 @@ fn parse_thinking_level(key: &str, value: &str) -> Result<ThinkingLevel, AppErro
 }
 
 fn warn_unknown_keys(object: &Map<String, Value>, diagnostics: &mut Diagnostics) {
-    for (key, value) in object {
+    // Warn in key order so the messages do not depend on the JSON member order.
+    for (key, value) in object.iter().collect::<std::collections::BTreeMap<_, _>>() {
         if IGNORED_KEYS.contains(&key.as_str()) {
             diagnostics.warn_once(format!("settings key '{key}' is ignored in this build"));
             continue;

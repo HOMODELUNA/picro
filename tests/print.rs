@@ -849,10 +849,12 @@ fn a_run_persists_a_pi_v3_session_by_default() {
     assert_eq!(assistant["usage"]["cost"]["total"], 0.0);
     assert!(assistant["timestamp"].is_i64());
 
-    assert_eq!(lines[5]["type"], "usage");
-    assert_eq!(lines[5]["usage"]["input"], 7);
-    assert_eq!(lines[5]["usage"]["output"], 2);
-    assert_eq!(lines[5]["usage"]["totalTokens"], 9);
+    // Usage lives on the assistant message; pi totals it from there.
+    assert_eq!(lines.len(), 5);
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "usage").count(),
+        0
+    );
 
     // Every entry is an 8-character hex ID in one linear parent chain.
     for (index, line) in lines.iter().enumerate().skip(1) {
@@ -910,7 +912,7 @@ fn continue_sends_the_persisted_history() {
     assert_eq!(messages_with_role(&lines, "assistant").len(), 2);
     assert_eq!(
         lines.iter().filter(|line| line["type"] == "usage").count(),
-        2
+        0
     );
 }
 
@@ -1004,6 +1006,6 @@ fn a_provider_error_still_persists_the_assistant_message() {
     assert_eq!(assistant[0]["message"]["content"][0]["text"], "partial");
     assert_eq!(
         lines.iter().filter(|line| line["type"] == "usage").count(),
-        1
+        0
     );
 }

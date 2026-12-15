@@ -8,7 +8,6 @@
 pub mod context_files;
 pub mod docs;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cli::Cli;
@@ -107,12 +106,13 @@ pub fn build(options: &SystemPromptOptions) -> String {
         .join("\n")
 }
 
-/// Individual sections keyed by name, for the session's system messages.
+/// Individual sections as `(name, value)` pairs in prompt order, for the
+/// session's system messages.
 ///
 /// The values are exactly what [`build`] renders: the preamble without a tag and
 /// every other section wrapped in its tag. Empty sections are omitted, so a
 /// missing key means the section is not part of the prompt.
-pub fn sections(options: &SystemPromptOptions) -> BTreeMap<String, String> {
+pub fn sections(options: &SystemPromptOptions) -> Vec<(String, String)> {
     ordered_sections(options)
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
@@ -404,13 +404,26 @@ mod tests {
 
         let sections = sections(&options);
         assert_eq!(
-            sections.keys().cloned().collect::<Vec<_>>(),
-            ["addendum", "cwd", "docs", "preamble", "rules", "tools"]
+            sections
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["preamble", "tools", "rules", "docs", "addendum", "cwd"]
         );
-        assert_eq!(sections["preamble"], DEFAULT_PREAMBLE);
-        assert!(sections["tools"].starts_with("<tools>\n- read: Read file contents"));
-        assert!(sections["tools"].ends_with("</tools>"));
-        assert_eq!(sections["cwd"], "<cwd>/work</cwd>");
+        let section = |name: &str| {
+            sections
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(section("preamble").as_deref(), Some(DEFAULT_PREAMBLE));
+        assert!(
+            section("tools")
+                .unwrap()
+                .starts_with("<tools>\n- read: Read file contents")
+        );
+        assert!(section("tools").unwrap().ends_with("</tools>"));
+        assert_eq!(section("cwd").as_deref(), Some("<cwd>/work</cwd>"));
 
         let rejoined = [
             "preamble",
@@ -422,24 +435,23 @@ mod tests {
             "cwd",
         ]
         .iter()
-        .filter_map(|key| sections.get(*key))
-        .cloned()
+        .filter_map(|key| section(key))
         .collect::<Vec<_>>()
         .join("\n");
         assert_eq!(rejoined, build(&options));
     }
 
     #[test]
-    fn an_empty_preamble_is_absent_from_the_sections_map() {
+    fn an_empty_preamble_is_absent_from_the_sections_list() {
         let options = SystemPromptOptions {
             preamble: Some("  \n".to_string()),
             ..options()
         };
-        assert!(!sections(&options).contains_key("preamble"));
+        assert!(!sections(&options).iter().any(|(key, _)| key == "preamble"));
         assert_eq!(build(&options), string_sections(&options));
     }
 
-    /// Build the prompt from the sections map in prompt order.
+    /// Build the prompt from the sections list in prompt order.
     fn string_sections(options: &SystemPromptOptions) -> String {
         [
             "preamble",
@@ -451,7 +463,12 @@ mod tests {
             "cwd",
         ]
         .iter()
-        .filter_map(|key| sections(options).get(*key).cloned())
+        .filter_map(|key| {
+            sections(options)
+                .into_iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value)
+        })
         .collect::<Vec<_>>()
         .join("\n")
     }

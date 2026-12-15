@@ -6,8 +6,6 @@
 //! message roles survive a read/write round trip instead of failing the whole
 //! file.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -254,6 +252,18 @@ impl SessionUsage {
     }
 }
 
+/// One entry of `toolsRemoved`, matching pi's `ToolReference`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionToolRef {
+    pub name: String,
+}
+
+impl SessionToolRef {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
 /// A tool declaration as stored in a `system` message.
 ///
 /// The system prompt's short `summary` is not persisted; only the provider-facing
@@ -347,7 +357,7 @@ pub enum SessionMessage {
         #[serde(rename = "toolsAdded", default)]
         tools_added: Vec<SessionTool>,
         #[serde(rename = "toolsRemoved", default)]
-        tools_removed: Vec<String>,
+        tools_removed: Vec<SessionToolRef>,
         #[serde(default)]
         timestamp: i64,
     },
@@ -400,14 +410,14 @@ impl SessionMessage {
     }
 }
 
-/// Section keys in the order [`crate::prompt::build`] renders them.
+/// Section changes in the order [`crate::prompt::sections`] returns them.
 #[derive(Debug, Clone, Default)]
 pub struct SystemDiff {
-    /// Changed sections; `None` deletes a section that the provider no longer
-    /// renders.
-    pub sections: BTreeMap<String, Option<String>>,
+    /// Changed sections in prompt order, followed by removed sections; `None`
+    /// deletes a section that the provider no longer renders.
+    pub sections: Vec<(String, Option<String>)>,
     pub tools_added: Vec<SessionTool>,
-    pub tools_removed: Vec<String>,
+    pub tools_removed: Vec<SessionToolRef>,
 }
 
 impl SystemDiff {

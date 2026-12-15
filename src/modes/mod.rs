@@ -9,4 +9,5 @@ pub mod model_ops;
 pub mod print;
 pub mod records;
 pub mod rpc;
+pub mod session_ops;
 pub mod setup;

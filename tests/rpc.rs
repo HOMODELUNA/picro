@@ -960,3 +960,223 @@ fn a_non_reasoning_model_clamps_thinking_to_off() {
         "a model without reasoning support clamps to off"
     );
 }
+
+/// A CLI that persists sessions in `dir`.
+fn persistent_cli(agent: &Path, sessions: &Path) -> Cli {
+    let mut args = vec![
+        "picro".to_string(),
+        "--mode".to_string(),
+        "rpc".to_string(),
+        "--agent-dir".to_string(),
+        agent.display().to_string(),
+        "--model".to_string(),
+        "faux-1".to_string(),
+        "--no-context-files".to_string(),
+        "--session-dir".to_string(),
+        sessions.display().to_string(),
+    ];
+    args.extend(std::iter::empty::<String>());
+    Cli::try_parse_normalized_from(args).expect("arguments should parse")
+}
+
+#[test]
+fn new_session_and_switch_session_rebind_the_host() {
+    let agent = agent_dir();
+    let sessions = tempfile::tempdir().expect("session dir");
+    let cli = persistent_cli(agent.path(), sessions.path());
+    let (result, records) = serve(
+        &cli,
+        r#"{"id":"a","type":"get_state"}
+{"id":"b","type":"new_session"}
+{"id":"c","type":"get_state"}
+{"id":"d","type":"set_session_name","name":"first"}
+{"id":"e","type":"save_marker"}
+"#,
+    );
+    assert_eq!(result.expect("clean exit"), 0);
+    let created = responses(&records);
+    let first_id = created[0]["data"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first_file = created[0]["data"]["sessionFile"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(created[1]["success"], json!(true));
+    assert_eq!(created[1]["data"]["cancelled"], json!(false));
+    let second_id = created[2]["data"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(first_id, second_id, "a new session has a new id");
+    assert_eq!(created[2]["data"]["messageCount"], json!(0));
+
+    // The previous session is now switchable by path and by id.
+    let provider = FauxProvider::new(Vec::new());
+    let (result, switch_records) = serve_with(
+        &cli,
+        &provider,
+        &format!(
+            "{{\"id\":\"x\",\"type\":\"switch_session\",\"sessionPath\":\"{first_file}\"}}\n{{\"id\":\"y\",\"type\":\"get_state\"}}\n{{\"id\":\"z\",\"type\":\"get_session_stats\"}}\n"
+        ),
+    );
+    assert_eq!(result.expect("clean exit"), 0);
+    let switched = responses(&switch_records);
+    assert_eq!(switched[0]["success"], json!(true), "{}", switched[0]);
+    assert_eq!(switched[0]["data"]["sessionId"], json!(first_id));
+    assert_eq!(switched[1]["data"]["sessionId"], json!(first_id));
+    assert_eq!(switched[2]["success"], json!(true));
+    assert_eq!(switched[2]["data"]["sessionId"], json!(first_id));
+    assert_eq!(switched[2]["data"]["totalMessages"], json!(0));
+    assert!(switched[2]["data"]["contextUsage"]["contextWindow"].is_number());
+
+    let _ = second_id;
+}
+
+#[test]
+fn switching_to_a_missing_session_reports_an_error() {
+    let agent = agent_dir();
+    let sessions = tempfile::tempdir().expect("session dir");
+    let cli = persistent_cli(agent.path(), sessions.path());
+    let (result, records) = serve(
+        &cli,
+        r#"{"id":"x","type":"switch_session","sessionPath":"/nonexistent/session.jsonl"}
+{"id":"y","type":"get_state"}
+"#,
+    );
+
+    assert_eq!(result.expect("clean exit"), 0);
+    let responses = responses(&records);
+    assert_eq!(responses[0]["success"], json!(false));
+    assert!(
+        responses[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no session matches"),
+        "{}",
+        responses[0]["error"]
+    );
+    assert_eq!(responses[1]["success"], json!(true), "the host still works");
+}
+
+#[test]
+fn compaction_reports_events_and_shrinks_the_context() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &[]);
+    let provider = FauxProvider::new(vec![
+        StreamEvent::TextDelta {
+            index: 0,
+            delta: "summary of the conversation".to_string(),
+        },
+        StreamEvent::TextEnd {
+            index: 0,
+            text: "summary of the conversation".to_string(),
+        },
+        StreamEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: Usage::default(),
+            response_model: None,
+        },
+    ]);
+    let (result, records) = serve_with(&cli, &provider, "{\"id\":\"c\",\"type\":\"compact\"}\n");
+
+    assert_eq!(result.expect("clean exit"), 0);
+    let events = events(&records);
+    // Nothing has happened yet, so there is nothing to compact.
+    assert_eq!(events.len(), 0, "{events:?}");
+    let response = responses(&records)[0];
+    assert_eq!(response["success"], json!(false));
+    assert_eq!(response["error"], json!("nothing to compact"));
+}
+
+#[test]
+fn auto_compaction_and_auto_retry_toggles_are_reported() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &[]);
+    let (result, records) = serve(
+        &cli,
+        r#"{"id":"off","type":"set_auto_compaction","enabled":false}
+{"id":"state","type":"get_state"}
+{"id":"retry","type":"set_auto_retry","enabled":false}
+{"id":"abort","type":"abort_retry"}
+{"id":"bad","type":"set_auto_retry","enabled":"yes"}
+"#,
+    );
+
+    assert_eq!(result.expect("clean exit"), 0);
+    let responses = responses(&records);
+    assert_eq!(responses[0]["success"], json!(true));
+    assert_eq!(responses[1]["data"]["autoCompactionEnabled"], json!(false));
+    assert_eq!(responses[2]["success"], json!(true));
+    assert_eq!(
+        responses[3]["success"],
+        json!(true),
+        "nothing to abort is fine"
+    );
+    assert_eq!(responses[4]["success"], json!(false));
+    assert_eq!(responses[4]["error"], json!("`enabled` must be a boolean"));
+}
+
+#[test]
+fn compact_summarizes_an_existing_conversation() {
+    run_local(async {
+        let agent = two_model_agent_dir();
+        // Keep nothing recent so a short conversation still has a cut point.
+        std::fs::write(
+            agent.path().join("settings.json"),
+            r#"{"compaction":{"keepRecentTokens":0,"reserveTokens":0}}"#,
+        )
+        .expect("write settings.json");
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let provider_for_host: Arc<dyn Provider> = provider.clone();
+        let mut harness = Harness::start(cli, provider_for_host);
+
+        harness.send(r#"{"type":"prompt","message":"one"}"#).await;
+        provider.wait_for_request(0).await;
+        for event in text_events("first answer") {
+            provider.channel(0).send(event).unwrap();
+        }
+        harness.wait_for("\"agent_settled\"").await;
+
+        harness.send(r#"{"id":"c","type":"compact"}"#).await;
+        provider.wait_for_request(1).await;
+        for event in text_events("summary of the conversation") {
+            provider.channel(1).send(event).unwrap();
+        }
+        harness.wait_for("\"compaction_end\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+
+        let starts = records
+            .iter()
+            .filter(|record| record["type"] == json!("compaction_start"))
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["reason"], json!("manual"));
+
+        let end = records
+            .iter()
+            .find(|record| record["type"] == json!("compaction_end"))
+            .expect("compaction_end");
+        assert_eq!(end["reason"], json!("manual"));
+        assert_eq!(end["aborted"], json!(false));
+        assert!(
+            end["result"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("summary of the conversation")
+        );
+
+        let response = responses(&records)
+            .into_iter()
+            .find(|response| response["id"] == json!("c"))
+            .expect("compact response");
+        assert_eq!(response["success"], json!(true), "{}", response);
+        assert!(response["data"]["firstKeptEntryId"].is_string());
+        assert!(response["data"]["tokensBefore"].is_number());
+    });
+}

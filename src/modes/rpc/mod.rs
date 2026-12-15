@@ -26,7 +26,8 @@ use crate::config::trust::TrustContext;
 use crate::error::AppError;
 use crate::exit;
 use crate::modes::model_ops;
-use crate::modes::records::RecordWriter;
+use crate::modes::records::{EventSink, RecordWriter};
+use crate::modes::session_ops;
 use crate::modes::setup::{self, PreparedBase};
 use crate::provider::Provider;
 use crate::session;
@@ -154,6 +155,8 @@ struct HostState {
     /// `get_state` value captured when a turn starts, so clients can still read
     /// the state while the turn owns the session.
     snapshot: Option<Value>,
+    /// Cancels the retry backoff of the running turn.
+    retry_cancel: Option<CancellationToken>,
 }
 
 /// The command loop.
@@ -178,6 +181,7 @@ impl<'a> Host<'a> {
                 follow_up_mode: "one-at-a-time".to_string(),
                 pending_follow_ups: Vec::new(),
                 snapshot: None,
+                retry_cancel: None,
             },
         }
     }
@@ -200,6 +204,7 @@ impl<'a> Host<'a> {
                     {
                         break;
                     }
+                    self.maybe_compact().await?;
                 }
                 Ok(None) => break,
                 Err(err) => {
@@ -264,7 +269,7 @@ impl<'a> Host<'a> {
                 Ok(false)
             }
             other => {
-                self.idle_command(&command, other)?;
+                self.idle_command(&command, other).await?;
                 Ok(false)
             }
         }
@@ -325,6 +330,7 @@ impl<'a> Host<'a> {
         self.state.streaming = true;
         self.state.snapshot = Some(self.state_value());
         let cancel = CancellationToken::new();
+        self.state.retry_cancel = Some(cancel.clone());
 
         // Disjoint borrows: the turn owns the session, the streaming branch owns
         // the queue state.
@@ -381,6 +387,7 @@ impl<'a> Host<'a> {
 
             let aborted = matches!(outcome?, turn::TurnOutcome::Aborted);
             state.streaming = false;
+            state.retry_cancel = None;
             drop(future);
             state.snapshot = None;
             Self::turn_closed(closed, aborted)
@@ -400,7 +407,7 @@ impl<'a> Host<'a> {
     }
 
     /// Handle a command that only runs while idle.
-    fn idle_command(&mut self, command: &Command, name: &str) -> Result<(), AppError> {
+    async fn idle_command(&mut self, command: &Command, name: &str) -> Result<(), AppError> {
         match name {
             "get_state" => success(
                 &*self.out,
@@ -484,6 +491,89 @@ impl<'a> Host<'a> {
                     self.respond_failure(command.id.clone(), "set_thinking_level", message)
                 }
             },
+            "new_session" => match session_ops::new_session(&mut self.base) {
+                Ok(opened) => {
+                    self.emit_session_header();
+                    success(
+                        &*self.out,
+                        command.id.as_ref(),
+                        "new_session",
+                        json!({ "cancelled": false, "sessionId": opened.id }),
+                    )
+                }
+                Err(message) => self.respond_failure(command.id.clone(), "new_session", message),
+            },
+            "switch_session" => match command.string("sessionPath") {
+                Ok(reference) => match session_ops::resolve_session_path(&self.base, reference) {
+                    Ok(path) => match session_ops::switch_session(&mut self.base, &path) {
+                        Ok(opened) => {
+                            self.emit_session_header();
+                            self.emit_history();
+                            success(
+                                &*self.out,
+                                command.id.as_ref(),
+                                "switch_session",
+                                json!({ "cancelled": false, "sessionId": opened.id }),
+                            )
+                        }
+                        Err(message) => {
+                            self.respond_failure(command.id.clone(), "switch_session", message)
+                        }
+                    },
+                    Err(message) => {
+                        self.respond_failure(command.id.clone(), "switch_session", message)
+                    }
+                },
+                Err(message) => self.respond_failure(command.id.clone(), "switch_session", message),
+            },
+            "get_session_stats" => success(
+                &*self.out,
+                command.id.as_ref(),
+                "get_session_stats",
+                session_ops::stats(&self.base),
+            ),
+            "set_auto_compaction" => match bool_field(&command.body, "enabled") {
+                Ok(enabled) => {
+                    self.state.auto_compaction = enabled;
+                    self.base.settings.compaction.enabled = enabled;
+                    success(
+                        &*self.out,
+                        command.id.as_ref(),
+                        "set_auto_compaction",
+                        Value::Null,
+                    )
+                }
+                Err(message) => {
+                    self.respond_failure(command.id.clone(), "set_auto_compaction", message)
+                }
+            },
+            "abort_retry" => {
+                if let Some(token) = self.state.retry_cancel.take() {
+                    token.cancel();
+                }
+                success(&*self.out, command.id.as_ref(), "abort_retry", Value::Null)
+            }
+            "compact" => {
+                let instructions = command
+                    .body
+                    .get("customInstructions")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.compact(command.id.clone(), "manual", instructions.as_deref())
+                    .await
+            }
+            "set_auto_retry" => match bool_field(&command.body, "enabled") {
+                Ok(enabled) => {
+                    self.base.request.retry.enabled = enabled;
+                    success(
+                        &*self.out,
+                        command.id.as_ref(),
+                        "set_auto_retry",
+                        Value::Null,
+                    )
+                }
+                Err(message) => self.respond_failure(command.id.clone(), "set_auto_retry", message),
+            },
             "cycle_thinking_level" => match model_ops::cycle_thinking(&mut self.base) {
                 Ok(thinking) => success(
                     &*self.out,
@@ -506,6 +596,33 @@ impl<'a> Host<'a> {
                     format!("Unknown command: {other}"),
                 ),
             },
+        }
+    }
+
+    /// Emit the session header record after the session changed.
+    fn emit_session_header(&self) {
+        let sink = EventSink::new(&*self.out, &self.base.request, Vec::new());
+        sink.emit_session(self.base.session.header());
+    }
+
+    /// Emit the restored conversation for `switch_session`.
+    ///
+    /// Clients rebuild their transcript from these records instead of calling
+    /// `get_messages`, matching how a resumed session is announced.
+    fn emit_history(&self) {
+        let sink = EventSink::new(&*self.out, &self.base.request, Vec::new());
+        for entry in self.base.session.entries() {
+            let Some(message) = entry.message() else {
+                continue;
+            };
+            if matches!(message, session::SessionMessage::System { .. }) {
+                continue;
+            }
+            let Ok(value) = serde_json::to_value(&message) else {
+                continue;
+            };
+            sink.emit(json!({ "type": "message_start", "message": value }));
+            sink.emit(json!({ "type": "message_end", "message": value }));
         }
     }
 
@@ -558,6 +675,124 @@ impl<'a> Host<'a> {
             Ok(switched) => crate::model::to_json(&switched.model),
             Err(message) => json!({ "success": false, "error": message }),
         }
+    }
+
+    /// Compact automatically once a settled run pushes past the threshold.
+    async fn maybe_compact(&mut self) -> Result<(), AppError> {
+        if !self.state.auto_compaction || self.state.streaming {
+            return Ok(());
+        }
+        let context_window = self.base.request.model.context_window;
+        let tokens = session::compaction::estimate_context_tokens(&self.base.request.messages);
+        if !session::compaction::should_compact(
+            tokens,
+            context_window,
+            &self.base.settings.compaction,
+        ) {
+            return Ok(());
+        }
+        self.compact(None, "threshold", None).await?;
+        Ok(())
+    }
+
+    /// Run a manual or automatic compaction and emit the `compaction_*` events.
+    ///
+    /// The plan is prepared before the summary request, so a failure or an abort
+    /// never writes an entry.
+    async fn compact(
+        &mut self,
+        id: Option<Value>,
+        reason: &str,
+        instructions: Option<&str>,
+    ) -> Result<(), AppError> {
+        let tokens_before =
+            session::compaction::estimate_context_tokens(&self.base.request.messages);
+        let Some(plan) = session::compaction::prepare_with_tokens(
+            &self.base.session,
+            &self.base.settings.compaction,
+            tokens_before,
+        ) else {
+            // Automatic compaction can lose the race with the threshold check;
+            // only a client request gets a response.
+            return match id {
+                Some(_) => self.respond_failure(id, "compact", "nothing to compact"),
+                None => Ok(()),
+            };
+        };
+
+        let sink = EventSink::new(&*self.out, &self.base.request, Vec::new());
+        sink.emit(json!({ "type": "compaction_start", "reason": reason }));
+
+        let summary =
+            session::compaction::summarize(self.provider, &self.base.request, &plan, instructions)
+                .await;
+        let summary = match summary {
+            Ok(summary) => summary,
+            Err(err) => {
+                sink.emit(json!({
+                    "type": "compaction_end",
+                    "reason": reason,
+                    "result": Value::Null,
+                    "aborted": false,
+                    "willRetry": false,
+                    "errorMessage": err.to_string(),
+                }));
+                return self.respond_failure(id, "compact", err.to_string());
+            }
+        };
+
+        let result = match session::compaction::apply(
+            &mut self.base.session,
+            plan,
+            summary,
+            &self.base.system_prompt,
+        ) {
+            Ok(result) => result,
+            Err(err) => {
+                sink.emit(json!({
+                    "type": "compaction_end",
+                    "reason": reason,
+                    "result": Value::Null,
+                    "aborted": false,
+                    "willRetry": false,
+                    "errorMessage": err.to_string(),
+                }));
+                return self.respond_failure(id, "compact", err.to_string());
+            }
+        };
+
+        self.base.session.refresh_projection();
+        self.base.request.messages = setup::conversation_messages(
+            &self.base.system_prompt,
+            self.base.session.history().to_vec(),
+        );
+
+        sink.emit(json!({
+            "type": "compaction_end",
+            "reason": reason,
+            "result": {
+                "summary": result.summary,
+                "firstKeptEntryId": result.first_kept_entry_id,
+                "tokensBefore": result.tokens_before,
+                "estimatedTokensAfter": result.tokens_after,
+                "usage": result.usage,
+            },
+            "aborted": false,
+            "willRetry": false,
+        }));
+
+        success(
+            &*self.out,
+            id.as_ref(),
+            "compact",
+            json!({
+                "summary": result.summary,
+                "firstKeptEntryId": result.first_kept_entry_id,
+                "tokensBefore": result.tokens_before,
+                "estimatedTokensAfter": result.tokens_after,
+                "usage": result.usage,
+            }),
+        )
     }
 
     fn respond_failure(
@@ -781,6 +1016,15 @@ fn handle_streaming(
             other,
             format!("`{other}` cannot run while the agent is running"),
         ),
+    }
+}
+
+/// Read a required boolean field.
+fn bool_field(body: &Map<String, Value>, field: &str) -> Result<bool, String> {
+    match body.get(field) {
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("`{field}` must be a boolean")),
+        None => Err(format!("`{field}` is required")),
     }
 }
 

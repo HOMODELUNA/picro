@@ -11,8 +11,8 @@ use crate::config::{self, Diagnostics};
 use crate::error::AppError;
 use crate::model::resolve::{self, Selection};
 use crate::model::{Model, ThinkingLevel};
-use crate::modes::model_ops;
 use crate::modes::setup::{PreparedBase, conversation_messages};
+use crate::modes::{model_ops, session_ops};
 use crate::prompt::{self, skills, templates};
 use crate::provider::Message;
 use crate::session::compaction::{self, CompactionPlan, CompactionResult, CompactionSummary};
@@ -445,48 +445,20 @@ pub fn append_shell_context(
 /// The startup summary is preserved: the Fullscreen header state is untouched
 /// and Inline re-emits its startup lines (see [`UiState::reset_transcript`]).
 pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), String> {
-    let cwd = base.context.cwd.clone();
-    let persisted = base.session.is_persisted();
-    let session_dir = base
-        .session
-        .file()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| base.session_dir.clone());
-
-    // Create and initialise the replacement before dropping the current
-    // session. A failure must leave the existing conversation usable.
-    let mut diagnostics = Diagnostics::new();
-    let mut session = if persisted {
-        Session::create_in(&session_dir, &cwd, None, &mut diagnostics)
-            .map_err(|err| err.to_string())?
-    } else {
-        Session::in_memory(&cwd, None).map_err(|err| err.to_string())?
-    };
-    session
-        .record_system_prompt(&base.system_sections, &base.request.tools)
-        .map_err(|err| err.to_string())?;
-
-    let id = session.id().to_string();
-    let file = session.file().map(Path::to_path_buf);
-    let old = std::mem::replace(&mut base.session, session);
-    drop(old);
-    if persisted {
-        base.session_dir = session_dir;
-    }
-
-    base.request.messages = conversation_messages(&base.system_prompt, Vec::new());
-    base.context = base.context.clone().with_session(id.clone(), file.clone());
+    let opened = session_ops::new_session(base)?;
     // A new session has no `/name` yet, so the footer drops the old label.
     ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
-
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
     // The previous conversation must not survive into the new session.
     ui.reset_transcript();
     ui.push(
         LineKind::Info,
-        format!("new session: {id}  {}", location(file.as_deref())),
+        format!(
+            "new session: {}  {}",
+            opened.id,
+            location(opened.file.as_deref())
+        ),
     );
     Ok(())
 }
@@ -528,35 +500,12 @@ pub fn resume_session(
     ui: &mut UiState,
     summary: &SessionSummary,
 ) -> Result<(), String> {
-    let cwd = base.context.cwd.clone();
     if base.session.file() == Some(summary.path.as_path()) {
         ui.push(LineKind::Info, "session is already open");
         return Ok(());
     }
+    let opened = session_ops::switch_session(base, &summary.path)?;
 
-    // Open the selected session and refresh its system prompt before dropping
-    // the current one. The two files have different locks, so a failure leaves
-    // the current conversation intact.
-    let mut diagnostics = Diagnostics::new();
-    let mut session = Session::open_file(&summary.path, &cwd, None, &mut diagnostics)
-        .map_err(|err| err.to_string())?;
-    session
-        .record_system_prompt(&base.system_sections, &base.request.tools)
-        .map_err(|err| err.to_string())?;
-    let history = session.history().to_vec();
-    let history_len = history.len();
-    let id = session.id().to_string();
-    let file = session.file().map(Path::to_path_buf);
-
-    let messages = conversation_messages(&base.system_prompt, history);
-
-    let old = std::mem::replace(&mut base.session, session);
-    drop(old);
-    if let Some(parent) = file.as_deref().and_then(Path::parent) {
-        base.session_dir = parent.to_path_buf();
-    }
-    base.request.messages = messages;
-    base.context = base.context.clone().with_session(id.clone(), file.clone());
     ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
@@ -568,8 +517,10 @@ pub fn resume_session(
     ui.push(
         LineKind::Info,
         format!(
-            "resumed session: {id}  {}  {history_len} messages",
-            location(file.as_deref())
+            "resumed session: {}  {}  {} messages",
+            opened.id,
+            location(opened.file.as_deref()),
+            opened.messages
         ),
     );
     Ok(())

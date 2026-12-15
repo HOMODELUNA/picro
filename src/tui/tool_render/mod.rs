@@ -9,8 +9,10 @@
 //! The renderers here are pure: they map a [`ToolExecution`] to
 //! [`StyledLine`]s for a content width, so card layout, preview truncation, the
 //! duration format, and the expansion state are unit-tested without a terminal.
-//! `read` and `bash` have dedicated cards ([`read`], [`bash`]); every other
-//! tool falls back to the generic card.
+//! `read`, `bash`, `edit`, and `write` have dedicated cards ([`read`],
+//! [`bash`], [`edit`], [`write`]); every other tool falls back to the generic
+//! card. `edit` renders the tool's `details.diff` and `write` previews the
+//! call's `content` as added lines.
 //!
 //! Inline mode keeps rendering the flat transcript lines of
 //! [`super::tools::ToolDisplay`]; this module is only used by the Fullscreen
@@ -29,7 +31,9 @@ use super::tools::{compact_arguments, truncate_arguments};
 use crate::tools::ToolOutput;
 
 pub mod bash;
+pub mod edit;
 pub mod read;
+pub mod write;
 
 /// Result lines a collapsed card shows before `Ctrl+O`.
 pub const PREVIEW_LINES: usize = 10;
@@ -56,7 +60,7 @@ impl ToolState {
 /// `blocks` records the transcript block ids the call owns: the Inline call
 /// line and the Inline result lines. Fullscreen uses them to replace exactly
 /// those lines with the card instead of rendering both.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolExecution {
     /// Stable card identity; survives result updates and resizes.
     pub id: usize,
@@ -69,6 +73,11 @@ pub struct ToolExecution {
     pub arguments_summary: String,
     pub state: ToolState,
     pub result: String,
+    /// UI-only structured result details (the `edit` diff, for example).
+    ///
+    /// Details stay out of the model context and out of the Inline lines: only
+    /// the Fullscreen cards read them.
+    pub details: Option<Value>,
     pub duration: Option<Duration>,
     pub blocks: Vec<usize>,
 }
@@ -85,6 +94,7 @@ impl ToolExecution {
             arguments_summary,
             state: ToolState::Pending,
             result: String::new(),
+            details: None,
             duration: None,
             blocks: Vec::new(),
         }
@@ -98,6 +108,7 @@ impl ToolExecution {
             ToolState::Success
         };
         self.result = output.content.clone();
+        self.details = output.details.clone();
         self.duration = Some(duration);
     }
 
@@ -215,7 +226,7 @@ pub fn body_style(state: ToolState) -> Style {
     }
 }
 
-fn hint_style() -> Style {
+pub(crate) fn hint_style() -> Style {
     Style::default()
         .fg(Color::DarkGray)
         .add_modifier(Modifier::ITALIC)
@@ -226,6 +237,8 @@ pub fn render(tool: &ToolExecution, width: usize, expanded: bool) -> Vec<StyledL
     match tool.name.as_str() {
         "read" => read::render(tool, width, expanded),
         "bash" => bash::render(tool, width, expanded),
+        "edit" => edit::render(tool, width, expanded),
+        "write" => write::render(tool, width, expanded),
         _ => generic(tool, width, expanded),
     }
 }

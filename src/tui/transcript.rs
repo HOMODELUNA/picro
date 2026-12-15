@@ -749,6 +749,48 @@ mod tests {
     }
 
     #[test]
+    fn tool_details_are_kept_for_the_ui_only() {
+        let mut transcript = Transcript::new();
+        let block = transcript.push(LineKind::ToolResult, "  edited");
+        transcript.finish_tool(
+            "call-1",
+            "edit",
+            &serde_json::json!({ "path": "a.rs" }),
+            &ToolOutput::success("Successfully replaced 1 block(s) in a.rs.")
+                .with_details(serde_json::json!({ "diff": "+1 added row" })),
+            Duration::from_millis(3),
+            [block],
+        );
+
+        let tool = transcript.last_tool().expect("an edit card");
+        assert_eq!(
+            tool.details.as_ref().expect("details")["diff"],
+            serde_json::json!("+1 added row")
+        );
+        // Inline only ever sees the flat result lines; details never become
+        // transcript text or model context.
+        assert!(
+            !transcript
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("added row"))
+        );
+
+        // A tool without details keeps `None`, so the write card can build its
+        // own preview from the call arguments.
+        let block = transcript.push(LineKind::ToolResult, "  wrote");
+        transcript.finish_tool(
+            "call-2",
+            "write",
+            &serde_json::json!({ "path": "a.rs", "content": "hello" }),
+            &ToolOutput::success("Successfully wrote to a.rs"),
+            Duration::from_millis(1),
+            [block],
+        );
+        assert!(transcript.last_tool().unwrap().details.is_none());
+    }
+
+    #[test]
     fn a_result_without_a_recorded_call_still_gets_a_card() {
         let mut transcript = Transcript::new();
         let block = transcript.push(LineKind::ToolResult, "  short");

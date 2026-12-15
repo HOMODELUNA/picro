@@ -1023,11 +1023,17 @@ enum FullscreenScenario {
     ToolBash,
     ToolBashTruncated,
     ToolBashError,
+    ToolEdit,
+    ToolEditExpanded,
+    ToolEditError,
+    ToolWrite,
+    ToolWriteExpanded,
+    ToolWriteError,
     ToolSequence,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 23] = [
         Self::Startup,
         Self::Transcript,
         Self::Scrolled,
@@ -1044,6 +1050,12 @@ impl FullscreenScenario {
         Self::ToolBash,
         Self::ToolBashTruncated,
         Self::ToolBashError,
+        Self::ToolEdit,
+        Self::ToolEditExpanded,
+        Self::ToolEditError,
+        Self::ToolWrite,
+        Self::ToolWriteExpanded,
+        Self::ToolWriteError,
         Self::ToolSequence,
     ];
 
@@ -1065,6 +1077,12 @@ impl FullscreenScenario {
             Self::ToolBash => "tool-bash",
             Self::ToolBashTruncated => "tool-bash-truncated",
             Self::ToolBashError => "tool-bash-error",
+            Self::ToolEdit => "tool-edit",
+            Self::ToolEditExpanded => "tool-edit-expanded",
+            Self::ToolEditError => "tool-edit-error",
+            Self::ToolWrite => "tool-write",
+            Self::ToolWriteExpanded => "tool-write-expanded",
+            Self::ToolWriteError => "tool-write-error",
             Self::ToolSequence => "tool-sequence",
         }
     }
@@ -1216,6 +1234,60 @@ impl FullscreenScenario {
                     9,
                 );
             }
+            Self::ToolEdit | Self::ToolEditExpanded => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("edit the transcript constants");
+                let call = edit_call("src/tui/transcript.rs");
+                finish_tool_with_details(
+                    &ui,
+                    &call,
+                    "Successfully replaced 1 block(s) in src/tui/transcript.rs.",
+                    edit_details(),
+                    false,
+                    18,
+                );
+                if self == Self::ToolEditExpanded {
+                    ui.expand_last_tool();
+                }
+            }
+            Self::ToolEditError => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("edit a block that moved");
+                let call = edit_call("src/tui/transcript.rs");
+                // A failed edit never shows the diff details of an earlier
+                // successful edit; the card drops this stale diff.
+                finish_tool_with_details(
+                    &ui,
+                    &call,
+                    "Could not find the text to replace in src/tui/transcript.rs.",
+                    edit_details(),
+                    true,
+                    4,
+                );
+            }
+            Self::ToolWrite | Self::ToolWriteExpanded | Self::ToolWriteError => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("write the parity notes");
+                let call = write_call("notes/parity.md", &write_content());
+                let is_error = self == Self::ToolWriteError;
+                finish_tool(
+                    &ui,
+                    &call,
+                    if is_error {
+                        "Could not write notes/parity.md: permission denied"
+                    } else {
+                        "Successfully wrote to notes/parity.md"
+                    },
+                    is_error,
+                    if is_error { 2 } else { 6 },
+                );
+                if self == Self::ToolWriteExpanded {
+                    ui.expand_last_tool();
+                }
+            }
         }
         ui
     }
@@ -1249,6 +1321,64 @@ fn bash_call(command: &str) -> ToolCall {
     }
 }
 
+fn edit_call(path: &str) -> ToolCall {
+    ToolCall {
+        id: format!("call-edit-{path}"),
+        name: "edit".to_string(),
+        arguments: serde_json::json!({
+            "path": path,
+            "edits": [{ "oldText": "TAIL_LINES: usize = 8", "newText": "TAIL_LINES: usize = 10" }]
+        }),
+    }
+}
+
+fn write_call(path: &str, content: &str) -> ToolCall {
+    ToolCall {
+        id: format!("call-write-{path}"),
+        name: "write".to_string(),
+        arguments: serde_json::json!({ "path": path, "content": content }),
+    }
+}
+
+/// Diff details in the shape the `edit` tool produces (`diff`, `patch`, and
+/// `firstChangedLine`). Six rows follow the ten-row preview so the collapsed
+/// and expanded cards render differently.
+fn edit_details() -> serde_json::Value {
+    let diff = [
+        " 1 //! transcript lines",
+        " 2 use std::time::Duration;",
+        " 3",
+        "-4 pub const TAIL_LINES: usize = 8;",
+        "+4 pub const TAIL_LINES: usize = 10;",
+        "+5 pub const MIN_TAIL: usize = 4;",
+        " 6",
+        " 7 pub enum LineKind {",
+        " 8     Startup,",
+        " 9     Info,",
+        "10     Warning,",
+        "11     User,",
+        "12     Assistant,",
+        "13     Tool,",
+        "+14     Edit,",
+        "+15     Write,",
+        "16 }",
+    ]
+    .join("\n");
+    serde_json::json!({
+        "diff": diff,
+        "patch": "--- src/tui/transcript.rs\n+++ src/tui/transcript.rs\n@@ -1,5 +1,6 @@\n-pub const TAIL_LINES: usize = 8;\n+pub const TAIL_LINES: usize = 10;\n",
+        "firstChangedLine": 4,
+    })
+}
+
+/// Sixteen new-file lines so a collapsed write card hides six rows.
+fn write_content() -> String {
+    (1..=16)
+        .map(|line| format!("parity note {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Twenty-eight content lines so a collapsed card hides more than ten.
 fn read_content() -> String {
     (1..=28)
@@ -1277,6 +1407,26 @@ fn finish_tool(ui: &UiState, call: &ToolCall, content: &str, is_error: bool, mil
     } else {
         crate::tools::ToolOutput::success(content)
     };
+    observer.tool_end(call, &output, std::time::Duration::from_millis(millis));
+}
+
+/// [`finish_tool`] with UI-only details, matching the `edit` tool's result.
+fn finish_tool_with_details(
+    ui: &UiState,
+    call: &ToolCall,
+    content: &str,
+    details: serde_json::Value,
+    is_error: bool,
+    millis: u64,
+) {
+    let observer = observer_for(ui);
+    observer.tool_start(call);
+    let output = if is_error {
+        crate::tools::ToolOutput::error(content)
+    } else {
+        crate::tools::ToolOutput::success(content)
+    }
+    .with_details(details);
     observer.tool_end(call, &output, std::time::Duration::from_millis(millis));
 }
 
@@ -2254,6 +2404,12 @@ fn fullscreen_tool_cards_fit_every_parity_size() {
         FullscreenScenario::ToolBash,
         FullscreenScenario::ToolBashTruncated,
         FullscreenScenario::ToolBashError,
+        FullscreenScenario::ToolEdit,
+        FullscreenScenario::ToolEditExpanded,
+        FullscreenScenario::ToolEditError,
+        FullscreenScenario::ToolWrite,
+        FullscreenScenario::ToolWriteExpanded,
+        FullscreenScenario::ToolWriteError,
         FullscreenScenario::ToolSequence,
     ] {
         for (size, width, height) in GOLDEN_SIZES {
@@ -2293,6 +2449,162 @@ fn fullscreen_tool_card_headers_show_the_elapsed_time() {
         .find(|line| line.text().starts_with("✓ bash"))
         .expect("bash header");
     assert!(header.text().ends_with("1.5s"), "{:?}", header.text());
+}
+
+#[test]
+fn fullscreen_edit_card_renders_the_details_diff() {
+    let ui = FullscreenScenario::ToolEdit.state();
+    let lines = render::fullscreen_lines(&ui, 80);
+    let text = lines
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>();
+
+    let header = text
+        .iter()
+        .find(|row| row.starts_with("✓ edit src/tui/transcript.rs"))
+        .expect("edit header");
+    assert!(header.contains(" @4 "), "{header}");
+    assert!(header.ends_with("18ms"), "{header}");
+
+    // Added, removed, and context rows are all present and colored.
+    let added = text
+        .iter()
+        .position(|row| row.contains("+4 pub const TAIL_LINES: usize = 10;"))
+        .expect("added row");
+    let removed = text
+        .iter()
+        .position(|row| row.contains("-4 pub const TAIL_LINES: usize = 8;"))
+        .expect("removed row");
+    assert_eq!(span_styles(&lines, "+4 pub")[0].fg, Some(Color::Green));
+    assert_eq!(span_styles(&lines, "-4 pub")[0].fg, Some(Color::Red));
+    assert_eq!(
+        span_styles(&lines, " 1 //! transcript")[0].fg,
+        Some(Color::DarkGray)
+    );
+    assert!(removed < added, "the diff keeps file order");
+
+    // Seven of the seventeen diff rows stay hidden until Ctrl+O.
+    assert!(text.contains(&"  ... (7 more lines, Ctrl+O to expand)".to_string()));
+    assert!(!text.iter().any(|row| row.contains("+15     Write,")));
+
+    let expanded = FullscreenScenario::ToolEditExpanded.state();
+    let expanded_text = fullscreen_text(&expanded, 80);
+    assert!(expanded_text.contains("+15     Write,"));
+    assert!(!expanded_text.contains("more lines, Ctrl+O to expand"));
+
+    // The raw `name(json)` call line never renders next to the card.
+    assert!(!text.iter().any(|row| row.contains(r#"edit({"path"#)));
+}
+
+#[test]
+fn fullscreen_edit_error_shows_only_the_error_and_no_stale_diff() {
+    let ui = FullscreenScenario::ToolEditError.state();
+    let lines = render::fullscreen_lines(&ui, 80);
+    let text = lines
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>();
+
+    let header = text
+        .iter()
+        .find(|row| row.starts_with("✗ edit src/tui/transcript.rs"))
+        .expect("error header");
+    assert!(!header.contains('@'), "{header}");
+    assert!(
+        text.iter()
+            .any(|row| row.contains("Could not find the text to replace")),
+        "{text:?}"
+    );
+    for needle in ["TAIL_LINES", "+15     Write,", "more lines"] {
+        assert!(
+            !text.iter().any(|row| row.contains(needle)),
+            "stale diff row {needle:?} leaked into the error card: {text:?}"
+        );
+    }
+    assert_eq!(
+        span_styles(&lines, "Could not find")[0].fg,
+        Some(Color::Red)
+    );
+}
+
+#[test]
+fn fullscreen_write_card_previews_the_call_content_as_additions() {
+    let ui = FullscreenScenario::ToolWrite.state();
+    let lines = render::fullscreen_lines(&ui, 80);
+    let text = lines
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>();
+
+    let header = text
+        .iter()
+        .find(|row| row.starts_with("✓ write notes/parity.md"))
+        .expect("write header");
+    assert!(header.ends_with("6ms"), "{header}");
+    for line in 1..=10 {
+        assert!(
+            text.contains(&format!("  +parity note {line}")),
+            "missing added line {line}: {text:?}"
+        );
+    }
+    assert!(!text.iter().any(|row| row.contains("+parity note 11")));
+    assert!(text.contains(&"  ... (6 more lines, Ctrl+O to expand)".to_string()));
+    assert_eq!(
+        span_styles(&lines, "+parity note 1")[0].fg,
+        Some(Color::Green)
+    );
+
+    let expanded = FullscreenScenario::ToolWriteExpanded.state();
+    let expanded_text = fullscreen_text(&expanded, 80);
+    assert!(expanded_text.contains("  +parity note 16"));
+    assert!(!expanded_text.contains("more lines, Ctrl+O to expand"));
+
+    // A failed write never pretends the content was added.
+    let error = FullscreenScenario::ToolWriteError.state();
+    let error_text = fullscreen_text(&error, 80);
+    assert!(
+        error_text.contains("✗ write notes/parity.md"),
+        "{error_text}"
+    );
+    assert!(error_text.contains("Could not write notes/parity.md: permission denied"));
+    assert!(!error_text.contains("+parity note"), "{error_text}");
+}
+
+#[test]
+fn fullscreen_ctrl_o_toggles_the_newest_edit_and_write_cards() {
+    for scenario in [FullscreenScenario::ToolEdit, FullscreenScenario::ToolWrite] {
+        let ui = scenario.state();
+        let collapsed = fullscreen_text(&ui, 80);
+        assert!(
+            collapsed.contains("Ctrl+O to expand"),
+            "{}",
+            scenario.name()
+        );
+
+        ui.expand_last_tool();
+        assert!(
+            ui.tools_expanded
+                .borrow()
+                .is_expanded(ui.transcript.borrow().last_tool().unwrap().id),
+            "{}",
+            scenario.name()
+        );
+        let expanded = fullscreen_text(&ui, 80);
+        assert!(
+            !expanded.contains("Ctrl+O to expand"),
+            "{}",
+            scenario.name()
+        );
+
+        ui.expand_last_tool();
+        let collapsed_again = fullscreen_text(&ui, 80);
+        assert!(
+            collapsed_again.contains("Ctrl+O to expand"),
+            "{}",
+            scenario.name()
+        );
+    }
 }
 
 #[test]

@@ -5,10 +5,12 @@
 //! `abort` works while the wire is streaming. The in-process suite in
 //! `tests/rpc.rs` covers command semantics.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child as StdChild, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -68,11 +70,21 @@ impl Server {
     }
 }
 
+/// How long a child may run before it is killed, so a hung host fails the test
+/// instead of blocking the suite.
+const CHILD_BUDGET: Duration = Duration::from_secs(10);
+
+/// How long a single wait or read may take before it fails.
+const WAIT_BUDGET: Duration = Duration::from_secs(5);
+
 /// A running `picro --mode rpc` child with line-oriented access.
 struct Child {
     process: StdChild,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    stderr: Arc<Mutex<String>>,
+    /// Cleared once the child is gone, so the watchdog stops caring.
+    running: Arc<AtomicBool>,
 }
 
 impl Child {
@@ -107,10 +119,59 @@ impl Child {
         let mut process = command.spawn().expect("spawn picro");
         let stdin = process.stdin.take().expect("stdin");
         let stdout = BufReader::new(process.stdout.take().expect("stdout"));
+        let stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(mut pipe) = process.stderr.take() {
+            let sink = stderr.clone();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                *sink.lock().unwrap_or_else(|error| error.into_inner()) = text;
+            });
+        }
+
+        let running = Arc::new(AtomicBool::new(true));
+        start_watchdog(process.id(), running.clone());
+
         Self {
             process,
-            stdin,
+            stdin: Some(stdin),
             stdout,
+            stderr,
+            running,
+        }
+    }
+
+    fn stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Stop the watchdog once the child is gone.
+    fn release(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    /// Wait for the child, killing it if it overruns [`WAIT_BUDGET`].
+    fn wait_within_budget(&mut self) -> i32 {
+        let deadline = Instant::now() + WAIT_BUDGET;
+        loop {
+            match self.process.try_wait().expect("try_wait") {
+                Some(status) => {
+                    self.release();
+                    return status.code().unwrap_or(-1);
+                }
+                None if Instant::now() >= deadline => {
+                    let _ = self.process.kill();
+                    self.release();
+                    panic!(
+                        "the rpc host did not exit within {WAIT_BUDGET:?}; stderr: {}",
+                        self.stderr()
+                    );
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
         }
     }
 
@@ -119,10 +180,11 @@ impl Child {
     }
 
     fn send_raw(&mut self, line: &str) {
-        self.stdin
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        stdin
             .write_all(line.as_bytes())
-            .and_then(|()| self.stdin.write_all(b"\n"))
-            .and_then(|()| self.stdin.flush())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
             .expect("write command");
     }
 
@@ -149,13 +211,46 @@ impl Child {
         panic!("no matching record");
     }
 
-    /// Close stdin and wait for a clean exit.
-    fn finish(self) -> (i32, String) {
-        drop(self.stdin);
-        let output = self.process.wait_with_output().expect("wait for the child");
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        (output.status.code().unwrap_or(-1), stderr)
+    /// Wait for the child to exit on its own, keeping stdin open.
+    ///
+    /// Closing stdin first would race the signal: EOF also ends the host, with
+    /// exit code 0.
+    fn wait_exit(mut self) -> i32 {
+        self.wait_within_budget()
     }
+
+    /// Close stdin and wait for a clean exit.
+    fn finish(mut self) -> (i32, String) {
+        // Dropping the write half is what signals EOF.
+        drop(self.stdin.take());
+        let code = self.wait_within_budget();
+        (code, self.stderr())
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Kill a child that overruns [`CHILD_BUDGET`], so a hung host cannot stall the
+/// whole test binary.
+fn start_watchdog(pid: u32, running: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + CHILD_BUDGET;
+        while Instant::now() < deadline {
+            if !running.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if running.load(Ordering::SeqCst) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+    });
 }
 
 #[test]
@@ -218,7 +313,7 @@ fn streams_a_turn_over_the_wire() {
 
 #[test]
 fn abort_cancels_a_streaming_turn_and_the_host_recovers() {
-    let server = Server::start(Some(Duration::from_secs(1)));
+    let server = Server::start(Some(Duration::from_millis(250)));
     let agent = server.agent_dir();
     let mut child = Child::spawn(agent.path(), None);
 
@@ -285,4 +380,46 @@ fn new_session_reports_a_new_session_id() {
     assert_eq!(after["data"]["messageCount"], json!(0));
 
     assert_eq!(child.finish().0, 0);
+}
+
+/// Send a signal to the child by PID, without extra crates.
+fn signal(pid: u32, name: &str) {
+    let status = Command::new("kill")
+        .args([&format!("-{name}"), &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -{name} {pid} failed");
+}
+
+#[test]
+fn sigint_cancels_the_turn_and_keeps_the_host_alive() {
+    let server = Server::start(Some(Duration::from_millis(250)));
+    let agent = server.agent_dir();
+    let mut child = Child::spawn(agent.path(), None);
+
+    child.send(json!({"type": "prompt", "message": "slow please"}));
+    child.next_where(|record| record["type"] == json!("agent_start"));
+    signal(child.process.id(), "INT");
+
+    let settled = child.next_where(|record| record["type"] == json!("agent_settled"));
+    assert_eq!(settled["aborted"], json!(true));
+
+    child.send(json!({"id": "alive", "type": "get_state"}));
+    let state = child.next_where(|record| record["id"] == json!("alive"));
+    assert_eq!(state["success"], json!(true), "the process survived SIGINT");
+
+    assert_eq!(child.finish().0, 0);
+}
+
+#[test]
+fn sigterm_ends_the_process_with_the_conventional_code() {
+    let server = Server::start(Some(Duration::from_millis(250)));
+    let agent = server.agent_dir();
+    let mut child = Child::spawn(agent.path(), None);
+
+    child.send(json!({"type": "prompt", "message": "slow please"}));
+    child.next_where(|record| record["type"] == json!("agent_start"));
+    signal(child.process.id(), "TERM");
+
+    assert_eq!(child.wait_exit(), 143, "SIGTERM exits 143");
 }

@@ -10,6 +10,8 @@
 //! running turn owns the session for its whole duration.
 
 mod jsonl;
+mod signals;
+mod source;
 mod turn;
 mod writer;
 
@@ -17,7 +19,6 @@ use std::io::Write;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncBufRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::Cli;
@@ -32,8 +33,9 @@ use crate::modes::setup::{self, PreparedBase};
 use crate::provider::Provider;
 use crate::session;
 
-use jsonl::Line;
-pub use jsonl::Lines;
+pub use jsonl::Line;
+use signals::Signals;
+pub use source::{Incoming, Source};
 use writer::SharedWriter;
 
 /// Commands pi implements but picro cannot serve, with the reason reported back.
@@ -74,32 +76,25 @@ pub fn run_blocking(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, App
         .enable_all()
         .build()
         .map_err(|err| AppError::runtime(format!("cannot start the async runtime: {err}")))?;
-    runtime.block_on(run(
-        cli,
-        &provider,
-        Lines::new(tokio::io::BufReader::new(tokio::io::stdin())),
-        std::io::stdout(),
-        diagnostics,
-    ))
+    let input = Source::from_reader(jsonl::Lines::new(std::io::BufReader::new(std::io::stdin())));
+    runtime.block_on(run(cli, &provider, input, std::io::stdout(), diagnostics))
 }
 
 /// Serve commands until the command stream ends.
-pub async fn run<R, W>(
+pub async fn run<W>(
     cli: &Cli,
     provider: &dyn Provider,
-    mut input: Lines<R>,
+    mut input: Source,
     out: W,
     diagnostics: &mut Diagnostics,
 ) -> Result<i32, AppError>
 where
-    R: AsyncBufRead + Unpin,
     W: Write + Send + 'static,
 {
     let base = setup::prepare_base(cli, TrustContext::NON_INTERACTIVE, diagnostics)?;
     let out = Arc::new(SharedWriter::new(Box::new(out)));
-    let mut host = Host::new(base, provider, out);
-    host.serve(&mut input).await?;
-    Ok(exit::OK)
+    let mut host = Host::new(base, provider, out, Signals::install());
+    host.serve(&mut input).await
 }
 
 /// One parsed command record.
@@ -167,15 +162,22 @@ struct Host<'a> {
     provider: &'a dyn Provider,
     out: Arc<SharedWriter>,
     state: HostState,
+    signals: Option<Arc<Signals>>,
 }
 
 impl<'a> Host<'a> {
-    fn new(base: PreparedBase, provider: &'a dyn Provider, out: Arc<SharedWriter>) -> Self {
+    fn new(
+        base: PreparedBase,
+        provider: &'a dyn Provider,
+        out: Arc<SharedWriter>,
+        signals: Option<Arc<Signals>>,
+    ) -> Self {
         let auto_compaction = base.settings.compaction.enabled;
         Self {
             base,
             provider,
             out,
+            signals,
             state: HostState {
                 streaming: false,
                 compacting: false,
@@ -189,13 +191,22 @@ impl<'a> Host<'a> {
         }
     }
 
-    async fn serve<R>(&mut self, input: &mut Lines<R>) -> Result<(), AppError>
-    where
-        R: AsyncBufRead + Unpin,
-    {
+    async fn serve(&mut self, input: &mut Source) -> Result<i32, AppError> {
         loop {
-            match input.next_line().await {
-                Ok(Some(line)) => {
+            if let Some(signals) = &self.signals {
+                if signals.shutting_down() {
+                    return Ok(signals.exit_code());
+                }
+            }
+            let item = match &self.signals {
+                Some(signals) => tokio::select! {
+                    item = input.next() => item,
+                    () = signals.stopped() => return Ok(signals.exit_code()),
+                },
+                None => input.next().await,
+            };
+            match item {
+                Incoming::Line(line) => {
                     if self.dispatch(line, input).await? {
                         break;
                     }
@@ -209,21 +220,18 @@ impl<'a> Host<'a> {
                     }
                     self.maybe_compact().await?;
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    failure(&*self.out, None, "parse", err.to_string())?;
+                Incoming::End => break,
+                Incoming::Error(message) => {
+                    failure(&*self.out, None, "parse", message)?;
                     break;
                 }
             }
         }
-        Ok(())
+        Ok(exit::OK)
     }
 
     /// Handle one line while idle; returns true when the input ended mid-turn.
-    async fn dispatch<R>(&mut self, line: Line, input: &mut Lines<R>) -> Result<bool, AppError>
-    where
-        R: AsyncBufRead + Unpin,
-    {
+    async fn dispatch(&mut self, line: Line, input: &mut Source) -> Result<bool, AppError> {
         let command = match line {
             Line::Record(text) if text.trim().is_empty() => return Ok(false),
             Line::Record(text) => match Command::parse(&text) {
@@ -280,10 +288,7 @@ impl<'a> Host<'a> {
     }
 
     /// Handle `prompt`, including any follow-ups it queues.
-    async fn prompt<R>(&mut self, command: Command, input: &mut Lines<R>) -> Result<bool, AppError>
-    where
-        R: AsyncBufRead + Unpin,
-    {
+    async fn prompt(&mut self, command: Command, input: &mut Source) -> Result<bool, AppError> {
         let message = match command.string("message") {
             Ok(message) => message.to_string(),
             Err(message) => {
@@ -300,10 +305,7 @@ impl<'a> Host<'a> {
     }
 
     /// Queue and run any follow-up messages that arrived during the last turn.
-    async fn run_follow_ups<R>(&mut self, input: &mut Lines<R>) -> Result<bool, AppError>
-    where
-        R: AsyncBufRead + Unpin,
-    {
+    async fn run_follow_ups(&mut self, input: &mut Source) -> Result<bool, AppError> {
         if self.state.pending_follow_ups.is_empty() {
             return Ok(false);
         }
@@ -327,14 +329,14 @@ impl<'a> Host<'a> {
     }
 
     /// Run one turn while still accepting the streaming commands.
-    async fn run_turn<R>(&mut self, message: String, input: &mut Lines<R>) -> Result<bool, AppError>
-    where
-        R: AsyncBufRead + Unpin,
-    {
+    async fn run_turn(&mut self, message: String, input: &mut Source) -> Result<bool, AppError> {
         self.state.streaming = true;
         self.state.snapshot = Some(self.state_value());
         let cancel = CancellationToken::new();
         self.state.retry_cancel = Some(cancel.clone());
+        if let Some(signals) = &self.signals {
+            signals.watch(&cancel);
+        }
 
         // Disjoint borrows: the turn owns the session, the streaming branch owns
         // the queue state.
@@ -370,17 +372,17 @@ impl<'a> Host<'a> {
             let outcome = loop {
                 tokio::select! {
                     result = &mut future => break result,
-                    line = input.next_line(), if !closed => {
-                        match line {
-                            Ok(Some(line)) => {
+                    item = input.next(), if !closed => {
+                        match item {
+                            Incoming::Line(line) => {
                                 handle_streaming(line, state, out, &cancel)?;
                             }
-                            Ok(None) => {
+                            Incoming::End => {
                                 closed = true;
                                 cancel.cancel();
                             }
-                            Err(err) => {
-                                failure(&**out, None, "parse", err.to_string())?;
+                            Incoming::Error(message) => {
+                                failure(&**out, None, "parse", message)?;
                                 closed = true;
                                 cancel.cancel();
                             }
@@ -397,6 +399,9 @@ impl<'a> Host<'a> {
             Self::turn_closed(closed, aborted)
         };
 
+        if let Some(signals) = &self.signals {
+            signals.release();
+        }
         if self.state.pending_follow_ups.is_empty() {
             let settled =
                 crate::modes::records::EventSink::new(&*self.out, &self.base.request, Vec::new());
@@ -416,10 +421,7 @@ impl<'a> Host<'a> {
     /// has no `PI_*` injection and keeps the untruncated output. Its output
     /// reaches the model on the next `prompt`, exactly like pi's
     /// `BashExecutionMessage`.
-    async fn bash<R>(&mut self, command: Command, input: &mut Lines<R>) -> Result<bool, AppError>
-    where
-        R: AsyncBufRead + Unpin,
-    {
+    async fn bash(&mut self, command: Command, input: &mut Source) -> Result<bool, AppError> {
         let text = match command.string("command") {
             Ok(text) => text.to_string(),
             Err(message) => {
@@ -435,6 +437,9 @@ impl<'a> Host<'a> {
 
         let cancel = CancellationToken::new();
         self.state.bash_cancel = Some(cancel.clone());
+        if let Some(signals) = &self.signals {
+            signals.watch(&cancel);
+        }
         let cwd = self.base.context.cwd.clone();
         let shell = self.base.context.shell.clone();
         let mut future = Box::pin(crate::shell::execute(&cwd, &shell, &text, cancel.clone()));
@@ -443,19 +448,19 @@ impl<'a> Host<'a> {
         let outcome = loop {
             tokio::select! {
                 result = &mut future => break result,
-                line = input.next_line(), if !closed => {
-                    match line {
-                        Ok(Some(line)) => {
+                item = input.next(), if !closed => {
+                    match item {
+                        Incoming::Line(line) => {
                             if handle_during_bash(line, &self.out)? {
                                 cancel.cancel();
                             }
                         }
-                        Ok(None) => {
+                        Incoming::End => {
                             closed = true;
                             cancel.cancel();
                         }
-                        Err(err) => {
-                            failure(&*self.out, None, "parse", err.to_string())?;
+                        Incoming::Error(message) => {
+                            failure(&*self.out, None, "parse", message)?;
                             closed = true;
                             cancel.cancel();
                         }
@@ -464,6 +469,9 @@ impl<'a> Host<'a> {
             }
         };
         self.state.bash_cancel = None;
+        if let Some(signals) = &self.signals {
+            signals.release();
+        }
 
         let outcome = match outcome {
             Ok(outcome) => outcome,

@@ -5,7 +5,7 @@
 //! framing, because they are legal inside a JSON string. That is why this
 //! module does not use a generic text line reader.
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use std::io::BufRead;
 
 use crate::error::AppError;
 
@@ -23,13 +23,17 @@ pub enum Line {
     InvalidUtf8,
 }
 
-/// An asynchronous LF-only reader.
+/// A blocking LF-only reader.
+///
+/// Reading stays synchronous on a dedicated thread (see [`super::source`])
+/// because a blocking read that tokio owns would keep the runtime alive after
+/// the host decided to exit.
 pub struct Lines<R> {
     inner: R,
     buffer: Vec<u8>,
 }
 
-impl<R: AsyncBufRead + Unpin> Lines<R> {
+impl<R: BufRead> Lines<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
@@ -41,13 +45,13 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
     ///
     /// A final record without a trailing newline is still returned, matching
     /// pi's EOF handling.
-    pub async fn next_line(&mut self) -> Result<Option<Line>, AppError> {
+    pub fn next_line(&mut self) -> Result<Option<Line>, AppError> {
         self.buffer.clear();
         let mut too_long = false;
         let mut reached_eof = false;
 
         loop {
-            let available = self.inner.fill_buf().await.map_err(|err| {
+            let available = self.inner.fill_buf().map_err(|err| {
                 AppError::runtime(format!("cannot read the command stream: {err}"))
             })?;
 
@@ -105,10 +109,10 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
 mod tests {
     use super::*;
 
-    async fn collect(input: &str) -> Vec<Line> {
-        let mut lines = Lines::new(tokio::io::BufReader::new(input.as_bytes()));
+    fn collect(input: &str) -> Vec<Line> {
+        let mut lines = Lines::new(std::io::BufReader::new(input.as_bytes()));
         let mut out = Vec::new();
-        while let Some(line) = lines.next_line().await.expect("read") {
+        while let Some(line) = lines.next_line().expect("read") {
             out.push(line);
         }
         out
@@ -124,62 +128,62 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn splits_records_on_lf_only() {
-        let lines = collect("{\"a\":1}\n{\"b\":2}\n").await;
+    #[test]
+    fn splits_records_on_lf_only() {
+        let lines = collect("{\"a\":1}\n{\"b\":2}\n");
         assert_eq!(records(lines), vec!["{\"a\":1}", "{\"b\":2}"]);
     }
 
-    #[tokio::test]
-    async fn returns_a_final_record_without_a_newline() {
-        let lines = collect("{\"a\":1}\n{\"b\":2}").await;
+    #[test]
+    fn returns_a_final_record_without_a_newline() {
+        let lines = collect("{\"a\":1}\n{\"b\":2}");
         assert_eq!(records(lines), vec!["{\"a\":1}", "{\"b\":2}"]);
     }
 
-    #[tokio::test]
-    async fn tolerates_a_trailing_carriage_return() {
-        let lines = collect("{\"a\":1}\r\n{\"b\":2}\r\n").await;
+    #[test]
+    fn tolerates_a_trailing_carriage_return() {
+        let lines = collect("{\"a\":1}\r\n{\"b\":2}\r\n");
         assert_eq!(records(lines), vec!["{\"a\":1}", "{\"b\":2}"]);
     }
 
-    #[tokio::test]
-    async fn keeps_unicode_line_separators_inside_a_record() {
-        let lines = collect("{\"text\":\"a\u{2028}b\u{2029}c\"}\n").await;
+    #[test]
+    fn keeps_unicode_line_separators_inside_a_record() {
+        let lines = collect("{\"text\":\"a\u{2028}b\u{2029}c\"}\n");
         assert_eq!(records(lines), vec!["{\"text\":\"a\u{2028}b\u{2029}c\"}"]);
     }
 
-    #[tokio::test]
-    async fn keeps_empty_records_between_newlines() {
-        let lines = collect("\n\n{\"a\":1}\n").await;
+    #[test]
+    fn keeps_empty_records_between_newlines() {
+        let lines = collect("\n\n{\"a\":1}\n");
         assert_eq!(records(lines), vec!["", "", "{\"a\":1}"]);
     }
 
-    #[tokio::test]
-    async fn reports_an_over_long_record_and_keeps_reading() {
+    #[test]
+    fn reports_an_over_long_record_and_keeps_reading() {
         let mut input = "x".repeat(MAX_RECORD_BYTES + 1);
         input.push('\n');
         input.push_str("{\"a\":1}\n");
-        let lines = collect(&input).await;
+        let lines = collect(&input);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], Line::TooLong);
         assert_eq!(lines[1], Line::Record("{\"a\":1}".to_string()));
     }
 
-    #[tokio::test]
-    async fn reports_invalid_utf8_and_keeps_reading() {
+    #[test]
+    fn reports_invalid_utf8_and_keeps_reading() {
         let mut input = vec![0xff, 0xfe, b'\n'];
         input.extend_from_slice(b"{\"a\":1}\n");
-        let mut lines = Lines::new(tokio::io::BufReader::new(input.as_slice()));
-        assert_eq!(lines.next_line().await.unwrap(), Some(Line::InvalidUtf8));
+        let mut lines = Lines::new(std::io::BufReader::new(input.as_slice()));
+        assert_eq!(lines.next_line().unwrap(), Some(Line::InvalidUtf8));
         assert_eq!(
-            lines.next_line().await.unwrap(),
+            lines.next_line().unwrap(),
             Some(Line::Record("{\"a\":1}".to_string()))
         );
-        assert_eq!(lines.next_line().await.unwrap(), None);
+        assert_eq!(lines.next_line().unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn returns_none_at_end_of_input() {
-        assert!(collect("").await.is_empty());
+    #[test]
+    fn returns_none_at_end_of_input() {
+        assert!(collect("").is_empty());
     }
 }

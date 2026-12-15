@@ -19,8 +19,8 @@ use picro::cli::Cli;
 use picro::config::Diagnostics;
 use picro::error::AppError;
 use picro::modes::rpc;
+use picro::modes::rpc::{Incoming, Source};
 use picro::provider::{ChatRequest, EventStream, Provider, StopReason, StreamEvent, Usage};
-use tokio::io::AsyncWriteExt;
 
 const MODELS: &str = r#"{
     "providers": {
@@ -123,9 +123,7 @@ fn serve_with(
         .build()
         .expect("runtime");
     let result = runtime.block_on(async {
-        let input = rpc::Lines::new(tokio::io::BufReader::new(std::io::Cursor::new(
-            commands.as_bytes().to_vec(),
-        )));
+        let input = Source::from_commands(commands);
         rpc::run(cli, provider, input, writer, &mut diagnostics).await
     });
     let stdout = String::from_utf8(buffer.lock().unwrap().clone()).expect("utf-8 output");
@@ -414,20 +412,19 @@ fn run_local<F: std::future::Future>(future: F) -> F::Output {
 
 /// A running RPC host plus the test's view of its output.
 struct Harness {
-    commands: tokio::io::DuplexStream,
+    commands: tokio::sync::mpsc::UnboundedSender<Incoming>,
     records: Arc<Mutex<Vec<u8>>>,
     task: tokio::task::JoinHandle<Result<i32, AppError>>,
 }
 
 impl Harness {
     fn start(cli: Cli, provider: Arc<dyn Provider>) -> Self {
-        let (commands, served) = tokio::io::duplex(1 << 16);
+        let (commands, served) = Source::channel();
         let records = Arc::new(Mutex::new(Vec::new()));
         let writer = SharedStdout(records.clone());
         let mut diagnostics = Diagnostics::new();
         let task = tokio::task::spawn_local(async move {
-            let input = rpc::Lines::new(tokio::io::BufReader::new(served));
-            rpc::run(&cli, &*provider, input, writer, &mut diagnostics).await
+            rpc::run(&cli, &*provider, served, writer, &mut diagnostics).await
         });
         Self {
             commands,
@@ -437,9 +434,9 @@ impl Harness {
     }
 
     async fn send(&mut self, line: &str) {
-        self.commands.write_all(line.as_bytes()).await.unwrap();
-        self.commands.write_all(b"\n").await.unwrap();
-        self.commands.flush().await.unwrap();
+        self.commands
+            .send(Incoming::Line(rpc::Line::Record(line.to_string())))
+            .expect("host is running");
     }
 
     fn text(&self) -> String {
@@ -1309,7 +1306,7 @@ fn a_command_during_bash_is_refused() {
         let mut harness = Harness::start(cli, provider_for_host);
 
         harness
-            .send(r#"{"type":"bash","command":"echo a; sleep 5; echo b"}"#)
+            .send(r#"{"type":"bash","command":"echo a; sleep 0.5; echo b"}"#)
             .await;
         harness.send(r#"{"id":"q","type":"get_state"}"#).await;
         harness.send(r#"{"id":"stop","type":"abort_bash"}"#).await;

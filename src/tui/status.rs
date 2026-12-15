@@ -17,6 +17,8 @@ pub struct Status {
     pub context_tokens: u64,
     pub input: u64,
     pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
     pub cost: f64,
     pub running: bool,
 }
@@ -30,6 +32,8 @@ impl Status {
             context_tokens: 0,
             input: 0,
             output: 0,
+            cache_read: 0,
+            cache_write: 0,
             cost: 0.0,
             running: false,
         }
@@ -56,6 +60,8 @@ impl Status {
     pub fn set_usage(&mut self, usage: &SessionUsage) {
         self.input = usage.input;
         self.output = usage.output;
+        self.cache_read = usage.cache_read;
+        self.cache_write = usage.cache_write;
         self.cost = usage.cost.total;
     }
 
@@ -159,6 +165,8 @@ mod tests {
         let mut status = Status::new(&model());
         status.input = 42;
         status.output = 7;
+        status.cache_read = 3;
+        status.cache_write = 5;
         status.cost = 0.5;
         let mut next = model();
         next.provider = "local".to_string();
@@ -171,7 +179,31 @@ mod tests {
         assert_eq!(status.context_window, 20_000);
         assert_eq!(status.input, 42);
         assert_eq!(status.output, 7);
+        assert_eq!(status.cache_read, 3);
+        assert_eq!(status.cache_write, 5);
         assert_eq!(status.cost, 0.5);
+    }
+
+    #[test]
+    fn usage_copies_cache_tokens_for_the_footer() {
+        let mut status = Status::new(&model());
+        status.set_usage(&SessionUsage {
+            input: 1,
+            output: 2,
+            cache_read: 3,
+            cache_write: 4,
+            total_tokens: 10,
+            cost: crate::session::SessionCost::default(),
+        });
+        assert_eq!(status.input, 1);
+        assert_eq!(status.output, 2);
+        assert_eq!(status.cache_read, 3);
+        assert_eq!(status.cache_write, 4);
+        // The inline status line keeps its v1 format (spec 11.6).
+        assert_eq!(
+            status.line(),
+            "[openai/gpt-5.1 · ctx 0% · 1 in / 2 out · $0.000]"
+        );
     }
 
     #[test]

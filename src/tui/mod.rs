@@ -11,9 +11,13 @@
 //! [`render`] and is snapshot-tested with `TestBackend`.
 
 pub mod actions;
+pub mod activity;
 pub mod commands;
 pub mod completion;
+pub mod dock;
 pub mod editor;
+pub mod footer;
+pub mod git;
 pub mod golden;
 pub mod keys;
 pub mod render;
@@ -52,6 +56,7 @@ use crate::tools::{ToolContext, ToolSet};
 use commands::{Command, Input};
 use completion::CompletionState;
 use editor::Editor;
+use footer::FooterState;
 use keys::KeyAction;
 use keys::ScrollAction;
 use startup::StartupInfo;
@@ -60,6 +65,9 @@ use terminal::TerminalGuard;
 use tools::ToolDisplay;
 use transcript::{LineKind, Transcript};
 use viewport::{ScrollView, ViewportMode};
+
+/// Redraw tick: advances the spinner and retry countdowns (spec 11.11.3).
+pub const TICK_MS: u64 = 66;
 
 /// Mutable UI state shared by the renderer and the agent observer.
 pub struct UiState {
@@ -80,6 +88,12 @@ pub struct UiState {
     pub scroll: ScrollView,
     /// The resolved viewport mode for this run.
     pub mode: ViewportMode,
+    /// Fullscreen footer values (cwd, git branch, session name, thinking).
+    pub footer: FooterState,
+    /// Shared with the observer: retry callbacks update the editor border.
+    pub activity: Rc<Cell<activity::Activity>>,
+    /// Spinner frame, advanced by [`UiState::tick`].
+    pub spinner_frame: usize,
 }
 
 impl UiState {
@@ -94,7 +108,27 @@ impl UiState {
             no_color,
             scroll: ScrollView::new(),
             mode: ViewportMode::Inline,
+            footer: FooterState::default(),
+            activity: Rc::new(Cell::new(activity::Activity::Idle)),
+            spinner_frame: 0,
         }
+    }
+
+    /// Advance time-based chrome by one redraw tick.
+    ///
+    /// Keeping this out of the renderer makes every snapshot deterministic:
+    /// tests render a fixed frame while the event loop animates the spinner and
+    /// counts down retries.
+    pub fn tick(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        let activity = self.activity.get();
+        self.activity.set(activity.tick(TICK_MS));
+    }
+
+    /// Set the agent activity and keep the inline `running` flag in sync.
+    pub fn set_activity(&mut self, activity: activity::Activity) {
+        self.activity.set(activity);
+        self.status.running = activity.is_busy();
     }
 
     /// Apply a fullscreen scroll key.
@@ -223,6 +257,8 @@ pub async fn run(
     }
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
+    ui.footer = FooterState::detect(&base.context.cwd, base.request.thinking.as_str());
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
 
     terminal::install_panic_hook();
     let _guard = TerminalGuard::new(mode)?;
@@ -251,7 +287,10 @@ pub async fn run(
 
         let action = tokio::select! {
             maybe = events.next() => idle_event(maybe, &mut ui, &base.context.cwd)?,
-            _ = ticker.tick() => KeyAction::Ignore,
+            _ = ticker.tick() => {
+                ui.tick();
+                KeyAction::Ignore
+            },
             _ = sigint.recv() => return Err(AppError::interrupted("SIGINT")),
         };
 
@@ -693,9 +732,10 @@ async fn run_turn(
         conversation.clone(),
         ui.tools.clone(),
         ui.hide_thinking.clone(),
-    );
+    )
+    .with_activity(ui.activity.clone());
 
-    ui.status.running = true;
+    ui.set_activity(activity::Activity::Working);
     redraw(terminal, ui)?;
 
     let outcome = {
@@ -741,7 +781,7 @@ async fn run_turn(
                         }
                     }
                 }
-                _ = ticker.tick() => {}
+                _ = ticker.tick() => ui.tick(),
                 _ = sigint.recv() => {
                     cancel.cancel();
                     break TurnOutcome::Sigint;
@@ -751,7 +791,7 @@ async fn run_turn(
         }
     };
 
-    ui.status.running = false;
+    ui.set_activity(activity::Activity::Idle);
     // If the future was dropped mid-stream, the observer never saw
     // `message_end`; close the partial line so the next response starts fresh.
     ui.transcript.borrow_mut().finish_stream();
@@ -802,7 +842,7 @@ async fn run_compaction(
         return Ok(());
     };
 
-    ui.status.running = true;
+    ui.set_activity(activity::Activity::Compacting);
     redraw(terminal, ui)?;
 
     let outcome = {
@@ -842,14 +882,14 @@ async fn run_compaction(
                         }
                     }
                 }
-                _ = ticker.tick() => {}
+                _ = ticker.tick() => ui.tick(),
                 _ = sigint.recv() => break CompactionOutcome::Sigint,
             }
             redraw(terminal, ui)?;
         }
     };
 
-    ui.status.running = false;
+    ui.set_activity(activity::Activity::Idle);
     match outcome {
         CompactionOutcome::Done(Ok(summary)) => {
             if let Err(err) = actions::apply_compaction(base, ui, plan, summary) {
@@ -885,7 +925,7 @@ async fn run_shell_command(
     let cancel = CancellationToken::new();
     let cwd = base.context.cwd.clone();
     let shell = base.context.shell.clone();
-    ui.status.running = true;
+    ui.set_activity(activity::Activity::Working);
     redraw(terminal, ui)?;
 
     let result = {
@@ -919,7 +959,7 @@ async fn run_shell_command(
                         }
                     }
                 }
-                _ = ticker.tick() => {}
+                _ = ticker.tick() => ui.tick(),
                 _ = sigint.recv() => {
                     cancel.cancel();
                     let _ = future.as_mut().await;
@@ -930,7 +970,7 @@ async fn run_shell_command(
         }
     };
 
-    ui.status.running = false;
+    ui.set_activity(activity::Activity::Idle);
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -1043,6 +1083,8 @@ struct UiObserver {
     conversation: Rc<RefCell<Vec<Message>>>,
     tools: Rc<RefCell<Option<ToolDisplay>>>,
     hide_thinking: Rc<Cell<bool>>,
+    /// Shared with the UI: retries show up in the editor border (spec 11.11.3).
+    activity: Rc<Cell<activity::Activity>>,
     saw_text: Cell<bool>,
     /// Whether any thinking delta arrived, visible or not. The fallback render
     /// only applies when the provider sent no deltas at all, so toggling
@@ -1062,9 +1104,16 @@ impl UiObserver {
             conversation,
             tools,
             hide_thinking,
+            activity: Rc::new(Cell::new(activity::Activity::Idle)),
             saw_text: Cell::new(false),
             saw_thinking_delta: Cell::new(false),
         }
+    }
+
+    /// Share the UI's activity cell so retry callbacks update the editor border.
+    fn with_activity(mut self, activity: Rc<Cell<activity::Activity>>) -> Self {
+        self.activity = activity;
+        self
     }
 }
 
@@ -1166,6 +1215,11 @@ impl Observer for UiObserver {
     }
 
     fn retry_start(&self, attempt: usize, max_attempts: usize, delay_ms: u64, error_message: &str) {
+        self.activity.set(activity::Activity::Retrying {
+            attempt,
+            max_attempts,
+            remaining_ms: delay_ms,
+        });
         let mut transcript = self.transcript.borrow_mut();
         transcript.finish_stream();
         transcript.push(
@@ -1175,6 +1229,13 @@ impl Observer for UiObserver {
     }
 
     fn retry_end(&self, success: bool, attempt: usize, final_error: Option<&str>) {
+        // A successful retry means the turn keeps streaming; a failed one ends
+        // the turn, which resets the activity to idle.
+        self.activity.set(if success {
+            activity::Activity::Working
+        } else {
+            activity::Activity::Idle
+        });
         let mut transcript = self.transcript.borrow_mut();
         transcript.finish_stream();
         if success {

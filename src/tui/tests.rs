@@ -22,6 +22,8 @@ fn status() -> Status {
         context_tokens: 1_200,
         input: 1_200,
         output: 300,
+        cache_read: 5_000,
+        cache_write: 0,
         cost: 0.004,
         running: false,
     }
@@ -29,6 +31,17 @@ fn status() -> Status {
 
 fn ui(hide_thinking: bool, no_color: bool) -> UiState {
     UiState::new(status(), hide_thinking, no_color)
+}
+
+/// Deterministic footer values for Fullscreen snapshots.
+fn golden_footer() -> footer::FooterState {
+    footer::FooterState {
+        cwd: std::path::PathBuf::from("/home/user/src/picro"),
+        home: Some(std::path::PathBuf::from("/home/user")),
+        branch: Some("feat/tui".to_string()),
+        session: Some("parity run".to_string()),
+        thinking: "medium".to_string(),
+    }
 }
 
 /// Render a state into a `TestBackend` and return trimmed rows plus the cursor.
@@ -918,6 +931,7 @@ fn observer_for(ui: &UiState) -> UiObserver {
         ui.tools.clone(),
         ui.hide_thinking.clone(),
     )
+    .with_activity(ui.activity.clone())
 }
 
 /// Compare one scenario against its checked-in frame. Only the visible frame is
@@ -965,28 +979,37 @@ fn inline_golden_scenarios_cover_the_parity_elements() {
 }
 
 /// One Fullscreen layout scenario. Only the visible frame is captured, so the
-/// fixtures prove the transcript fills the area above the dock.
+/// fixtures prove the transcript fills the area above the dock and the dock
+/// renders its editor, completion list, and two footer rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FullscreenScenario {
     Startup,
     Transcript,
     Scrolled,
+    Activity,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 3] = [Self::Startup, Self::Transcript, Self::Scrolled];
+    const ALL: [Self; 4] = [
+        Self::Startup,
+        Self::Transcript,
+        Self::Scrolled,
+        Self::Activity,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Startup => "startup",
             Self::Transcript => "transcript",
             Self::Scrolled => "scrolled",
+            Self::Activity => "activity",
         }
     }
 
     fn state(self) -> UiState {
         let mut ui = ui(false, false);
         ui.mode = ViewportMode::Fullscreen;
+        ui.footer = golden_footer();
         startup_lines(&ui);
         match self {
             Self::Startup => {}
@@ -1000,9 +1023,30 @@ impl FullscreenScenario {
                         .push(LineKind::Assistant, format!("assistant line {index}"));
                 }
             }
+            Self::Activity => {
+                ui.transcript.borrow_mut().push_user("retry the request");
+                ui.set_activity(activity::Activity::Retrying {
+                    attempt: 1,
+                    max_attempts: 3,
+                    remaining_ms: 4_000,
+                });
+            }
         }
         ui
     }
+}
+
+/// Transcript rows left above the dock for a scenario.
+fn fullscreen_transcript_rows(ui: &UiState, width: u16, height: u16) -> u16 {
+    let content_rows = ui
+        .editor
+        .wrapped_line_count(dock::editor_content_width(width) as usize);
+    height
+        - dock::dock_layout(
+            height,
+            dock::DockRequest::new(content_rows, ui.completion.len()),
+        )
+        .height()
 }
 
 /// Initialize the scroll range for a scenario before the golden draw.
@@ -1012,16 +1056,15 @@ impl FullscreenScenario {
 fn fullscreen_golden_state(scenario: FullscreenScenario, width: u16, height: u16) -> UiState {
     let mut ui = scenario.state();
     if scenario == FullscreenScenario::Scrolled {
-        let layout =
-            viewport::fullscreen_layout(height, ui.editor.line_count(), ui.completion.len());
+        let transcript_rows = fullscreen_transcript_rows(&ui, width, height);
         let mut content_width = width as usize;
         let overflowing =
-            ui.transcript.borrow().physical(content_width).len() > layout.transcript as usize;
+            ui.transcript.borrow().physical(content_width).len() > transcript_rows as usize;
         if overflowing && content_width > 1 {
             content_width -= 1;
         }
         let content = ui.transcript.borrow().physical(content_width).len();
-        ui.scroll.set_layout(content, layout.transcript as usize);
+        ui.scroll.set_layout(content, transcript_rows as usize);
         ui.scroll.scroll_up(5);
     }
     ui
@@ -1081,21 +1124,272 @@ fn fullscreen_transcript_fills_the_rows_above_the_dock() {
     };
     let rows = rows(&text);
     assert_eq!(rows.len(), 24);
-    // The transcript fills rows 0..22 while following the end, and the editor
-    // and status stay in the two-row dock.
+
+    // 80x24: two footer rows and the minimal three-row editor leave 19 rows.
+    let transcript_rows = fullscreen_transcript_rows(&ui, 80, 24);
+    assert_eq!(transcript_rows, 19);
+
     let content = {
         let full = ui.transcript.borrow().physical(80).len();
-        let width = if full > 22 { 79 } else { 80 };
+        let width = if full > transcript_rows as usize {
+            79
+        } else {
+            80
+        };
         ui.transcript.borrow().physical(width)
     };
-    assert!(content.len() > 22);
-    let top = content.len() - 22;
+    assert!(content.len() > transcript_rows as usize);
+    let top = content.len() - transcript_rows as usize;
     let strip_bar = |row: &str| row.trim_end_matches(['│', '█']).trim_end().to_string();
     assert_eq!(strip_bar(rows[0]), content[top].text);
-    assert_eq!(strip_bar(rows[21]), content[content.len() - 1].text);
-    assert_eq!(rows[22], "");
-    assert!(rows[23].starts_with("[openai/gpt-5.1"));
-    assert_eq!(cursor, ratatui::layout::Position { x: 0, y: 22 });
+    assert_eq!(
+        strip_bar(rows[transcript_rows as usize - 1]),
+        content[content.len() - 1].text
+    );
+
+    // Editor chrome: top border, empty input row with padding, bottom border.
+    let editor_top = transcript_rows as usize;
+    assert!(rows[editor_top].starts_with('─'));
+    assert_eq!(rows[editor_top + 1], "");
+    assert!(rows[editor_top + 2].starts_with('─'));
+    assert!(!rows[editor_top].contains('│'));
+
+    // Footer: location line, then usage/model line.
+    assert!(rows[22].starts_with("~/src/picro (feat/tui) • parity run"));
+    assert!(rows[23].starts_with("↑1.2k ↓300 R5k W0 12.0%/$0.004"));
+    assert!(rows[23].ends_with("openai/gpt-5.1 • medium"));
+    assert!(!text.contains("[openai/gpt-5.1 · ctx 12%"));
+
+    // The cursor sits in the editor content row, offset by one padding column.
+    assert_eq!(
+        cursor,
+        ratatui::layout::Position {
+            x: 1,
+            y: editor_top as u16 + 1
+        }
+    );
+}
+
+/// Render a fullscreen frame and return its rows plus the cursor.
+fn fullscreen_snapshot(
+    ui: &mut UiState,
+    width: u16,
+    height: u16,
+) -> (String, ratatui::layout::Position) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| render::draw_fullscreen(frame, ui))
+        .unwrap();
+    let cursor = terminal.get_cursor_position().unwrap();
+    (golden::frame_text(terminal.backend().buffer()), cursor)
+}
+
+#[test]
+fn fullscreen_dock_keeps_transcript_rows_at_every_parity_size() {
+    for (size, width, height) in GOLDEN_SIZES {
+        let mut ui = FullscreenScenario::Transcript.state();
+        let rows = fullscreen_transcript_rows(&ui, width, height);
+        assert!(rows >= dock::MIN_TRANSCRIPT_ROWS, "{size}: {rows}");
+        let (text, _) = fullscreen_snapshot(&mut ui, width, height);
+        assert_eq!(text.split('\n').count(), height as usize, "{size}");
+        // The two footer rows are always the last two rows.
+        assert!(
+            text.split('\n')
+                .nth(height as usize - 2)
+                .unwrap()
+                .starts_with("~/src/picro"),
+            "{size}"
+        );
+    }
+    let ui = FullscreenScenario::Transcript.state();
+    assert_eq!(fullscreen_transcript_rows(&ui, 80, 24), 19);
+    assert_eq!(fullscreen_transcript_rows(&ui, 40, 15), 10);
+    assert_eq!(fullscreen_transcript_rows(&ui, 120, 40), 35);
+}
+
+#[test]
+fn fullscreen_editor_has_borders_padding_and_scroll_indicators() {
+    let mut ui = FullscreenScenario::Transcript.state();
+    for index in 0..20 {
+        ui.editor.insert_newline();
+        ui.editor.insert_text(&format!("line {index}"));
+    }
+    let (text, cursor) = fullscreen_snapshot(&mut ui, 80, 24);
+    let frame_rows = rows(&text);
+    let editor_top = fullscreen_transcript_rows(&ui, 80, 24) as usize;
+    let editor_height = dock::dock_layout(
+        24,
+        dock::DockRequest::new(ui.editor.wrapped_line_count(78), 0),
+    )
+    .editor as usize;
+
+    // The cap is max(5, 24 * 30%) = 7 rows: two borders and five content rows.
+    assert_eq!(editor_height, 7);
+    assert!(frame_rows[editor_top].starts_with('─'));
+    assert!(frame_rows[editor_top].contains('↑'));
+    assert!(frame_rows[editor_top + editor_height - 1].starts_with('─'));
+    assert!(!frame_rows[editor_top + editor_height - 1].contains('↓'));
+
+    // Content is padded by one column on each side and the cursor stays in the
+    // last visible row.
+    assert!(frame_rows[editor_top + 1].starts_with(" line 15"));
+    assert!(frame_rows[editor_top + 1].trim_end().ends_with("line 15"));
+    assert_eq!(
+        cursor,
+        ratatui::layout::Position {
+            x: 1 + "line 19".len() as u16,
+            y: (editor_top + editor_height - 2) as u16,
+        }
+    );
+
+    // No vertical side borders anywhere in the editor block.
+    for row in &frame_rows[editor_top..editor_top + editor_height] {
+        assert!(!row.contains('│'), "{row:?}");
+    }
+
+    // Moving the cursor to the start scrolls the other way and shows a down
+    // indicator on the bottom border.
+    ui.editor.set_text("");
+    for index in 0..20 {
+        ui.editor.insert_text(&format!("row {index}"));
+        if index < 19 {
+            ui.editor.insert_newline();
+        }
+    }
+    for _ in 0..20 {
+        ui.editor.home();
+        ui.editor.move_left();
+    }
+    let (scrolled_text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let scrolled_frame_rows = rows(&scrolled_text);
+    let bottom_border = editor_top + editor_height - 1;
+    assert!(
+        scrolled_frame_rows[bottom_border].contains('↓'),
+        "{:?}",
+        scrolled_frame_rows[bottom_border]
+    );
+    assert!(!scrolled_frame_rows[editor_top].contains('↑'));
+}
+
+#[test]
+fn fullscreen_completion_renders_below_the_editor() {
+    let mut ui = FullscreenScenario::Startup.state();
+    ui.editor.set_text("/m");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    assert!(!ui.completion.is_empty());
+
+    let (text, cursor) = fullscreen_snapshot(&mut ui, 80, 24);
+    let rows = rows(&text);
+    let layout = dock::dock_layout(
+        24,
+        dock::DockRequest::new(
+            ui.editor
+                .wrapped_line_count(dock::editor_content_width(80) as usize),
+            ui.completion.len(),
+        ),
+    );
+    let editor_top = (24 - layout.height()) as usize;
+    let completion_top = editor_top + layout.editor as usize;
+
+    assert!(layout.completion > 0);
+    assert!(rows[editor_top].starts_with('─'));
+    assert!(rows[editor_top + layout.editor as usize - 1].starts_with('─'));
+    assert!(
+        rows[completion_top].contains("model"),
+        "{:?}",
+        rows[completion_top]
+    );
+    // The completion list owns the dock rows directly under the editor and
+    // never overlaps the transcript above it.
+    assert!(completion_top >= editor_top + layout.editor as usize);
+    assert!(cursor.y < editor_top as u16 + layout.editor);
+}
+
+#[test]
+fn fullscreen_activity_is_embedded_in_the_editor_top_border() {
+    let mut ui = FullscreenScenario::Startup.state();
+    let editor_top = fullscreen_transcript_rows(&ui, 80, 24) as usize;
+
+    ui.set_activity(activity::Activity::Working);
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let row = rows(&text)[editor_top];
+    assert!(row.contains("Working… (Esc to cancel)"), "{row:?}");
+    assert!(row.starts_with('─'));
+    assert!(!text.contains("[openai/gpt-5.1 · ctx 12%"));
+
+    ui.set_activity(activity::Activity::Retrying {
+        attempt: 1,
+        max_attempts: 3,
+        remaining_ms: 4_000,
+    });
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let row = rows(&text)[editor_top];
+    assert!(
+        row.contains("Retrying (1/3) in 4s… (Esc to cancel)"),
+        "{row:?}"
+    );
+
+    ui.set_activity(activity::Activity::Compacting);
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let row = rows(&text)[editor_top];
+    assert!(
+        row.contains("Compacting context… (Esc to cancel)"),
+        "{row:?}"
+    );
+
+    // Idle draws a plain border again.
+    ui.set_activity(activity::Activity::Idle);
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let row = rows(&text)[editor_top];
+    assert_eq!(row, "─".repeat(80));
+}
+
+#[test]
+fn the_observer_drives_the_editor_border_activity() {
+    let mut ui = FullscreenScenario::Startup.state();
+    let observer = observer_for(&ui);
+    observer.retry_start(1, 3, 2_000, "overloaded");
+    assert_eq!(
+        ui.activity.get(),
+        activity::Activity::Retrying {
+            attempt: 1,
+            max_attempts: 3,
+            remaining_ms: 2_000,
+        }
+    );
+
+    ui.tick();
+    assert_eq!(
+        ui.activity.get(),
+        activity::Activity::Retrying {
+            attempt: 1,
+            max_attempts: 3,
+            remaining_ms: 2_000 - TICK_MS,
+        }
+    );
+    assert_eq!(ui.spinner_frame, 1);
+
+    observer.retry_end(true, 1, None);
+    assert_eq!(ui.activity.get(), activity::Activity::Working);
+    observer.retry_end(false, 3, Some("boom"));
+    assert_eq!(ui.activity.get(), activity::Activity::Idle);
+    // `set_activity` keeps the inline status flag in sync for both viewports.
+    assert!(!ui.status.running);
+    ui.set_activity(activity::Activity::Working);
+    assert!(ui.status.running);
+}
+
+#[test]
+fn fullscreen_no_color_keeps_the_dock_structure() {
+    let mut colored = FullscreenScenario::Startup.state();
+    let (colored_text, _) = fullscreen_snapshot(&mut colored, 80, 24);
+    colored.no_color = true;
+    let (plain_text, _) = fullscreen_snapshot(&mut colored, 80, 24);
+    assert_eq!(colored_text, plain_text);
+    assert!(plain_text.contains('─'));
+    assert!(plain_text.contains("~/src/picro (feat/tui) • parity run"));
+    assert!(plain_text.contains("openai/gpt-5.1 • medium"));
 }
 
 #[test]

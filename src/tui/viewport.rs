@@ -212,58 +212,6 @@ impl ScrollView {
     }
 }
 
-/// Row allocation of the fullscreen root layout.
-///
-/// The transcript fills everything above the dock; the dock holds the
-/// completion overlay, editor, and status until TUI-03 replaces its internals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FullscreenLayout {
-    pub transcript: u16,
-    pub completion: u16,
-    pub editor: u16,
-    pub status: u16,
-}
-
-impl FullscreenLayout {
-    pub fn dock(self) -> u16 {
-        self.completion + self.editor + self.status
-    }
-
-    pub fn total(self) -> u16 {
-        self.transcript + self.dock()
-    }
-}
-
-/// Split the fullscreen height into transcript fill and a shrinking dock.
-///
-/// The transcript always keeps at least one row when the terminal is tall
-/// enough for a status line, and the dock never exceeds the remaining rows.
-pub fn fullscreen_layout(
-    height: u16,
-    editor_lines: usize,
-    completion_lines: usize,
-) -> FullscreenLayout {
-    let total = height.max(1);
-    let status = u16::from(total >= 3);
-    let available = total.saturating_sub(status);
-    let min_transcript = u16::from(total >= 2);
-    let max_dock = available.saturating_sub(min_transcript);
-
-    let completion = (completion_lines.min(5) as u16).min(max_dock.saturating_sub(1));
-    let editor_capacity = max_dock.saturating_sub(completion);
-    let editor = (editor_lines.max(1) as u16)
-        .min(super::editor::MAX_EDITOR_LINES as u16)
-        .min(editor_capacity);
-    let dock = completion + editor + status;
-
-    FullscreenLayout {
-        transcript: total.saturating_sub(dock),
-        completion,
-        editor,
-        status,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,58 +385,5 @@ mod tests {
         assert_eq!(tall.scrollbar(), Some(Scrollbar { start: 0, len: 5 }));
         tall.end();
         assert_eq!(tall.scrollbar(), Some(Scrollbar { start: 5, len: 5 }));
-    }
-
-    #[test]
-    fn fullscreen_layout_fills_the_area_above_the_dock() {
-        let layout = fullscreen_layout(40, 1, 0);
-        assert_eq!(
-            layout,
-            FullscreenLayout {
-                transcript: 38,
-                completion: 0,
-                editor: 1,
-                status: 1,
-            }
-        );
-        assert_eq!(layout.total(), 40);
-
-        let tall_editor = fullscreen_layout(24, 20, 0);
-        assert_eq!(tall_editor.transcript + tall_editor.dock(), 24);
-        assert_eq!(tall_editor.editor, 6);
-        assert_eq!(tall_editor.transcript, 17);
-
-        let with_completion = fullscreen_layout(24, 1, 9);
-        assert_eq!(with_completion.completion, 5);
-        assert_eq!(with_completion.total(), 24);
-        assert!(with_completion.transcript >= 1);
-    }
-
-    #[test]
-    fn fullscreen_layout_degrades_for_tiny_terminals() {
-        assert_eq!(
-            fullscreen_layout(1, 1, 0),
-            FullscreenLayout {
-                transcript: 0,
-                completion: 0,
-                editor: 1,
-                status: 0,
-            }
-        );
-        assert_eq!(
-            fullscreen_layout(2, 5, 0),
-            FullscreenLayout {
-                transcript: 1,
-                completion: 0,
-                editor: 1,
-                status: 0,
-            }
-        );
-        let three = fullscreen_layout(3, 5, 5);
-        assert_eq!(three.total(), 3);
-        assert_eq!(three.status, 1);
-        assert_eq!(three.editor, 1);
-        assert_eq!(three.transcript, 1);
-        assert_eq!(three.completion, 0);
     }
 }

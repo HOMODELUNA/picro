@@ -20,6 +20,7 @@ use crate::tools::{self, ShellSettings, ToolSet};
 
 use super::UiState;
 use super::commands::{self, ModelMatchError};
+use super::footer;
 use super::shell;
 use super::status::{format_cost, format_tokens};
 use super::transcript::LineKind;
@@ -147,6 +148,8 @@ pub fn set_thinking(
     base.session
         .append_thinking_level_change(resolved.as_str())
         .map_err(|err| err.to_string())?;
+    // The fullscreen footer shows the level next to the model (spec 11.11.3).
+    ui.footer.thinking = resolved.as_str().to_string();
     ui.push(LineKind::Info, format!("thinking: {}", resolved.as_str()));
     Ok(())
 }
@@ -515,6 +518,8 @@ pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), Stri
 
     base.request.messages = conversation_messages(&base.system_prompt, Vec::new());
     base.context = base.context.clone().with_session(id.clone(), file.clone());
+    // A new session has no `/name` yet, so the footer drops the old label.
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
 
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
@@ -591,6 +596,7 @@ pub fn resume_session(
     }
     base.request.messages = messages;
     base.context = base.context.clone().with_session(id.clone(), file.clone());
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
     ui.push(
@@ -675,7 +681,11 @@ pub fn session_info(base: &PreparedBase, ui: &UiState) {
 }
 
 /// `/name <name>`: record and report the session display name.
-pub fn set_session_name(base: &mut PreparedBase, ui: &UiState, name: &str) -> Result<(), String> {
+pub fn set_session_name(
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+    name: &str,
+) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("usage: /name <name>".to_string());
@@ -689,7 +699,9 @@ pub fn set_session_name(base: &mut PreparedBase, ui: &UiState, name: &str) -> Re
         .last()
         .and_then(|entry| entry.data.get("name"))
         .and_then(|value| value.as_str())
-        .unwrap_or(name);
+        .unwrap_or(name)
+        .to_string();
+    ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
     ui.push(LineKind::Info, format!("session name: {recorded}"));
     Ok(())
 }
@@ -969,9 +981,9 @@ mod tests {
     fn session_names_and_info_are_reported() {
         let models = vec![model("alpha", "one", true)];
         let (_root, mut base) = fixture(models.clone(), false);
-        let ui = ui(&models[0]);
+        let mut ui = ui(&models[0]);
 
-        set_session_name(&mut base, &ui, "  named session  ").unwrap();
+        set_session_name(&mut base, &mut ui, "  named session  ").unwrap();
         assert_eq!(
             base.session.entries().last().unwrap().entry_type,
             "session_info"
@@ -988,7 +1000,7 @@ mod tests {
         assert!(text.contains("messages: 0"));
         assert!(text.contains("cost: $0.000"));
 
-        let err = set_session_name(&mut base, &ui, "   ").unwrap_err();
+        let err = set_session_name(&mut base, &mut ui, "   ").unwrap_err();
         assert!(err.contains("usage: /name"));
     }
 

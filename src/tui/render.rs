@@ -15,10 +15,12 @@ use ratatui::widgets::{Clear, Paragraph, Widget};
 
 use super::UiState;
 use super::completion::CompletionState;
+use super::dock;
 use super::editor::{Editor, MAX_EDITOR_LINES};
+use super::footer;
 use super::status::Status;
 use super::transcript::{Line as TranscriptLine, LineKind, TAIL_LINES, Transcript};
-use super::viewport::{Scrollbar, fullscreen_layout};
+use super::viewport::Scrollbar;
 
 /// Row allocation inside the fixed inline viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,53 +85,208 @@ pub fn draw(frame: &mut Frame, ui: &UiState) {
 }
 
 /// Draw the fullscreen viewport: a transcript that fills the area above the
-/// dock, with the current editor and status at the bottom (spec 11.11.1).
+/// dock, with the editor, completion list, and footer at the bottom (spec
+/// 11.11.1 and 11.11.3).
 ///
-/// The scroll model is updated from the measured frame so a resize, a new
-/// output row, or a scroll key always works against the same range.
+/// The dock is laid out by [`dock::dock_layout`], so this function only walks
+/// the sections in their fixed order. The scroll model is updated from the
+/// measured frame so a resize, a new output row, or a scroll key always works
+/// against the same range.
 pub fn draw_fullscreen(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area();
     frame.render_widget(Clear, area);
 
-    let layout = fullscreen_layout(area.height, ui.editor.line_count(), ui.completion.len());
+    let content_rows = ui
+        .editor
+        .wrapped_line_count(dock::editor_content_width(area.width) as usize);
+    let layout = dock::dock_layout(
+        area.height,
+        dock::DockRequest::new(content_rows, ui.completion.len()),
+    );
+
     let transcript_area = Rect {
         x: area.x,
         y: area.y,
         width: area.width,
-        height: layout.transcript,
+        height: area.height.saturating_sub(layout.height()),
     };
-
     draw_fullscreen_transcript(frame, transcript_area, ui);
 
-    let dock_y = area.y + layout.transcript;
-    let completion_area = Rect {
-        x: area.x,
-        y: dock_y,
-        width: area.width,
-        height: layout.completion,
-    };
+    // Walk the dock in its fixed order. Sections with zero rows are skipped by
+    // the zero-height rectangles; keeping the walk explicit documents the
+    // contract and makes a misplaced section a visible regression.
+    let mut y = transcript_area.y + transcript_area.height;
+    y += layout.pending + layout.status + layout.widgets_above;
+
+    draw_fullscreen_editor(
+        frame,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: layout.editor,
+        },
+        ui,
+    );
+    y += layout.editor;
+
     draw_completion(
         frame.buffer_mut(),
-        completion_area,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: layout.completion,
+        },
         &ui.completion,
         ui.no_color,
     );
+    y += layout.completion + layout.widgets_below;
 
-    let editor_area = Rect {
-        x: area.x,
-        y: dock_y + layout.completion,
-        width: area.width,
-        height: layout.editor,
-    };
-    draw_editor(frame, editor_area, &ui.editor);
+    footer::draw(
+        frame,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: layout.footer,
+        },
+        &ui.footer,
+        &ui.status,
+        ui.no_color,
+    );
+}
 
-    let status_area = Rect {
-        x: area.x,
-        y: editor_area.y + layout.editor,
-        width: area.width,
-        height: layout.status,
+/// Draw the bordered fullscreen editor and place the cursor.
+///
+/// The editor has horizontal top and bottom borders, no side borders, one
+/// column of horizontal padding, and scroll indicators on the borders (`↑N`
+/// above, `↓N` below). The agent activity is embedded in the top border on the
+/// right; the completion list is drawn by the caller directly under the dock's
+/// editor section, never over the transcript.
+fn draw_fullscreen_editor(frame: &mut Frame, area: Rect, ui: &UiState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let bordered = area.height >= dock::MIN_EDITOR_ROWS;
+    let content_rows = if bordered {
+        area.height - dock::EDITOR_BORDER_ROWS
+    } else {
+        area.height
     };
-    draw_status(frame, status_area, &ui.status, ui.no_color);
+    let content_width = dock::editor_content_width(area.width);
+    let view = ui
+        .editor
+        .view(content_width as usize, content_rows as usize);
+
+    if bordered {
+        let up = (view.hidden_above() > 0).then(|| format!("↑{}", view.hidden_above()));
+        let activity = ui.activity.get().border_label(ui.spinner_frame);
+        draw_editor_border(
+            frame,
+            area,
+            area.y,
+            up.as_deref(),
+            activity.as_deref(),
+            ui.no_color,
+        );
+
+        let down = (view.hidden_below() > 0).then(|| format!("↓{}", view.hidden_below()));
+        draw_editor_border(
+            frame,
+            area,
+            area.y + area.height - 1,
+            None,
+            down.as_deref(),
+            ui.no_color,
+        );
+    }
+
+    let content_area = Rect {
+        x: area.x + dock::EDITOR_PADDING.min(area.width),
+        y: area.y + u16::from(bordered),
+        width: content_width,
+        height: content_rows,
+    };
+    let lines = view
+        .lines
+        .iter()
+        .map(|text| Line::from(text.clone()))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(Text::from(lines)), content_area);
+
+    frame.set_cursor_position(Position {
+        x: content_area.x + view.cursor_col.min(content_width.saturating_sub(1)),
+        y: content_area.y + view.cursor_row.min(content_rows.saturating_sub(1) as usize) as u16,
+    });
+}
+
+/// Draw one horizontal editor border, optionally with a left and right label.
+///
+/// The border is a plain run of `─`; labels overwrite border cells, so no
+/// vertical side borders are ever drawn. A label that cannot fit is truncated
+/// with `…`, and the right label is dropped when the left one leaves no room.
+fn draw_editor_border(
+    frame: &mut Frame,
+    area: Rect,
+    y: u16,
+    left: Option<&str>,
+    right: Option<&str>,
+    no_color: bool,
+) {
+    let border_style = if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let row = Rect {
+        x: area.x,
+        y,
+        width: area.width,
+        height: 1,
+    };
+    let border = Line::from(Span::styled("─".repeat(area.width as usize), border_style));
+    frame.render_widget(Paragraph::new(border), row);
+
+    let mut used_from_left = 0u16;
+    if let Some(left) = left {
+        let text = footer::truncate_text(left, area.width.saturating_sub(2) as usize);
+        let width = text_width(&text);
+        if width > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(text)),
+                Rect {
+                    x: area.x + 1,
+                    y,
+                    width,
+                    height: 1,
+                },
+            );
+            used_from_left = 1 + width + 1;
+        }
+    }
+
+    if let Some(right) = right {
+        let available = area.width.saturating_sub(used_from_left + 1) as usize;
+        let text = footer::truncate_text(right, available);
+        let width = text_width(&text);
+        if width > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(text)),
+                Rect {
+                    x: area.right() - width,
+                    y,
+                    width,
+                    height: 1,
+                },
+            );
+        }
+    }
+}
+
+fn text_width(text: &str) -> u16 {
+    u16::try_from(unicode_width::UnicodeWidthStr::width(text)).unwrap_or(u16::MAX)
 }
 
 fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {

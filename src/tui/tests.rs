@@ -730,6 +730,29 @@ fn the_completion_overlay_sits_above_the_editor() {
 }
 
 #[test]
+fn the_completion_overlay_completes_skill_commands_from_a_fuzzy_query() {
+    let mut ui = ui(false, false);
+    ui.completion
+        .set_extras(vec![crate::prompt::DynamicCommand {
+            name: "skill:simplified-technical-chinese".to_string(),
+            description: "Write simplified technical Chinese.".to_string(),
+        }]);
+    ui.editor.set_text("/sim");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    assert!(!ui.completion.is_empty());
+
+    let (text, _) = snapshot(&ui, 80, 10);
+    let rows = rows(&text);
+    let overlay = rows
+        .iter()
+        .find(|row| row.contains("skill:simplified"))
+        .expect("fuzzy skill completion row");
+    assert!(overlay.contains("> /skill:simplified"), "{overlay}");
+    // The overlay still sits directly above the editor.
+    assert!(rows[8].starts_with("/sim"));
+}
+
+#[test]
 fn the_completion_overlay_clears_the_tail_row_under_it() {
     let mut ui = ui(false, false);
     ui.push(LineKind::Assistant, "TAIL-TEXT-THAT-SHOULD-NOT-LEAK");
@@ -1785,6 +1808,41 @@ fn fullscreen_completion_renders_below_the_editor() {
     );
     // The completion list owns the dock rows directly under the editor and
     // never overlaps the transcript above it.
+    assert!(completion_top >= editor_top + layout.editor as usize);
+    assert!(cursor.y < editor_top as u16 + layout.editor);
+}
+
+#[test]
+fn fullscreen_fuzzy_completion_renders_the_skill_row_below_the_editor() {
+    let mut ui = FullscreenScenario::Startup.state();
+    ui.completion
+        .set_extras(vec![crate::prompt::DynamicCommand {
+            name: "skill:simplified-technical-chinese".to_string(),
+            description: "Write simplified technical Chinese.".to_string(),
+        }]);
+    ui.editor.set_text("/sim");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    assert!(!ui.completion.is_empty());
+
+    let (text, cursor) = fullscreen_snapshot(&mut ui, 80, 24);
+    let rows = rows(&text);
+    let layout = dock::dock_layout(
+        24,
+        dock::DockRequest::new(
+            ui.editor
+                .wrapped_line_count(dock::editor_content_width(80) as usize),
+            ui.completion.len(),
+        ),
+    );
+    let editor_top = (24 - layout.height()) as usize;
+    let completion_top = editor_top + layout.editor as usize;
+
+    assert!(layout.completion > 0);
+    assert!(
+        rows[completion_top].contains("> /skill:simplified"),
+        "{:?}",
+        rows[completion_top]
+    );
     assert!(completion_top >= editor_top + layout.editor as usize);
     assert!(cursor.y < editor_top as u16 + layout.editor);
 }

@@ -173,26 +173,68 @@ pub fn command_candidates(token: &str) -> Vec<CompletionCandidate> {
 
 /// Built-in and dynamically discovered candidates for a `/` token.
 ///
-/// Built-ins keep their order; [`DynamicCommand`] extras (skills now, prompt
-/// templates later) follow. The completion layer applies the five-row cap.
+/// Built-ins keep their declaration order and match case-insensitively on the
+/// prefix only. [`DynamicCommand`] extras (skills now, prompt templates later)
+/// are listed in two groups: prefix hits in registration order, then fuzzy
+/// (subsequence) hits ordered by [`super::fuzzy::score`] and name. Sorting
+/// happens here because the completion layer truncates to its five-row cap
+/// afterwards.
+///
+/// An empty prefix (just `/`) keeps the registration order for every group, so
+/// the unsorted list is identical to the pre-fuzzy behavior.
 pub fn command_candidates_with(token: &str, extras: &[DynamicCommand]) -> Vec<CompletionCandidate> {
     let prefix = token.strip_prefix('/').unwrap_or(token);
-    let builtin = COMMANDS
+    let prefix = prefix.to_lowercase();
+
+    let mut candidates: Vec<CompletionCandidate> = COMMANDS
         .iter()
-        .filter(|command| command.name.starts_with(prefix))
-        .map(|command| CompletionCandidate {
-            // A trailing space lets the user type arguments immediately.
-            text: format!("/{} ", command.name),
-            description: command.description.to_string(),
-        });
-    let dynamic = extras
+        .filter(|command| command.name.to_lowercase().starts_with(&prefix))
+        .map(|command| candidate(command.name, command.description))
+        .collect();
+
+    let mut named: Vec<(&str, &str)> = extras
         .iter()
-        .filter(|command| command.name.starts_with(prefix))
-        .map(|command| CompletionCandidate {
-            text: format!("/{} ", command.name),
-            description: command.description.clone(),
-        });
-    builtin.chain(dynamic).collect()
+        .filter(|command| command.name.to_lowercase().starts_with(&prefix))
+        .map(|command| (command.name.as_str(), command.description.as_str()))
+        .collect();
+    if !prefix.is_empty() {
+        let mut fuzzy = extras
+            .iter()
+            .filter(|command| !command.name.to_lowercase().starts_with(&prefix))
+            .filter_map(|command| {
+                super::fuzzy::score(&prefix, &command.name)
+                    .map(|score| (score, command.name.to_lowercase(), command))
+            })
+            .collect::<Vec<_>>();
+        fuzzy.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        named.extend(
+            fuzzy
+                .into_iter()
+                .map(|(_, _, command)| (command.name.as_str(), command.description.as_str())),
+        );
+    }
+
+    let mut seen: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.label().to_lowercase())
+        .collect();
+    for (name, description) in named {
+        let label = format!("/{}", name).to_lowercase();
+        if seen.contains(&label) {
+            continue;
+        }
+        seen.push(label);
+        candidates.push(candidate(name, description));
+    }
+    candidates
+}
+
+fn candidate(name: &str, description: &str) -> CompletionCandidate {
+    CompletionCandidate {
+        // A trailing space lets the user type arguments immediately.
+        text: format!("/{name} "),
+        description: description.to_string(),
+    }
 }
 
 /// Dynamic command candidates for the current run: skills (when
@@ -528,6 +570,139 @@ mod tests {
             .into_iter()
             .map(|candidate| candidate.text)
             .collect()
+    }
+
+    fn labels_for_prefix(prefix: &str, extras: &[DynamicCommand]) -> Vec<String> {
+        command_candidates_with(prefix, extras)
+            .into_iter()
+            .map(|candidate| candidate.label().to_string())
+            .collect()
+    }
+
+    fn skill_extras() -> Vec<DynamicCommand> {
+        vec![
+            DynamicCommand {
+                name: "skill:simplified-technical-chinese".to_string(),
+                description: "Write simplified technical Chinese.".to_string(),
+            },
+            DynamicCommand {
+                name: "skill:code-review".to_string(),
+                description: "Review the changes.".to_string(),
+            },
+            DynamicCommand {
+                name: "greet".to_string(),
+                description: "Say hello.".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn dynamic_commands_fall_back_to_fuzzy_matching() {
+        let extras = skill_extras();
+
+        // `/sim` is not a prefix of `skill:simplified-technical-chinese` but is
+        // a subsequence of it, and the `skill:` colon makes it the first hit.
+        let candidates = command_candidates_with("/sim", &extras);
+        assert!(!candidates.is_empty());
+        assert!(
+            candidates[0].text.starts_with("/skill:"),
+            "{:?}",
+            candidates
+        );
+        assert_eq!(candidates[0].text, "/skill:simplified-technical-chinese ");
+        assert_eq!(
+            candidates[0].description,
+            "Write simplified technical Chinese."
+        );
+
+        assert_eq!(
+            labels_for_prefix("/simp", &extras),
+            ["/skill:simplified-technical-chinese"]
+        );
+    }
+
+    #[test]
+    fn prefix_hits_precede_fuzzy_hits_without_duplicates() {
+        let extras = vec![
+            DynamicCommand {
+                name: "grep-check".to_string(),
+                description: "Search the tree.".to_string(),
+            },
+            DynamicCommand {
+                name: "greet".to_string(),
+                description: "Say hello.".to_string(),
+            },
+            DynamicCommand {
+                name: "big-red".to_string(),
+                description: "Scattered fuzzy hit.".to_string(),
+            },
+            DynamicCommand {
+                name: "skill:greet-helper".to_string(),
+                description: "Boundary fuzzy hit.".to_string(),
+            },
+        ];
+
+        // Group 1 keeps the registration order; group 2 follows by score, so
+        // the `skill:` boundary hit beats the scattered `big-red`.
+        assert_eq!(
+            labels_for_prefix("/gr", &extras),
+            ["/grep-check", "/greet", "/skill:greet-helper", "/big-red"]
+        );
+
+        let candidates = command_candidates_with("/gr", &extras);
+        let mut labels = candidates
+            .iter()
+            .map(|candidate| candidate.label().to_string())
+            .collect::<Vec<_>>();
+        let total = labels.len();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), total, "duplicate candidates: {candidates:?}");
+
+        // A dynamic command that shadows a builtin is offered only once.
+        let shadow = vec![DynamicCommand {
+            name: "model".to_string(),
+            description: "shadowed builtin".to_string(),
+        }];
+        assert_eq!(labels_for_prefix("/mo", &shadow), ["/model"]);
+    }
+
+    #[test]
+    fn an_empty_or_unknown_prefix_keeps_the_old_candidate_list() {
+        let extras = skill_extras();
+
+        let expected = COMMANDS
+            .iter()
+            .map(|command| format!("/{} ", command.name))
+            .chain(extras.iter().map(|command| format!("/{} ", command.name)))
+            .collect::<Vec<_>>();
+        assert_eq!(candidates_for_prefix("/", &extras), expected);
+        assert_eq!(
+            candidates_for_prefix("/", &[]),
+            COMMANDS
+                .iter()
+                .map(|command| format!("/{} ", command.name))
+                .collect::<Vec<_>>()
+        );
+
+        assert!(command_candidates_with("/zz", &extras).is_empty());
+    }
+
+    #[test]
+    fn command_completion_ignores_case_for_builtins_and_extras() {
+        let extras = skill_extras();
+
+        assert_eq!(labels_for_prefix("/MO", &[]), ["/model"]);
+        assert_eq!(labels_for_prefix("/Mo", &[]), labels_for_prefix("/mo", &[]));
+        assert_eq!(
+            candidates_for_prefix("/SKILL:S", &extras),
+            candidates_for_prefix("/skill:s", &extras)
+        );
+        assert!(!candidates_for_prefix("/SKILL:S", &extras).is_empty());
+        assert_eq!(
+            labels_for_prefix("/SIM", &extras),
+            ["/skill:simplified-technical-chinese"]
+        );
     }
 
     #[test]

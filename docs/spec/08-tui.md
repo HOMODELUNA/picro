@@ -56,7 +56,7 @@ Inline 不使用 alternate screen。Fullscreen 进入 alternate screen 并启用
 - Enter 发送；Ctrl+J 或 Alt+Enter 插入换行；Shift+Enter 在支持 Kitty keyboard protocol 的终端插入换行。
 - bracketed paste 原样插入，不触发补全。
 - `@` 触发文件名补全：v1 仅补全 cwd 下路径的前缀；Tab 接受候选。
-- `/` 在行首触发 slash command 补全；Tab 接受候选。
+- `/` 在行首触发 slash command 补全；命令名前缀命中按声明顺序优先，其余按模糊（子序列）分数回退；匹配大小写不敏感；Tab 接受候选。
 - 输入法组合区（IME）由终端处理；picro 只显示最终提交的字符。
 - Fullscreen 的 editor 有上下水平边框、1 列横向 padding，高度上限为 `max(5, 终端行数 * 30%)`；补全列表渲染在 editor 下方。Inline 的 editor 无边框，补全列表在上方（见 11.11.2）。
 

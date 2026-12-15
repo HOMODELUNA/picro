@@ -18,6 +18,7 @@ pub mod completion;
 pub mod dock;
 pub mod editor;
 pub mod footer;
+pub mod fuzzy;
 pub mod git;
 pub mod golden;
 pub mod keys;

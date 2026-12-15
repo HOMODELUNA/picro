@@ -159,6 +159,70 @@ fn parse_events(stdout: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Replace values that legitimately vary between runs so the whole event stream
+/// can be compared against the golden fixture.
+fn normalize_events(events: &[Value]) -> Value {
+    let mut events = events.to_vec();
+    for event in &mut events {
+        normalize_event(event);
+    }
+    Value::Array(events)
+}
+
+fn normalize_event(value: &mut Value) {
+    if let Value::Array(items) = value {
+        for item in items {
+            normalize_event(item);
+        }
+        return;
+    }
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if object.get("type").and_then(Value::as_str) == Some("session") {
+        object.insert("id".to_string(), json!("<session-id>"));
+        object.insert("timestamp".to_string(), json!("<timestamp>"));
+        object.insert("cwd".to_string(), json!("<cwd>"));
+    }
+    if matches!(
+        object.get("role").and_then(Value::as_str),
+        Some("user" | "assistant" | "toolResult")
+    ) {
+        object.insert("timestamp".to_string(), json!("<ms>"));
+    }
+    for nested in object.values_mut() {
+        normalize_event(nested);
+    }
+}
+
+#[test]
+fn a_text_turn_matches_the_golden_event_snapshot() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![
+        StreamEvent::Start,
+        text_delta("Hello"),
+        text_end("Hello"),
+        StreamEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: Usage {
+                input: 7,
+                output: 2,
+                total_tokens: 9,
+                ..Usage::default()
+            },
+            response_model: None,
+        },
+    ]);
+
+    let (result, events, _) = run(&cli, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/json/text-turn.json")).expect("golden JSON");
+    assert_eq!(normalize_events(&events), expected);
+}
+
 fn types(events: &[Value]) -> Vec<&str> {
     events
         .iter()

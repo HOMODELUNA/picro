@@ -42,7 +42,6 @@ src/
     write.rs
     diff.rs            edit 的 unified diff
     truncate.rs
-    shell.rs
     output.rs
   prompt/
     mod.rs             section 构建
@@ -59,7 +58,11 @@ src/
     interactive.rs
     print.rs
     json.rs
-    events.rs
+    records.rs        pi 兼容事件记录（JSON 与 RPC 共用）
+    rpc/              第 18 章：jsonl.rs 帧、writer.rs、turn.rs、mod.rs 命令循环
+    model_ops.rs      模型与 thinking 切换（TUI 与 RPC 共用）
+    session_ops.rs    新建/切换会话与统计（TUI 与 RPC 共用）
+  shell.rs            `!command` 与 RPC `bash` 的执行（不注入 PI_*）
   tui/
     mod.rs             TuiApp、事件循环、单轮执行
     viewport.rs        视口模式（来自 config）与 fullscreen 滚动模型
@@ -87,14 +90,14 @@ src/
 
 - `provider` 不依赖 `session` 或 `tui`。
 - `agent` 依赖 `provider`、`tools`、`session` 的抽象，不依赖具体模式。
-- `modes` 只做 I/O 和事件翻译。
+- `modes` 只做 I/O 和事件翻译；`modes` 不依赖 `tui`（模型/会话操作放在 `model_ops`/`session_ops`，两个模式共用）。
 - 所有跨模块数据类型使用 `serde` 可序列化结构，便于 fixture 测试。
 
 ### 14.2 依赖
 
 | crate | 用途 |
 |---|---|
-| `tokio`（rt-multi-thread, macros, process, time, sync, io-util, signal） | 异步运行时、子进程、取消 |
+| `tokio`（rt-multi-thread, macros, process, time, sync, io-util, io-std, signal） | 异步运行时、子进程、RPC 的 stdin、取消 |
 | `tokio-util` | `CancellationToken` |
 | `reqwest`（rustls-tls, json, stream） | HTTP 与 SSE |
 | `eventsource-stream` | SSE 解析 |
@@ -176,6 +179,8 @@ src/
   - `--mode json` 的记录顺序与字段。
   - 重定向 stdin/stdout 的模式选择。
   - 不支持参数报错。
+  - `--mode rpc`：子进程管道往返（`tests/rpc_stdio.rs`），断言 stdout 只有 JSONL、EOF 退出 0。
+- RPC 命令语义在 `tests/rpc.rs` 用内存输入/输出驱动，不启动进程。
 - 工具测试在临时目录执行真实文件操作和 `bash`。
 - 互操作测试：
   - 读取 pi 1.10.0 生成的会话 fixture，构建上下文并与期望消息列表比对。
@@ -188,6 +193,7 @@ src/
 - 测试默认提供最小 `models.json` fixture，不依赖任何内置模型。
 - 网络测试使用本地 mock server；v1 本身不请求模型目录。
 - TUI 测试只测状态和换行逻辑，不启动真实终端；用 `ratatui::backend::TestBackend` 做渲染快照。
+- RPC 测试不得依赖命令到达顺序的偶然性：运行中命令用可控制的 provider 流（`tests/rpc.rs` 的 `GatedProvider`）或真进程管道。
 
 ---
 

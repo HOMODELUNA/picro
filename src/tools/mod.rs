@@ -1,13 +1,17 @@
 //! Built-in tools: declarations, selection, and ordered parallel execution
 //! (spec sections 8.1–8.7).
 //!
-//! v1 registers four built-in tools. [`ReadTool`] and [`BashTool`] execute in
-//! this build; `edit` and `write` are declared and selectable but return an
-//! `isError` result until their tickets land. There is no permission system and
-//! no sandbox: tools run with the privileges of the process user, and relative
-//! paths resolve against the session working directory (spec section 8.7).
+//! v1 registers four built-in tools. [`ReadTool`], [`BashTool`], and
+//! [`EditTool`] execute in this build; `write` is declared and selectable but
+//! returns an `isError` result until its ticket lands. There is no permission
+//! system and no sandbox: tools run with the privileges of the process user,
+//! and relative paths resolve against the session working directory (spec
+//! section 8.7).
 
 mod bash;
+mod edit;
+mod lock;
+mod path;
 mod read;
 mod stubs;
 pub mod truncate;
@@ -27,8 +31,9 @@ use crate::model::ThinkingLevel;
 use crate::provider::{ToolCall, ToolDeclaration};
 
 pub use bash::{BASH_DESCRIPTION, BASH_SUMMARY, BashTool, ShellSettings};
+pub use edit::{EDIT_DESCRIPTION, EDIT_SUMMARY, EditTool, edit_parameters};
 pub use read::{READ_DESCRIPTION, READ_SUMMARY, ReadTool};
-pub use stubs::{EDIT_DESCRIPTION, EDIT_SUMMARY, WRITE_DESCRIPTION, WRITE_SUMMARY};
+pub use stubs::{WRITE_DESCRIPTION, WRITE_SUMMARY};
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH};
 
 /// Built-in tool names, in canonical declaration order (spec section 8.1).
@@ -37,11 +42,14 @@ pub const BUILTIN_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
 /// Result of one tool execution.
 ///
 /// The model only sees [`ToolOutput::content`]; `is_error` marks failures for
-/// the caller (print mode does not fail the process on them).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// the caller (print mode does not fail the process on them). `details` carries
+/// structured results for the UI, such as the `edit` diff (spec section 8.4); it
+/// is never part of the tool result sent to the model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    pub details: Option<Value>,
 }
 
 impl ToolOutput {
@@ -49,6 +57,7 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: false,
+            details: None,
         }
     }
 
@@ -56,7 +65,14 @@ impl ToolOutput {
         Self {
             content: message.into(),
             is_error: true,
+            details: None,
         }
+    }
+
+    /// Attach UI-only details to a result (they are not sent to the model).
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 }
 
@@ -156,7 +172,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ReadTool),
         Arc::new(BashTool),
-        stubs::edit(),
+        Arc::new(EditTool),
         stubs::write(),
     ]
 }
@@ -589,8 +605,10 @@ mod tests {
         let bash = &declarations[1];
         assert_eq!(bash.summary, "Execute bash commands (ls, grep, find, etc.)");
         assert_eq!(bash.description, BASH_DESCRIPTION);
+        // The real `edit` tool keeps the declared summary and description.
         assert_eq!(declarations[2].summary, EDIT_SUMMARY);
         assert_eq!(declarations[2].description, EDIT_DESCRIPTION);
+        assert_eq!(declarations[2].parameters, edit_parameters());
         assert_eq!(declarations[3].summary, WRITE_SUMMARY);
         assert_eq!(declarations[3].description, WRITE_DESCRIPTION);
     }
@@ -650,26 +668,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unimplemented_tools_report_their_name() {
+    async fn the_unimplemented_write_tool_reports_its_name() {
         let set = ToolSet::from_selection(&Selection::default()).unwrap();
         let context = ToolContext::new("/tmp");
-        for name in ["edit", "write"] {
-            let output = set
-                .execute_one(
-                    &context,
-                    &ToolCall {
-                        id: "c".to_string(),
-                        name: name.to_string(),
-                        arguments: serde_json::json!({}),
-                    },
-                )
-                .await;
-            assert!(output.is_error, "{name}");
-            assert_eq!(
-                output.content,
-                format!("tool {name} is not implemented in this build")
-            );
-        }
+
+        let output = set
+            .execute_one(
+                &context,
+                &ToolCall {
+                    id: "c".to_string(),
+                    name: "write".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+            )
+            .await;
+        assert!(output.is_error);
+        assert_eq!(
+            output.content,
+            "tool write is not implemented in this build"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_selected_edit_tool_edits_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "alpha\n").unwrap();
+        let set = ToolSet::from_selection(&Selection::default()).unwrap();
+        let context = ToolContext::new(dir.path());
+
+        let output = set
+            .execute_one(
+                &context,
+                &ToolCall {
+                    id: "c".to_string(),
+                    name: "edit".to_string(),
+                    arguments: serde_json::json!({
+                        "path": "notes.txt",
+                        "edits": [{ "oldText": "alpha", "newText": "BETA" }],
+                    }),
+                },
+            )
+            .await;
+
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "BETA\n"
+        );
+        assert!(output.details.is_some());
     }
 
     #[tokio::test]

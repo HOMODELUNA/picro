@@ -7,11 +7,12 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::path::resolve_path;
 use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_head};
 use super::{Tool, ToolContext, ToolFuture, ToolOutput};
 
@@ -185,29 +186,6 @@ fn split_lines(text: &str) -> Vec<&str> {
         lines.pop();
     }
     lines
-}
-
-/// Resolve a tool path against the session cwd, expanding a leading `~`.
-fn resolve_path(cwd: &Path, path: &str) -> PathBuf {
-    let expanded = expand_tilde(path);
-    if expanded.is_absolute() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    }
-}
-
-/// Expand `~` and `~/...` to the user's home directory.
-fn expand_tilde(path: &str) -> PathBuf {
-    if path == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(path));
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(path)
 }
 
 /// Whether the extension marks the file as an image.
@@ -421,16 +399,6 @@ mod tests {
                 .content
                 .ends_with("[Showing lines 1001-3000 of 4500. Use offset=3001 to continue.]")
         );
-    }
-
-    #[test]
-    fn tilde_expands_to_the_home_directory() {
-        let Some(home) = dirs::home_dir() else {
-            return;
-        };
-        assert_eq!(expand_tilde("~"), home);
-        assert_eq!(expand_tilde("~/notes.txt"), home.join("notes.txt"));
-        assert_eq!(expand_tilde("~notes"), PathBuf::from("~notes"));
     }
 
     #[tokio::test]

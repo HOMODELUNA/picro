@@ -29,6 +29,8 @@
 
 SIGTERM 返回 143，SIGHUP 返回 129，与常见 Unix 约定一致。
 
+交互模式正常退出时，若会话已持久化、会话文件存在且 stdout 是 TTY，会在终端恢复后打印一行 `To resume this session: picro --session <id>`（见 11.11.4）。这行只是提示，不影响退出码；SIGINT 中止时不打印。
+
 ---
 
 ## 4. 命令行

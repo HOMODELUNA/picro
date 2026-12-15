@@ -198,6 +198,7 @@ Slash 命令：
 - 位置：`~/.pi/agent/sessions/`（或 `sessionDir` / `PI_CODING_AGENT_SESSION_DIR` / `--session-dir`）。
 - 继续会话：`-c/--continue`（当前目录最近会话）、`--session <path|id>`、`--session-id <id>`、交互内 `/resume`。
 - 内存会话：`--no-session`。
+- 退出提示：交互模式正常退出时会打印 `To resume this session: picro --session <id>`，整行可直接复制粘贴；`--no-session`、`stdout` 被重定向或 SIGINT 中止时不打印。
 - 上下文压缩：达到阈值自动压缩（`compaction.*`），也可 `/compact`；压缩结果作为专用块显示。
 
 ---

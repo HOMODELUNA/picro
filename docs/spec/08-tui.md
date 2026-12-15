@@ -158,7 +158,7 @@ resources: AGENTS.md, 2 skills, 3 prompts
 - `insert_before` 提交路径关闭。所有行在 widget 内渲染。
 - 增加 PgUp/PgDn、Home/End、`g`/`G` 和可选的鼠标滚轮。
 - 状态行固定在底部，编辑器固定在状态行上方。
-- 退出时按 `fullscreenExitOutput` 打印 transcript 摘要或恢复提示。
+- 正常退出时打印恢复提示 `To resume this session: picro --session <id>`（见 11.11.4）。
 
 迁移禁止改变 `Transcript`、`Editor`、agent 事件和会话格式，只替换 `tui/render` 的视口实现。
 
@@ -218,6 +218,14 @@ footer
 - bracketed paste
 
 恢复顺序错误或遗漏任一项都视为 parity 回归。
+
+恢复完成之后，才向 stdout 写退出提示：`To resume this session: picro --session <id>`。写入条件与 pi 一致：
+
+- stdout 是 TTY（输出被重定向时不打扰脚本）；
+- 会话已持久化（`--no-session` 不打印）；
+- 会话文件在磁盘上存在。
+
+使用非默认会话目录时，命令里会先出现 `--session-dir <dir>`，目录按 shell 规则加引号，整行可以直接复制粘贴回 shell。SIGINT 中止（退出码 130）和非交互模式（print/JSON/RPC）都不打印。
 
 #### 11.11.5 快照基线
 

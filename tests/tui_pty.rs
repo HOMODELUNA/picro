@@ -14,6 +14,7 @@
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -657,6 +658,122 @@ fn pty_resize_redraws_without_losing_the_ui() {
     assert!(pty.raw_contains(DISABLE_BRACKETED_PASTE));
 }
 
+/// Session ids under `agent`, read back from the session file names.
+fn session_ids(agent: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    let Ok(roots) = std::fs::read_dir(agent.join("sessions")) else {
+        return ids;
+    };
+    for root in roots.flatten() {
+        let Ok(files) = std::fs::read_dir(root.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if let Some((_, id)) = stem.split_once('_') {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+#[test]
+fn pty_prints_a_resume_hint_after_a_normal_quit() {
+    let fixture = Fixture::offline();
+    let mut pty = Pty::spawn(&fixture, 80, 24);
+    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+
+    pty.write("/quit\r");
+    let status = pty.wait_exit(STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
+
+    // The hint is written after the terminal is restored, so it reaches the
+    // scrollback as plain text instead of the alternate screen.
+    let visible = pty.visible();
+    assert!(
+        visible.contains(&normalize_text("To resume this session: picro --session")),
+        "--- visible ---\n{}",
+        visible_tail(&pty.output)
+    );
+    let output = pty.raw();
+    let ids = session_ids(fixture.agent.path());
+    assert!(!ids.is_empty(), "the run persisted a session file");
+    assert!(
+        ids.iter()
+            .any(|id| output.contains(&format!("--session {id}"))),
+        "the hint names a persisted session id {ids:?}\n--- output ---\n{}",
+        tail(output.as_bytes())
+    );
+}
+
+#[test]
+fn pty_resume_hint_reopens_the_session() {
+    let fixture = Fixture::with_text(TEXT_FIXTURE);
+    let mut pty = Pty::spawn(&fixture, 80, 24);
+    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.write("hi\r");
+    pty.wait_for("Hello, world", STEP_TIMEOUT);
+    pty.write("/quit\r");
+    pty.wait_exit(STEP_TIMEOUT);
+
+    let ids = session_ids(fixture.agent.path());
+    let id = ids.first().expect("a persisted session");
+
+    // The printed command must be usable as-is: resuming that id replays the
+    // transcript of the first run.
+    let mut resumed = Pty::spawn_with(&fixture, 80, 24, &["--session", id]);
+    resumed.wait_for("Hello, world", STEP_TIMEOUT);
+    resumed.write("/quit\r");
+    let status = resumed.wait_exit(STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&resumed.output));
+}
+
+#[test]
+fn pty_resume_hint_includes_a_custom_session_dir() {
+    let fixture = Fixture::offline();
+    let dir = fixture.agent.path().join("my sessions");
+    std::fs::create_dir_all(&dir).expect("session dir");
+    let dir = dir.to_str().expect("utf-8 path").to_string();
+
+    let mut pty = Pty::spawn_with(&fixture, 80, 24, &["--session-dir", &dir]);
+    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.write("/quit\r");
+    let status = pty.wait_exit(STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
+
+    let visible = pty.visible();
+    assert!(
+        visible.contains(&normalize_text("picro --session-dir '")),
+        "--- visible ---\n{}",
+        visible_tail(&pty.output)
+    );
+    assert!(
+        session_ids(fixture.agent.path()).is_empty(),
+        "the default session dir stays empty"
+    );
+}
+
+#[test]
+fn pty_no_session_run_prints_no_hint() {
+    let fixture = Fixture::offline();
+    let mut pty = Pty::spawn_with(&fixture, 80, 24, &["--no-session"]);
+    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.write("/quit\r");
+    let status = pty.wait_exit(STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
+
+    assert!(
+        !pty.visible()
+            .contains(&normalize_text("To resume this session")),
+        "--- visible ---\n{}",
+        visible_tail(&pty.output)
+    );
+}
+
 #[test]
 fn pty_sigint_restores_the_terminal_and_exits_130() {
     let fixture = Fixture::offline();
@@ -682,5 +799,12 @@ fn pty_sigint_restores_the_terminal_and_exits_130() {
         output.contains(DISABLE_BRACKETED_PASTE),
         "output:\n{}",
         tail(output.as_bytes())
+    );
+    // An interrupted run is not a normal quit, so it stays silent like pi.
+    assert!(
+        !pty.visible()
+            .contains(&normalize_text("To resume this session")),
+        "--- visible ---\n{}",
+        visible_tail(&pty.output)
     );
 }

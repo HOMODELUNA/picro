@@ -11,6 +11,7 @@ use crate::provider::{HttpProvider, Provider};
 use crate::tui;
 
 use super::files;
+use super::resume::ResumeHint;
 use super::setup;
 
 /// Build and run the interactive UI with the real HTTP provider.
@@ -44,7 +45,12 @@ pub async fn run(
         crate::config::trust::TrustContext::INTERACTIVE,
         diagnostics,
     )?;
-    tui::run(provider, base, initial_input).await
+    // The hint needs the session id and directory before `tui::run` consumes
+    // the prepared run; it is printed only after the UI restored the terminal.
+    let resume = ResumeHint::capture(&base);
+    let code = tui::run(provider, base, initial_input).await?;
+    resume.print();
+    Ok(code)
 }
 
 /// Build the initial editor buffer from `@file` text and positional messages.

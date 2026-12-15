@@ -38,6 +38,20 @@ pub use store::Store;
 use entry::{SystemDiff, UserContent};
 
 /// Current UTC time as `2026-01-01T00:00:00.000Z`.
+/// The latest `session_info` name recorded in a session's entries.
+///
+/// Session names live in `session_info` entries rather than the header, so the
+/// last one wins (spec section 10.6).
+pub fn latest_name(entries: &[Entry]) -> Option<&str> {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.entry_type == "session_info")
+        .and_then(|entry| entry.data.get("name"))
+        .and_then(|value| value.as_str())
+        .filter(|name| !name.is_empty())
+}
+
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }

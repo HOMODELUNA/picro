@@ -3,8 +3,6 @@
 
 use std::io::Write;
 
-use serde_json::json;
-
 use crate::error::AppError;
 use crate::model::Model;
 
@@ -27,7 +25,7 @@ pub fn write(
     if json {
         let entries = selected
             .iter()
-            .map(|model| entry(model))
+            .map(|model| crate::model::to_json(model))
             .collect::<Vec<_>>();
         let text = serde_json::to_string(&entries)
             .map_err(|err| AppError::runtime(format!("cannot encode model list: {err}")))?;
@@ -57,31 +55,12 @@ fn matches_search(model: &Model, search: &str) -> bool {
         || model.name.to_lowercase().contains(&needle)
 }
 
-fn entry(model: &Model) -> serde_json::Value {
-    json!({
-        "provider": model.provider,
-        "id": model.id,
-        "name": model.name,
-        "api": model.api.as_str(),
-        "baseUrl": model.base_url,
-        "reasoning": model.reasoning,
-        "contextWindow": model.context_window,
-        "maxTokens": model.max_tokens,
-        "input": model.input,
-        "cost": {
-            "input": model.cost.input,
-            "output": model.cost.output,
-            "cacheRead": model.cost.cache_read,
-            "cacheWrite": model.cost.cache_write,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Diagnostics, parse_registry};
     use crate::model::registry::Registry;
+    use serde_json::json;
 
     fn registry() -> Registry {
         let mut diagnostics = Diagnostics::new();

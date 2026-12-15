@@ -433,8 +433,8 @@ fn argument_errors_still_exit_with_one() {
         .stderr(predicate::str::contains("--provider requires --model"));
 
     command_for(agent.path())
-        .args(["--list-models", "--mode", "rpc"])
+        .args(["--mode", "rpc", "hello"])
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("is not supported in this build"));
+        .stderr(predicate::str::contains("takes no prompt argument"));
 }

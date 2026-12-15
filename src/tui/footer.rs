@@ -124,13 +124,7 @@ impl Segment {
 
 /// The latest `session_info` name recorded in a session's entries.
 pub fn session_name(entries: &[crate::session::Entry]) -> Option<&str> {
-    entries
-        .iter()
-        .rev()
-        .find(|entry| entry.entry_type == "session_info")
-        .and_then(|entry| entry.data.get("name"))
-        .and_then(|value| value.as_str())
-        .filter(|name| !name.is_empty())
+    crate::session::latest_name(entries)
 }
 
 /// Shorten `cwd` with `~` when it is the home directory or below it.

@@ -29,8 +29,8 @@ pub struct Cli {
     #[arg(short = 'v', long = "version", help_heading = "Output")]
     pub version: bool,
 
-    /// Output mode: text or json.
-    #[arg(long = "mode", value_name = "text|json", help_heading = "Output")]
+    /// Output mode: text, json, or rpc.
+    #[arg(long = "mode", value_name = "text|json|rpc", help_heading = "Output")]
     pub mode: Option<String>,
 
     /// List models from models.json and exit.
@@ -257,11 +257,10 @@ impl Cli {
     pub fn validate(&self) -> Result<(), AppError> {
         if let Some(mode) = self.mode.as_deref() {
             match mode {
-                "rpc" => return Err(AppError::unsupported("--mode rpc")),
-                "text" | "json" => {}
+                "text" | "json" | "rpc" => {}
                 other => {
                     return Err(AppError::argument(format!(
-                        "invalid value '{other}' for '--mode <text|json>'"
+                        "invalid value '{other}' for '--mode <text|json|rpc>'"
                     )));
                 }
             }
@@ -271,6 +270,17 @@ impl Cli {
             return Err(AppError::argument(
                 "--print cannot be used with --mode json",
             ));
+        }
+
+        if self.mode.as_deref() == Some("rpc") {
+            if self.print {
+                return Err(AppError::argument("--print cannot be used with --mode rpc"));
+            }
+            if !self.message_args().next().is_none() {
+                return Err(AppError::argument(
+                    "--mode rpc reads commands from stdin and takes no prompt argument",
+                ));
+            }
         }
 
         if self.provider.is_some() && self.model.is_none() {
@@ -436,6 +446,7 @@ pub enum RunMode {
     Interactive,
     Print,
     Json,
+    Rpc,
     ListModels,
 }
 
@@ -475,9 +486,9 @@ pub fn select_mode(cli: &Cli, stdio: Stdio) -> Result<RunMode, AppError> {
                     Ok(RunMode::Interactive)
                 }
             }
-            "rpc" => Err(AppError::unsupported("--mode rpc")),
+            "rpc" => Ok(RunMode::Rpc),
             other => Err(AppError::argument(format!(
-                "invalid value '{other}' for '--mode <text|json>'"
+                "invalid value '{other}' for '--mode <text|json|rpc>'"
             ))),
         };
     }
@@ -629,11 +640,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_mode_with_the_spec_message() {
-        let err = parse(&["--mode", "rpc"]).validate().unwrap_err();
+    fn accepts_rpc_mode_and_rejects_prompt_arguments() {
+        assert!(
+            parse(&["--mode", "rpc"]).validate().is_ok(),
+            "rpc mode is supported"
+        );
+        assert_eq!(
+            select_mode(&parse(&["--mode", "rpc"]), tty()).unwrap(),
+            RunMode::Rpc
+        );
+        assert_eq!(
+            select_mode(&parse(&["--mode", "rpc"]), redirected()).unwrap(),
+            RunMode::Rpc
+        );
+        let err = parse(&["--mode", "rpc", "hello"]).validate().unwrap_err();
         assert_eq!(
             err.to_string(),
-            "picro: --mode rpc is not supported in this build"
+            "picro: argument: --mode rpc reads commands from stdin and takes no prompt argument"
+        );
+        let err = parse(&["--mode", "rpc", "-p"]).validate().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "picro: argument: --print cannot be used with --mode rpc"
         );
         assert_eq!(err.exit_code(), 1);
     }

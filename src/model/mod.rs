@@ -184,6 +184,27 @@ pub struct Model {
     pub sampling_params_by_thinking_level: Option<Value>,
 }
 
+/// The pi-shaped model object shared by `--list-models --mode json` and RPC.
+pub fn to_json(model: &Model) -> Value {
+    serde_json::json!({
+        "provider": model.provider,
+        "id": model.id,
+        "name": model.name,
+        "api": model.api.as_str(),
+        "baseUrl": model.base_url,
+        "reasoning": model.reasoning,
+        "contextWindow": model.context_window,
+        "maxTokens": model.max_tokens,
+        "input": model.input,
+        "cost": {
+            "input": model.cost.input,
+            "output": model.cost.output,
+            "cacheRead": model.cost.cache_read,
+            "cacheWrite": model.cost.cache_write,
+        },
+    })
+}
+
 impl Model {
     /// `provider/id`, the canonical name used in listings and errors.
     pub fn qualified_id(&self) -> String {

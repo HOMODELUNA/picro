@@ -1186,11 +1186,18 @@ fn flush_missing_results(messages: &mut Vec<Message>, pending: &mut Vec<(String,
     }
 }
 
-/// The cumulative usage from the assistant messages and `usage` entries on the chain.
+/// The cumulative billed usage from the whole branch.
+///
+/// Like pi, this sums assistant messages, `usage` entries, and the summarization
+/// calls recorded on `compaction`/`branch_summary` entries. Compaction filtering
+/// affects only what reaches the model, never what was billed.
 fn restored_usage(chain: &[&Entry]) -> SessionUsage {
     let mut usage = SessionUsage::default();
     for entry in chain {
-        if entry.entry_type == "usage" {
+        if entry.entry_type == "usage"
+            || entry.entry_type == "compaction"
+            || entry.entry_type == "branch_summary"
+        {
             if let Some(value) = entry.data.get("usage") {
                 if let Ok(parsed) = serde_json::from_value::<SessionUsage>(value.clone()) {
                     usage.add(&parsed);

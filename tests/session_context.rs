@@ -143,8 +143,10 @@ fn a_compaction_replaces_the_summarized_prefix_with_a_checkpoint() {
             .iter()
             .any(|message| format!("{message:?}").contains("Help me refactor the parser."))
     );
-    // Usage still covers the whole branch.
-    assert_eq!(session.usage().input, 30);
+    // Usage still covers the whole branch, including the compaction call.
+    assert_eq!(session.usage().input, 1230);
+    assert_eq!(session.usage().output, 315);
+    assert_eq!(session.usage().total_tokens, 1545);
 }
 
 #[test]

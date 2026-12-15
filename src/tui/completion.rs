@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use crate::prompt::DynamicCommand;
+
 use super::commands::{self, CompletionCandidate};
 use super::editor::Editor;
 
@@ -17,6 +19,8 @@ pub const MAX_CANDIDATES: usize = 5;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompletionState {
     candidates: Vec<CompletionCandidate>,
+    /// Dynamically discovered commands (skills now, prompt templates later).
+    extras: Vec<DynamicCommand>,
     selected: usize,
     token: Option<super::editor::Token>,
 }
@@ -52,13 +56,18 @@ impl CompletionState {
         self.token = None;
     }
 
+    /// Replace the dynamic command candidates used by `/` completion.
+    pub fn set_extras(&mut self, extras: Vec<DynamicCommand>) {
+        self.extras = extras;
+    }
+
     /// Recompute candidates from the editor's current token.
     ///
     /// The selected row follows the same candidate across refreshes when it is
     /// still present; otherwise the first candidate is selected.
     pub fn refresh(&mut self, editor: &Editor, cwd: &Path) {
         let token = editor.token_before_cursor();
-        let candidates = candidates_for(&token.text, token.start, cwd);
+        let candidates = candidates_for_with(&token.text, token.start, cwd, &self.extras);
         let previous = self
             .candidates
             .get(self.selected)
@@ -111,13 +120,23 @@ impl CompletionState {
     }
 }
 
-/// Candidates for one editor token.
+/// Candidates for one editor token, without dynamic commands.
+pub fn candidates_for(token: &str, start: usize, cwd: &Path) -> Vec<CompletionCandidate> {
+    candidates_for_with(token, start, cwd, &[])
+}
+
+/// Candidates for one editor token plus dynamically discovered commands.
 ///
 /// `/` only completes at the beginning of a line and `@` only at the beginning
 /// of a whitespace-delimited token; a bracketed paste never calls this function.
-pub fn candidates_for(token: &str, start: usize, cwd: &Path) -> Vec<CompletionCandidate> {
+pub fn candidates_for_with(
+    token: &str,
+    start: usize,
+    cwd: &Path,
+    extras: &[DynamicCommand],
+) -> Vec<CompletionCandidate> {
     let candidates = if start == 0 && token.starts_with('/') {
-        commands::command_candidates(token)
+        commands::command_candidates_with(token, extras)
     } else if let Some(query) = token.strip_prefix('@') {
         path_candidates(cwd, query)
     } else {
@@ -233,6 +252,50 @@ mod tests {
         }
         let candidates = candidates_for("@", 0, dir.path());
         assert_eq!(candidates.len(), MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn dynamic_skill_commands_appear_only_when_registered() {
+        let mut editor = Editor::new();
+        editor.set_text("/skill:");
+        let extras = vec![DynamicCommand {
+            name: "skill:code-review".to_string(),
+            description: "Review the changes.".to_string(),
+        }];
+
+        let mut completion = CompletionState::new();
+        completion.set_extras(extras.clone());
+        completion.refresh(&editor, Path::new("/nowhere"));
+        assert_eq!(labels(completion.candidates()), ["/skill:code-review"]);
+        assert_eq!(completion.candidates()[0].text, "/skill:code-review ");
+        assert_eq!(
+            completion.candidates()[0].description,
+            "Review the changes."
+        );
+
+        // `enableSkillCommands: false` leaves the extras empty, so manual
+        // `/skill:` input has no completion.
+        let mut disabled = CompletionState::new();
+        disabled.refresh(&editor, Path::new("/nowhere"));
+        assert!(disabled.is_empty());
+        assert_eq!(
+            candidates_for_with("/skill:", 0, Path::new("/nowhere"), &[]),
+            []
+        );
+    }
+
+    #[test]
+    fn dynamic_candidates_are_capped_with_the_builtins() {
+        let extras = (0..8)
+            .map(|index| DynamicCommand {
+                name: format!("skill:s{index}"),
+                description: "skill".to_string(),
+            })
+            .collect::<Vec<_>>();
+
+        let candidates = candidates_for_with("/", 0, Path::new("/nowhere"), &extras);
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        assert_eq!(candidates[0].text, "/help ");
     }
 
     #[test]

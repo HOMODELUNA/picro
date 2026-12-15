@@ -65,6 +65,11 @@ pub struct PreparedBase {
     /// Project context files loaded for the system prompt, shown by the startup
     /// summary (spec section 11.7).
     pub context_files: Vec<PathBuf>,
+    /// Skills loaded for the system prompt and `/skill:<name>` commands.
+    pub skills: Vec<prompt::skills::Skill>,
+    /// `enableSkillCommands`: whether `/skill:<name>` commands appear in
+    /// completion. Manually typed skill commands work either way.
+    pub enable_skill_commands: bool,
     pub hide_thinking_block: bool,
     pub quiet_startup: QuietStartup,
 }
@@ -146,11 +151,21 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
     let tool_selection = tools::Selection::from_cli(cli, config.settings.default_tools.as_deref());
     let tool_set = ToolSet::from_selection(&tool_selection)?;
     let declarations = tool_set.declarations();
+    let cwd = prompt::current_dir()?;
+    let skills = prompt::skills::load(
+        &config.agent_dir,
+        &cwd,
+        &cli.skill,
+        &config.settings.skills,
+        !cli.no_skills,
+        diagnostics,
+    );
     let prompt_options = prompt::options_from_cli(
         cli,
         declarations.clone(),
         &config.agent_dir,
         cli.no_context_files,
+        skills.clone(),
         diagnostics,
     )?;
     let context_files = prompt_options
@@ -219,6 +234,7 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
 
     let hide_thinking_block = config.settings.hide_thinking_block;
     let quiet_startup = config.settings.quiet_startup;
+    let enable_skill_commands = config.settings.enable_skill_commands;
 
     Ok(PreparedBase {
         request,
@@ -232,6 +248,8 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         system_sections,
         session_dir,
         context_files,
+        skills,
+        enable_skill_commands,
         hide_thinking_block,
         quiet_startup,
     })

@@ -160,10 +160,15 @@ pub async fn run(
         base.session.id(),
         base.session.file(),
         &base.context_files,
+        base.skills.len(),
     );
     for line in startup::lines(&info, base.quiet_startup) {
         ui.push(LineKind::Startup, line);
     }
+    ui.completion.set_extras(commands::resource_candidates(
+        &base.skills,
+        base.enable_skill_commands,
+    ));
     if !initial_input.is_empty() {
         // Initial positional messages are preloaded into the editor instead of
         // being sent automatically, so the user can review them first.
@@ -224,55 +229,34 @@ pub async fn run(
 
                 match commands::classify(&text) {
                     Input::Prompt(prompt) => {
-                        ui.transcript.borrow_mut().push_user(&prompt);
-
-                        // The session and the provider request each receive the
-                        // user message exactly once.
-                        base.session.append_user(&prompt)?;
-                        base.request.messages.push(Message::User {
-                            content: prompt.clone(),
-                        });
-
-                        let outcome = run_turn(
+                        submit_prompt(
                             provider,
-                            &mut base.request,
-                            &base.tools,
-                            &base.context,
-                            &mut base.session,
+                            &mut base,
                             &mut ui,
                             &mut terminal,
                             &mut events,
                             &mut ticker,
                             &mut sigint,
+                            prompt,
                         )
                         .await?;
-
-                        match outcome {
-                            TurnOutcome::Completed(Ok(result)) => {
-                                if let Some(message) = result.error_message.as_deref() {
-                                    ui.push(LineKind::Error, format!("error: {message}"));
-                                } else if result.stop_reason == Some(StopReason::Length) {
-                                    ui.push(
-                                        LineKind::Error,
-                                        "error: response was truncated (stopReason: length)",
-                                    );
-                                } else if result.stop_reason == Some(StopReason::Aborted) {
-                                    ui.push(LineKind::Info, "aborted");
-                                }
-                            }
-                            TurnOutcome::Completed(Err(err)) => {
-                                ui.push(LineKind::Error, format!("error: {err}"));
-                            }
-                            TurnOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
-                            TurnOutcome::Sigint => {
-                                return Err(AppError::interrupted("SIGINT"));
-                            }
+                    }
+                    Input::Command(Command::Skill { name, args }) => {
+                        if let Some(prompt) =
+                            actions::expand_skill(&base, &ui, &name, args.as_deref())
+                        {
+                            submit_prompt(
+                                provider,
+                                &mut base,
+                                &mut ui,
+                                &mut terminal,
+                                &mut events,
+                                &mut ticker,
+                                &mut sigint,
+                                prompt,
+                            )
+                            .await?;
                         }
-
-                        ui.status.set_context(&base.request.messages);
-                        ui.status.set_usage(&base.session.usage());
-                        let line = ui.status.line();
-                        ui.push(LineKind::Info, line);
                     }
                     Input::Command(command) => {
                         if dispatch_command(command, &mut base, &mut ui, &mut pending) {
@@ -395,6 +379,71 @@ fn apply_pending(
     }
 }
 
+/// Append one user message to the transcript, session, and provider request,
+/// then run a turn. Skill command expansion reuses this path so the expanded
+/// text is a normal user message everywhere (spec section 9.7).
+#[allow(clippy::too_many_arguments)]
+async fn submit_prompt(
+    provider: &dyn Provider,
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    events: &mut EventStream,
+    ticker: &mut Interval,
+    sigint: &mut Sigint,
+    prompt: String,
+) -> Result<(), AppError> {
+    ui.transcript.borrow_mut().push_user(&prompt);
+
+    // The session and the provider request each receive the user message once.
+    base.session.append_user(&prompt)?;
+    base.request.messages.push(Message::User {
+        content: prompt.clone(),
+    });
+
+    let outcome = run_turn(
+        provider,
+        &mut base.request,
+        &base.tools,
+        &base.context,
+        &mut base.session,
+        ui,
+        terminal,
+        events,
+        ticker,
+        sigint,
+    )
+    .await?;
+
+    match outcome {
+        TurnOutcome::Completed(Ok(result)) => {
+            if let Some(message) = result.error_message.as_deref() {
+                ui.push(LineKind::Error, format!("error: {message}"));
+            } else if result.stop_reason == Some(StopReason::Length) {
+                ui.push(
+                    LineKind::Error,
+                    "error: response was truncated (stopReason: length)",
+                );
+            } else if result.stop_reason == Some(StopReason::Aborted) {
+                ui.push(LineKind::Info, "aborted");
+            }
+        }
+        TurnOutcome::Completed(Err(err)) => {
+            ui.push(LineKind::Error, format!("error: {err}"));
+        }
+        TurnOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
+        TurnOutcome::Sigint => {
+            return Err(AppError::interrupted("SIGINT"));
+        }
+    }
+
+    ui.status.set_context(&base.request.messages);
+    ui.status.set_usage(&base.session.usage());
+    let line = ui.status.line();
+    ui.push(LineKind::Info, line);
+    Ok(())
+}
+
 /// Execute one slash command. Returns `true` when the UI should exit.
 fn dispatch_command(
     command: Command,
@@ -449,6 +498,9 @@ fn dispatch_command(
             }
         }
         Command::Session => actions::session_info(base, ui),
+        // `/skill` messages are expanded and submitted by the event loop before
+        // static dispatch (they need to run an agent turn).
+        Command::Skill { .. } => {}
         Command::Quit => return true,
         Command::Unsupported(name) => {
             ui.push(LineKind::Error, format!("error: /{name} is not supported"))

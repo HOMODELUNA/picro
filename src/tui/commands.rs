@@ -9,6 +9,8 @@
 use std::fmt;
 
 use crate::model::{Model, ThinkingLevel};
+use crate::prompt::DynamicCommand;
+use crate::prompt::skills::Skill;
 
 /// One slash command that is implemented in this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,11 @@ pub enum Command {
     Resume,
     Name(Option<String>),
     Session,
+    /// `/skill:<name> [args]`: load a skill file as a user message.
+    Skill {
+        name: String,
+        args: Option<String>,
+    },
     Quit,
     Unsupported(String),
     Unknown(String),
@@ -118,6 +125,13 @@ fn parse_command(rest: &str) -> Command {
     };
     let argument = (!arguments.is_empty()).then(|| arguments.to_string());
 
+    if let Some(skill) = name.strip_prefix("skill:") {
+        return Command::Skill {
+            name: skill.to_string(),
+            args: argument,
+        };
+    }
+
     match name {
         "help" => Command::Help,
         "model" => Command::Model(argument),
@@ -134,16 +148,42 @@ fn parse_command(rest: &str) -> Command {
 
 /// Command completion candidates for a token starting with `/`.
 pub fn command_candidates(token: &str) -> Vec<CompletionCandidate> {
+    command_candidates_with(token, &[])
+}
+
+/// Built-in and dynamically discovered candidates for a `/` token.
+///
+/// Built-ins keep their order; [`DynamicCommand`] extras (skills now, prompt
+/// templates later) follow. The completion layer applies the five-row cap.
+pub fn command_candidates_with(token: &str, extras: &[DynamicCommand]) -> Vec<CompletionCandidate> {
     let prefix = token.strip_prefix('/').unwrap_or(token);
-    COMMANDS
+    let builtin = COMMANDS
         .iter()
         .filter(|command| command.name.starts_with(prefix))
         .map(|command| CompletionCandidate {
             // A trailing space lets the user type arguments immediately.
             text: format!("/{} ", command.name),
             description: command.description.to_string(),
-        })
-        .collect()
+        });
+    let dynamic = extras
+        .iter()
+        .filter(|command| command.name.starts_with(prefix))
+        .map(|command| CompletionCandidate {
+            text: format!("/{} ", command.name),
+            description: command.description.clone(),
+        });
+    builtin.chain(dynamic).collect()
+}
+
+/// Dynamic command candidates for the current run.
+///
+/// `enableSkillCommands: false` hides skills from completion but does not
+/// disable `/skill:<name>` typed by hand. Prompt templates will be added here.
+pub fn resource_candidates(skills: &[Skill], enable_skill_commands: bool) -> Vec<DynamicCommand> {
+    if !enable_skill_commands {
+        return Vec::new();
+    }
+    crate::prompt::skills::command_candidates(skills)
 }
 
 /// One completion overlay candidate.
@@ -243,6 +283,7 @@ pub fn help_lines() -> Vec<String> {
         lines.push(format!("  /{:<10} {}", command.name, command.description));
     }
     lines.push(format!("  /{:<10} not supported", UNSUPPORTED.join(", /")));
+    lines.push("  /skill:<name> [args]  load a skill's SKILL.md as a user message".to_string());
     lines.push("shortcuts:".to_string());
     lines.push(
         "  Enter send · Ctrl+J newline · Tab complete · Esc abort · Ctrl+C exit · Ctrl+D exit"
@@ -331,6 +372,29 @@ mod tests {
     }
 
     #[test]
+    fn skill_commands_are_parsed_with_optional_arguments() {
+        assert_eq!(
+            classify("/skill:code-review"),
+            Input::Command(Command::Skill {
+                name: "code-review".to_string(),
+                args: None
+            })
+        );
+        assert_eq!(
+            classify("/skill:code-review since main"),
+            Input::Command(Command::Skill {
+                name: "code-review".to_string(),
+                args: Some("since main".to_string())
+            })
+        );
+        // A bare `/skill` is not a skill command.
+        assert_eq!(
+            classify("/skill"),
+            Input::Command(Command::Unknown("skill".to_string()))
+        );
+    }
+
+    #[test]
     fn unsupported_and_unknown_commands_are_classified() {
         for name in ["tree", "fork", "clone", "share", "export", "copy", "debug"] {
             assert_eq!(
@@ -367,6 +431,11 @@ mod tests {
     }
 
     #[test]
+    fn help_mentions_skill_commands() {
+        assert!(help_lines().join("\n").contains("/skill:<name>"));
+    }
+
+    #[test]
     fn help_lists_every_implemented_command_and_the_shortcuts() {
         let text = help_lines().join("\n");
         for command in COMMANDS {
@@ -383,6 +452,36 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_commands_follow_builtins_and_are_prefix_filtered() {
+        let extras = vec![
+            DynamicCommand {
+                name: "skill:code-review".to_string(),
+                description: "Review the changes.".to_string(),
+            },
+            DynamicCommand {
+                name: "skill:deploy".to_string(),
+                description: "Deploy the app.".to_string(),
+            },
+        ];
+
+        let candidates = command_candidates_with("/skill:", &extras);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.text.as_str())
+                .collect::<Vec<_>>(),
+            ["/skill:code-review ", "/skill:deploy "]
+        );
+        assert_eq!(candidates[0].description, "Review the changes.");
+
+        // Built-ins come first and keep their order.
+        let candidates = command_candidates_with("/", &extras);
+        assert_eq!(candidates[0].text, "/help ");
+        assert!(candidates.iter().any(|c| c.text == "/skill:deploy "));
+        assert!(command_candidates_with("/zz", &extras).is_empty());
+    }
+
+    #[test]
     fn command_completion_filters_and_adds_an_argument_space() {
         let candidates = command_candidates("/mo");
         assert_eq!(candidates.len(), 1);
@@ -392,6 +491,27 @@ mod tests {
 
         assert!(command_candidates("/").len() >= COMMANDS.len());
         assert!(command_candidates("/zz").is_empty());
+    }
+
+    #[test]
+    fn skill_candidates_respect_enable_skill_commands() {
+        let skills = vec![Skill {
+            name: "code-review".to_string(),
+            description: "Review the changes.".to_string(),
+            location: std::path::PathBuf::from("/skills/code-review/SKILL.md"),
+            disable_model_invocation: true,
+        }];
+
+        let candidates = resource_candidates(&skills, true);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].name, "skill:code-review");
+
+        // Disabled only removes completion; `/skill:` typing still parses.
+        assert!(resource_candidates(&skills, false).is_empty());
+        assert!(matches!(
+            classify("/skill:code-review"),
+            Input::Command(Command::Skill { .. })
+        ));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::config::Diagnostics;
 use crate::config::auth;
 use crate::model::{Model, ThinkingLevel, thinking};
 use crate::modes::setup::PreparedBase;
+use crate::prompt::skills;
 use crate::provider::Message;
 use crate::session::{self, Session, SessionSummary};
 
@@ -166,6 +167,46 @@ pub fn cycle_thinking(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), S
     }
 
     set_thinking(base, ui, current)
+}
+
+/// Resolve `/skill:<name> [args]` into the user message text.
+///
+/// Returns `None` after reporting an error when the skill is unknown or its
+/// file cannot be read, so nothing reaches the model. Skill scripts are never
+/// executed; only the file text is returned.
+pub fn expand_skill(
+    base: &PreparedBase,
+    ui: &UiState,
+    name: &str,
+    args: Option<&str>,
+) -> Option<String> {
+    let Some(skill) = base.skills.iter().find(|skill| skill.name == name) else {
+        let available = skill_names(&base.skills);
+        ui.push(
+            LineKind::Error,
+            format!("error: unknown skill '{name}'; available skills: {available}"),
+        );
+        return None;
+    };
+
+    match skills::expand(skill, args.unwrap_or("")) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            ui.push(LineKind::Error, format!("error: {err}"));
+            None
+        }
+    }
+}
+
+fn skill_names(skills: &[skills::Skill]) -> String {
+    if skills.is_empty() {
+        return "(none)".to_string();
+    }
+    skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Append a finished `!command` to the session and the next provider request.
@@ -463,6 +504,8 @@ mod tests {
             system_sections: vec![("preamble".to_string(), "sys".to_string())],
             session_dir,
             context_files: Vec::new(),
+            skills: Vec::new(),
+            enable_skill_commands: true,
             hide_thinking_block: false,
             quiet_startup: crate::config::settings::QuietStartup::False,
         };
@@ -685,6 +728,50 @@ mod tests {
         );
         assert_eq!(base.context.session_id.as_deref(), Some("resume-me"));
         assert!(texts(&ui).join("\n").contains("resumed session: resume-me"));
+    }
+
+    fn skill(name: &str, location: std::path::PathBuf) -> skills::Skill {
+        skills::Skill {
+            name: name.to_string(),
+            description: "A test skill.".to_string(),
+            location,
+            disable_model_invocation: false,
+        }
+    }
+
+    #[test]
+    fn skill_commands_expand_to_file_text_and_report_errors() {
+        let models = vec![model("alpha", "one", true)];
+        let (_root, mut base) = fixture(models.clone(), false);
+        let ui = ui(&models[0]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(&path, "Do the thing.\n").unwrap();
+        base.skills.push(skill("test-skill", path.clone()));
+
+        assert_eq!(
+            expand_skill(&base, &ui, "test-skill", None).unwrap(),
+            "Do the thing."
+        );
+        assert_eq!(
+            expand_skill(&base, &ui, "test-skill", Some("with args")).unwrap(),
+            "Do the thing.\n\nwith args"
+        );
+
+        // Nothing reaches the model when the skill is unknown or unreadable.
+        let before = ui.transcript.borrow().lines().len();
+        assert!(expand_skill(&base, &ui, "missing-skill", None).is_none());
+        assert!(
+            texts(&ui)
+                .join("\n")
+                .contains("unknown skill 'missing-skill'")
+        );
+        assert!(ui.transcript.borrow().lines().len() > before);
+
+        base.skills
+            .push(skill("broken", dir.path().join("does-not-exist/SKILL.md")));
+        assert!(expand_skill(&base, &ui, "broken", None).is_none());
+        assert!(texts(&ui).join("\n").contains("cannot read skill file"));
     }
 
     #[test]

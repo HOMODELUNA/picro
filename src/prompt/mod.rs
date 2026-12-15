@@ -1,12 +1,13 @@
 //! System prompt construction (spec section 9).
 //!
-//! [`build`] renders the ordered sections described by the prompt spec. This
-//! ticket emits `preamble`, `tools`, `rules`, `docs`, `addendum`,
-//! `project_context`, and `cwd`; skills and the model section arrive with later
-//! tickets. Empty sections are omitted.
+//! [`build`] renders the ordered sections described by the prompt spec:
+//! `preamble`, `tools`, `rules`, `docs`, `addendum`, `project_context`,
+//! `skills`, and `cwd`. The model section arrives with a later ticket. Empty
+//! sections are omitted.
 
 pub mod context_files;
 pub mod docs;
+pub mod skills;
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,18 @@ pub const DEFAULT_PREAMBLE: &str = "You are a coding assistant running inside pi
 
 /// Trailing line of the `<tools>` section, with or without declarations.
 pub const TOOLS_FOOTER: &str = "Additional tools may be available.";
+
+/// A dynamically discovered slash command, offered by command completion.
+///
+/// Skills provide `skill:<name>` entries today; prompt templates will add more
+/// without changing the completion seam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicCommand {
+    /// Command name without the leading `/`.
+    pub name: String,
+    /// One-line description shown next to the candidate.
+    pub description: String,
+}
 
 /// The two rules that always close `<rules>`.
 pub const FIXED_RULES: [&str; 2] = [
@@ -42,6 +55,8 @@ pub struct SystemPromptOptions {
     pub docs: docs::DocsPaths,
     /// Loaded project context files, in injection order.
     pub project_context: Vec<context_files::ContextFile>,
+    /// Loaded skills, in discovery order (spec section 9.7).
+    pub skills: Vec<skills::Skill>,
 }
 
 /// Build the system prompt from CLI prompt flags and the selected tools.
@@ -49,12 +64,14 @@ pub struct SystemPromptOptions {
 /// Values of `--system-prompt`/`--append-system-prompt` are read as files when
 /// the path exists and used literally otherwise. `tools` are the declarations in
 /// selection order, so `<tools>` and `<rules>` describe only what the model can
-/// actually call.
+/// actually call. `skills` are already loaded by the caller, which owns the
+/// `--no-skills` and `settings.skills` decisions.
 pub fn options_from_cli(
     cli: &Cli,
     tools: Vec<ToolDeclaration>,
     agent_dir: &Path,
     no_context_files: bool,
+    skills: Vec<skills::Skill>,
     diagnostics: &mut Diagnostics,
 ) -> Result<SystemPromptOptions, AppError> {
     let preamble = cli
@@ -67,9 +84,7 @@ pub fn options_from_cli(
         .iter()
         .map(|value| resolve_text_or_file(value))
         .collect::<Result<Vec<_>, _>>()?;
-    let cwd = std::env::current_dir().map_err(|err| {
-        AppError::runtime(format!("cannot determine the current directory: {err}"))
-    })?;
+    let cwd = current_dir()?;
 
     let project_context = if no_context_files {
         Vec::new()
@@ -84,7 +99,14 @@ pub fn options_from_cli(
         cwd,
         docs: docs::resolve(),
         project_context,
+        skills,
     })
+}
+
+/// The process working directory, as an absolute path.
+pub fn current_dir() -> Result<PathBuf, AppError> {
+    std::env::current_dir()
+        .map_err(|err| AppError::runtime(format!("cannot determine the current directory: {err}")))
 }
 
 /// Resolve a `<text|path>` argument: files win over literals.
@@ -120,7 +142,7 @@ pub fn sections(options: &SystemPromptOptions) -> Vec<(String, String)> {
 }
 
 /// Sections in prompt order: preamble, tools, rules, docs, addendum,
-/// project_context, cwd.
+/// project_context, skills, cwd.
 fn ordered_sections(options: &SystemPromptOptions) -> Vec<(&'static str, String)> {
     let mut sections: Vec<(&'static str, String)> = Vec::new();
 
@@ -152,6 +174,11 @@ fn ordered_sections(options: &SystemPromptOptions) -> Vec<(&'static str, String)
                 &context_files::render(&options.project_context),
             ),
         ));
+    }
+
+    let skills = skills::render(&options.skills);
+    if !skills.is_empty() {
+        sections.push(("skills", tagged("skills", &skills)));
     }
 
     let cwd = options.cwd.display().to_string();
@@ -233,6 +260,7 @@ mod tests {
             cwd: PathBuf::from("/work"),
             docs: docs::DocsPaths::new("/opt/picro/docs"),
             project_context: Vec::new(),
+            skills: Vec::new(),
         }
     }
 
@@ -334,6 +362,109 @@ mod tests {
              </project_context>\n\
              <cwd>/work</cwd>"
         ));
+    }
+
+    fn demo_skill(name: &str, description: &str) -> skills::Skill {
+        skills::Skill {
+            name: name.to_string(),
+            description: description.to_string(),
+            location: PathBuf::from(format!("/skills/{name}/SKILL.md")),
+            disable_model_invocation: false,
+        }
+    }
+
+    #[test]
+    fn skills_sit_between_project_context_and_cwd() {
+        let options = SystemPromptOptions {
+            project_context: vec![context_files::ContextFile {
+                path: PathBuf::from("/work/AGENTS.md"),
+                content: "Root.\n".to_string(),
+            }],
+            skills: vec![demo_skill("alpha", "First skill.")],
+            ..options()
+        };
+
+        let keys = sections(&options)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "preamble",
+                "tools",
+                "rules",
+                "docs",
+                "project_context",
+                "skills",
+                "cwd"
+            ]
+        );
+        assert!(build(&options).contains("</project_context>\n<skills>"));
+        assert!(build(&options).contains("</skills>\n<cwd>"));
+    }
+
+    #[test]
+    fn skills_are_loaded_from_a_temporary_agent_and_project_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(agent.join("skills/agent-skill")).unwrap();
+        std::fs::create_dir_all(project.join(".pi/skills/project-skill")).unwrap();
+        std::fs::write(
+            agent.join("skills/agent-skill/SKILL.md"),
+            "---\nname: agent-skill\ndescription: From the agent dir.\n---\n\nBody.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".pi/skills/project-skill/SKILL.md"),
+            "---\nname: project-skill\ndescription: From the project.\n---\n\nBody.\n",
+        )
+        .unwrap();
+
+        let mut diagnostics = Diagnostics::new();
+        let skills =
+            skills::load_with_home(&agent, &project, None, &[], &[], true, &mut diagnostics);
+        assert_eq!(skills.len(), 2);
+
+        let cli = Cli::try_parse_normalized_from(["picro", "hi"]).unwrap();
+        let options =
+            options_from_cli(&cli, Vec::new(), &agent, true, skills, &mut diagnostics).unwrap();
+        let prompt = build(&options);
+        let location = std::fs::canonicalize(agent.join("skills/agent-skill/SKILL.md")).unwrap();
+
+        let location2 =
+            std::fs::canonicalize(project.join(".pi/skills/project-skill/SKILL.md")).unwrap();
+        let expected = format!(
+            "<skills>\n\
+             The following skills provide specialized instructions for specific tasks.\n\
+             Use the read tool to load a skill's file when the task matches its description.\n\
+             Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\
+             \n\
+             <available_skills>\n\
+             \x20 <skill>\n\
+             \x20   <name>agent-skill</name>\n\
+             \x20   <description>From the agent dir.</description>\n\
+             \x20   <location>{}</location>\n\
+             \x20 </skill>\n\
+             \x20 <skill>\n\
+             \x20   <name>project-skill</name>\n\
+             \x20   <description>From the project.</description>\n\
+             \x20   <location>{}</location>\n\
+             \x20 </skill>\n\
+             </available_skills>\n\
+             </skills>",
+            location.display(),
+            location2.display()
+        );
+        assert!(prompt.contains(&expected));
+        assert!(prompt.contains("</skills>\n<cwd>"));
+    }
+
+    #[test]
+    fn an_empty_skill_list_omits_the_section() {
+        assert!(!build(&options()).contains("<skills>"));
+        assert!(!build(&options()).contains("<available_skills>"));
     }
 
     #[test]
@@ -505,8 +636,15 @@ mod tests {
 
         let agent = tempfile::tempdir().unwrap();
         let mut diagnostics = Diagnostics::new();
-        let options =
-            options_from_cli(&cli, Vec::new(), agent.path(), true, &mut diagnostics).unwrap();
+        let options = options_from_cli(
+            &cli,
+            Vec::new(),
+            agent.path(),
+            true,
+            Vec::new(),
+            &mut diagnostics,
+        )
+        .unwrap();
         assert_eq!(options.preamble.as_deref(), Some("Read from a file."));
         assert_eq!(options.addendum, ["Extra.", "More."]);
         assert!(options.project_context.is_empty());
@@ -528,6 +666,7 @@ mod tests {
             Vec::new(),
             agent.path(),
             cli.no_context_files,
+            Vec::new(),
             &mut diagnostics,
         )
         .unwrap();
@@ -549,6 +688,7 @@ mod tests {
             Vec::new(),
             agent.path(),
             cli.no_context_files,
+            Vec::new(),
             &mut diagnostics,
         )
         .unwrap();

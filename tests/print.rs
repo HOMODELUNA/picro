@@ -127,6 +127,9 @@ fn cli_args(agent: &Path, extra: &[&str], no_context_files: bool, no_session: bo
         // Existing tests care about prompts, tools, and output, not the file.
         args.push("--no-session".to_string());
     }
+    // Keep the suite from picking up the user's real `~/.agents/skills`. The
+    // skills test below builds its own CLI.
+    args.push("--no-skills".to_string());
     args.extend(extra.iter().map(|value| value.to_string()));
     Cli::try_parse_normalized_from(args).expect("arguments should parse")
 }
@@ -685,6 +688,50 @@ fn agent_context_reaches_the_system_prompt() {
         .expect("project_context should follow docs");
     assert!(system[section..].contains(&block));
     assert!(system.contains("</project_context>\n<cwd>"));
+}
+
+/// CLI that loads skills, for the skills test only.
+fn cli_with_skills(agent: &Path, extra: &[&str]) -> Cli {
+    let mut args = vec![
+        "picro".to_string(),
+        "--agent-dir".to_string(),
+        agent.display().to_string(),
+        "--model".to_string(),
+        "faux-1".to_string(),
+        "--no-context-files".to_string(),
+        "--no-session".to_string(),
+    ];
+    args.extend(extra.iter().map(|value| value.to_string()));
+    Cli::try_parse_normalized_from(args).expect("arguments should parse")
+}
+
+#[test]
+fn skills_reach_the_system_prompt_and_no_skills_disables_them() {
+    let agent = agent_dir();
+    let skill = agent.path().join("skills/alpha/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: alpha\ndescription: Alpha skill.\n---\n\nDo alpha things.\n",
+    )
+    .unwrap();
+
+    let with_skills = cli_with_skills(agent.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+    let (result, _) = run(&with_skills, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let system = system_message(&provider.requests()[0]);
+    assert!(system.contains("<skills>\nThe following skills provide specialized instructions"));
+    assert!(system.contains("<name>alpha</name>"));
+    assert!(system.contains("<description>Alpha skill.</description>"));
+    assert!(system.contains("</skills>\n<cwd>"));
+
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![text_end("ok"), done(StopReason::Stop)]);
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert!(!system_message(&provider.requests()[0]).contains("<skills>"));
 }
 
 #[test]

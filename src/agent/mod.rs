@@ -216,7 +216,12 @@ pub async fn run(
         let outputs = tools.execute(context, &result.tool_calls).await;
         for (call, output) in result.tool_calls.iter().zip(outputs) {
             if let Some(session) = session.as_deref_mut() {
-                session.append_tool_result(call, &output.content, output.is_error)?;
+                session.append_tool_result(
+                    call,
+                    &output.content,
+                    output.is_error,
+                    output.details.clone(),
+                )?;
             }
             messages.push(Message::ToolResult {
                 tool_call_id: call.id.clone(),

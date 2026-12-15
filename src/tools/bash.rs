@@ -195,10 +195,20 @@ async fn run(context: &ToolContext, arguments: BashArguments) -> ToolOutput {
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return ToolOutput::error(format!("Failed to start {}: {err}", shell.display()));
+    // A just-written executable can briefly report ETXTBSY on some
+    // filesystems while its last writer is closing. Retry that transient case
+    // instead of failing the tool.
+    let mut attempts = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.raw_os_error() == Some(26) && attempts < 3 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => {
+                return ToolOutput::error(format!("Failed to start {}: {err}", shell.display()));
+            }
         }
     };
 

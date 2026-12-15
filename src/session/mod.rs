@@ -647,12 +647,14 @@ impl Session {
         call: &ToolCall,
         content: &str,
         is_error: bool,
+        details: Option<Value>,
     ) -> Result<String, AppError> {
         self.append_message(SessionMessage::tool_result(
             call.id.clone(),
             call.name.clone(),
             content,
             is_error,
+            details,
             now_ms(),
         ))
     }
@@ -866,10 +868,6 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
                         _ => None,
                     })
                     .collect::<String>();
-                let thinking = content.iter().any(|block| match block {
-                    ContentBlock::Thinking { thinking, .. } => !thinking.trim().is_empty(),
-                    _ => false,
-                });
                 let tool_calls = content
                     .iter()
                     .filter_map(|block| match block {
@@ -887,8 +885,10 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
                     .collect::<Vec<_>>();
 
                 // A provider error or abort before the first token leaves an
-                // assistant message that cannot be sent back.
-                if text.is_empty() && !thinking && tool_calls.is_empty() {
+                // assistant message that cannot be sent back. Thinking-only
+                // messages are also unusable because the provider message type
+                // does not carry thinking back.
+                if text.is_empty() && tool_calls.is_empty() {
                     diagnostics.warn_once("ignoring an empty assistant session message");
                     continue;
                 }

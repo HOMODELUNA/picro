@@ -380,6 +380,7 @@ impl SessionMessage {
         tool_name: impl Into<String>,
         content: impl Into<String>,
         is_error: bool,
+        details: Option<Value>,
         timestamp: i64,
     ) -> Self {
         Self::ToolResult {
@@ -387,7 +388,7 @@ impl SessionMessage {
             tool_name: tool_name.into(),
             content: vec![ContentBlock::text(content)],
             is_error,
-            details: None,
+            details,
             timestamp,
         }
     }

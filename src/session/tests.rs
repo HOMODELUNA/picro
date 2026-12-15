@@ -165,7 +165,14 @@ fn message_entries_match_the_pi_shapes() {
             error_message: None,
         })
         .unwrap();
-    session.append_tool_result(&call, "boom", true).unwrap();
+    session
+        .append_tool_result(
+            &call,
+            "boom",
+            true,
+            Some(json!({ "diff": "-old\n+new", "firstChangedLine": 1 })),
+        )
+        .unwrap();
     session.append_model_change("faux", "faux-2").unwrap();
     session.append_thinking_level_change("low").unwrap();
     session
@@ -535,7 +542,9 @@ fn history_is_restored_from_the_linear_parent_chain() {
         error_message: None,
     };
     session.append_assistant(&record).unwrap();
-    session.append_tool_result(&call, "ok", false).unwrap();
+    session
+        .append_tool_result(&call, "ok", false, None)
+        .unwrap();
     session.append_user("thanks").unwrap();
     drop(session);
 
@@ -650,7 +659,9 @@ fn missing_tool_results_are_synthesized_before_the_next_message() {
         })
         .unwrap();
     // Only the first call finished before the process was interrupted.
-    session.append_tool_result(&first, "a done", false).unwrap();
+    session
+        .append_tool_result(&first, "a done", false, None)
+        .unwrap();
     session.append_user("continue").unwrap();
     drop(session);
 
@@ -1071,5 +1082,36 @@ fn session_file_paths_are_absolute_even_with_relative_directories() {
         file,
         cwd.join("sessions")
             .join(file.file_name().expect("file name"))
+    );
+}
+
+#[test]
+fn tool_result_details_are_persisted_for_the_ui() {
+    let root = temp();
+    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let file = session.file().unwrap().to_path_buf();
+    let call = ToolCall {
+        id: "call-details".to_string(),
+        name: "edit".to_string(),
+        arguments: json!({ "path": "a.txt", "edits": [] }),
+    };
+    session
+        .append_tool_result(
+            &call,
+            "Successfully replaced 1 block(s) in a.txt.",
+            false,
+            Some(json!({ "patch": "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b", "firstChangedLine": 1 })),
+        )
+        .unwrap();
+    drop(session);
+
+    let lines = read_lines(&file);
+    assert_eq!(lines[1]["message"]["role"], "toolResult");
+    assert_eq!(lines[1]["message"]["details"]["firstChangedLine"], 1);
+    assert!(
+        lines[1]["message"]["details"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("@@")
     );
 }

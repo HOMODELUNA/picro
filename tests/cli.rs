@@ -279,15 +279,36 @@ fn print_mode_without_a_prompt_is_an_argument_error() {
 }
 
 #[test]
-fn print_mode_rejects_file_arguments_until_they_are_implemented() {
+fn print_mode_reports_missing_file_arguments_with_exit_one() {
     let agent = tempfile::tempdir().expect("temp dir");
+    let missing = agent.path().join("notes.txt");
     picro()
         .env("PI_CODING_AGENT_DIR", agent.path())
-        .args(["-p", "@notes.txt", "hi"])
+        .args(["-p", &format!("@{}", missing.display()), "hi"])
         .assert()
         .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("picro: argument: file not found"))
+        .stderr(predicate::str::contains(missing.display().to_string()));
+}
+
+#[test]
+fn print_mode_rejects_image_file_arguments_with_the_spec_message() {
+    let agent = tempfile::tempdir().expect("temp dir");
+    let image = agent.path().join("image.png");
+    std::fs::write(
+        &image,
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13],
+    )
+    .expect("write image");
+    picro()
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .args(["-p", &format!("@{}", image.display()), "hi"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains(
-            "picro: runtime: @file arguments are not implemented yet",
+            "picro: image input is not supported",
         ));
 }
 

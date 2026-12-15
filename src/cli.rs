@@ -720,6 +720,14 @@ mod tests {
     }
 
     #[test]
+    fn double_dash_keeps_leading_dash_messages_and_files() {
+        let cli = parse(&["-p", "--", "-hello", "@notes.txt"]);
+        assert!(cli.print);
+        assert_eq!(cli.message_args().collect::<Vec<_>>(), ["-hello"]);
+        assert_eq!(cli.file_args().collect::<Vec<_>>(), ["notes.txt"]);
+    }
+
+    #[test]
     fn separates_file_and_message_positionals() {
         let cli = parse(&["@one.txt", "hello", "@two.txt"]);
         assert_eq!(cli.file_args().collect::<Vec<_>>(), ["one.txt", "two.txt"]);

@@ -765,20 +765,140 @@ fn a_missing_prompt_is_an_argument_error() {
 }
 
 #[test]
-fn file_arguments_are_not_implemented_yet() {
+fn file_arguments_become_text_blocks_in_the_first_message() {
     let agent = agent_dir();
-    let cli = cli(agent.path(), &["@notes.txt", "hi"]);
+    let files = tempfile::tempdir().expect("file dir");
+    let notes = files.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+
+    let arg = format!("@{}", notes.display());
+    let cli = cli(agent.path(), &[&arg, "hi"]);
+    let provider = FauxProvider::new(vec![done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let request = &provider.requests()[0];
+    assert_eq!(
+        user_messages(request),
+        [format!(
+            "<file name=\"{}\">\nhello\n</file>\nhi",
+            notes.display()
+        )]
+    );
+}
+
+#[test]
+fn stdin_file_blocks_and_the_first_positional_keep_the_spec_order() {
+    let agent = agent_dir();
+    let files = tempfile::tempdir().expect("file dir");
+    let notes = files.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+
+    let arg = format!("@{}", notes.display());
+    let cli = cli(agent.path(), &[&arg, "first", "second"]);
+    let provider = FauxProvider::new(vec![done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, Some("piped\n"), &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    assert_eq!(
+        user_messages(&provider.requests()[0]),
+        [
+            format!(
+                "piped\n<file name=\"{}\">\nhello\n</file>\nfirst",
+                notes.display()
+            ),
+            "second".to_string()
+        ]
+    );
+}
+
+#[test]
+fn empty_file_arguments_are_skipped() {
+    let agent = agent_dir();
+    let files = tempfile::tempdir().expect("file dir");
+    let empty = files.path().join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+
+    let arg = format!("@{}", empty.display());
+    let cli = cli(agent.path(), &[&arg, "hi"]);
+    let provider = FauxProvider::new(vec![done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(user_messages(&provider.requests()[0]), ["hi"]);
+}
+
+#[test]
+fn a_missing_file_argument_fails_before_the_run() {
+    let agent = agent_dir();
+    let files = tempfile::tempdir().expect("file dir");
+    let missing = files.path().join("missing.txt");
+
+    let arg = format!("@{}", missing.display());
+    let cli = cli(agent.path(), &[&arg, "hi"]);
     let provider = FauxProvider::new(vec![done(StopReason::Stop)]);
 
     let (result, stdout) = run(&cli, None, &provider);
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 1);
-    assert!(
-        err.to_string()
-            .contains("@file arguments are not implemented")
-    );
+    assert!(err.to_string().contains("file not found"));
+    assert!(err.to_string().contains(&missing.display().to_string()));
     assert_eq!(stdout, "");
     assert!(provider.requests().is_empty());
+}
+
+#[test]
+fn image_file_arguments_are_rejected_with_the_spec_message() {
+    let agent = agent_dir();
+    let files = tempfile::tempdir().expect("file dir");
+    let image = files.path().join("image.png");
+    std::fs::write(
+        &image,
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13],
+    )
+    .unwrap();
+
+    let arg = format!("@{}", image.display());
+    let cli = cli(agent.path(), &[&arg, "hi"]);
+    let provider = FauxProvider::new(vec![done(StopReason::Stop)]);
+
+    let (result, stdout) = run(&cli, None, &provider);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(err.to_string(), "picro: image input is not supported");
+    assert_eq!(stdout, "");
+    assert!(provider.requests().is_empty());
+}
+
+#[test]
+fn double_dash_allows_a_message_that_starts_with_a_dash() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["--", "-hello"]);
+    let provider = FauxProvider::new(vec![done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(user_messages(&provider.requests()[0]), ["-hello"]);
+}
+
+#[test]
+fn at_arguments_are_not_sent_as_message_text() {
+    let agent = agent_dir();
+    let files = tempfile::tempdir().expect("file dir");
+    let notes = files.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+
+    let arg = format!("@{}", notes.display());
+    let cli = cli(agent.path(), &[&arg, "hi"]);
+    let provider = FauxProvider::new(vec![done(StopReason::Stop)]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    let messages = user_messages(&provider.requests()[0]);
+    assert_eq!(messages.len(), 1);
+    assert!(!messages[0].contains(&format!("@{}", notes.display())));
 }
 
 // ---------------------------------------------------------------------------

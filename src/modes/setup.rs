@@ -21,6 +21,8 @@ use crate::provider::{ChatRequest, Message};
 use crate::session;
 use crate::tools::{self, ShellSettings, ToolContext, ToolSet};
 
+use super::files;
+
 /// One user message of this run, with the timestamp recorded in the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserMessage {
@@ -104,13 +106,11 @@ pub fn prepare(
     trust_context: trust::TrustContext,
     diagnostics: &mut Diagnostics,
 ) -> Result<Prepared, AppError> {
-    if cli.file_args().next().is_some() {
-        return Err(AppError::runtime("@file arguments are not implemented yet"));
-    }
-
-    // Collect messages before loading configuration so a missing prompt is
-    // reported as an argument error even when the configuration is broken.
-    let messages = collect_messages(stdin.as_deref(), &cli.positionals)?;
+    // Resolve `@file` arguments before loading configuration so a missing or
+    // unreadable file is reported as an argument error (spec section 4.7).
+    let file_text = files::process_cli(cli)?;
+    let positionals = cli.message_args().map(str::to_string).collect::<Vec<_>>();
+    let messages = collect_messages(stdin.as_deref(), &file_text, &positionals)?;
 
     let mut base = prepare_base(cli, trust_context, diagnostics)?;
     // Prompt templates expand in print/JSON mode too, so a `/<name> args`
@@ -348,23 +348,38 @@ pub fn conversation_messages(system_prompt: &str, mut history: Vec<Message>) -> 
     }
 }
 
-/// Merge piped stdin, the first positional, and the remaining positionals per
-/// spec section 4.7.
+/// Merge piped stdin, `@file` blocks, the first positional, and the remaining
+/// positionals per spec section 4.7.
 ///
 /// Piped stdin is used verbatim, including trailing whitespace, because the spec
-/// sends "all of stdin". Whitespace-only stdin counts as no stdin. The first
-/// user message is stdin followed directly by the first positional, with no
-/// inserted separator, and every later positional becomes its own user message.
-pub fn collect_messages(stdin: Option<&str>, messages: &[String]) -> Result<Vec<String>, AppError> {
+/// sends "all of stdin". Whitespace-only stdin counts as no stdin. Empty file
+/// text is ignored. The first user message is stdin followed directly by the
+/// file blocks and then the first positional, with no inserted separator; every
+/// later positional becomes its own user message.
+pub fn collect_messages(
+    stdin: Option<&str>,
+    file_text: &str,
+    messages: &[String],
+) -> Result<Vec<String>, AppError> {
     let stdin = stdin.filter(|text| !text.trim().is_empty());
+    let file_text = (!file_text.is_empty()).then_some(file_text);
+
+    let mut first = String::new();
+    if let Some(stdin) = stdin {
+        first.push_str(stdin);
+    }
+    if let Some(file_text) = file_text {
+        first.push_str(file_text);
+    }
+
+    let mut rest = messages.iter();
+    if let Some(message) = rest.next() {
+        first.push_str(message);
+    }
 
     let mut result = Vec::new();
-    let mut rest = messages.iter();
-    match (stdin, rest.next()) {
-        (Some(stdin), Some(first)) => result.push(format!("{stdin}{first}")),
-        (Some(stdin), None) => result.push(stdin.to_string()),
-        (None, Some(first)) => result.push(first.clone()),
-        (None, None) => {}
+    if !first.is_empty() {
+        result.push(first);
     }
     result.extend(rest.cloned());
 
@@ -385,7 +400,7 @@ mod tests {
     fn stdin_comes_before_the_first_message() {
         let messages = vec!["first".to_string(), "second".to_string()];
         assert_eq!(
-            collect_messages(Some("piped\n"), &messages).unwrap(),
+            collect_messages(Some("piped\n"), "", &messages).unwrap(),
             ["piped\nfirst", "second"]
         );
     }
@@ -394,8 +409,44 @@ mod tests {
     fn stdin_without_trailing_newline_is_concatenated_directly() {
         let messages = vec!["first".to_string()];
         assert_eq!(
-            collect_messages(Some("piped"), &messages).unwrap(),
+            collect_messages(Some("piped"), "", &messages).unwrap(),
             ["pipedfirst"]
+        );
+    }
+
+    #[test]
+    fn file_blocks_follow_stdin_and_precede_the_first_message() {
+        let messages = vec!["first".to_string(), "second".to_string()];
+        let files = "<file name=\"/w/a.txt\">\nA\n</file>\n";
+
+        assert_eq!(
+            collect_messages(Some("piped\n"), files, &messages).unwrap(),
+            [
+                "piped\n<file name=\"/w/a.txt\">\nA\n</file>\nfirst".to_string(),
+                "second".to_string()
+            ]
+        );
+        assert_eq!(
+            collect_messages(None, files, &messages).unwrap(),
+            [
+                "<file name=\"/w/a.txt\">\nA\n</file>\nfirst".to_string(),
+                "second".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn file_text_alone_is_the_first_message() {
+        let files = "<file name=\"/w/a.txt\">\nA\n</file>\n";
+        assert_eq!(
+            collect_messages(None, files, &[]).unwrap(),
+            [files.to_string()]
+        );
+        // Empty file text is exactly like having no file arguments, keeping the
+        // existing prompt with stdin and positionals unchanged.
+        assert_eq!(
+            collect_messages(None, "", &["hi".to_string()]).unwrap(),
+            ["hi"]
         );
     }
 
@@ -403,7 +454,7 @@ mod tests {
     fn later_positionals_become_their_own_messages() {
         let messages = vec!["one".to_string(), "two".to_string(), "three".to_string()];
         assert_eq!(
-            collect_messages(None, &messages).unwrap(),
+            collect_messages(None, "", &messages).unwrap(),
             ["one", "two", "three"]
         );
     }
@@ -411,17 +462,17 @@ mod tests {
     #[test]
     fn stdin_alone_is_one_message() {
         assert_eq!(
-            collect_messages(Some("  piped  \n"), &[]).unwrap(),
+            collect_messages(Some("  piped  \n"), "", &[]).unwrap(),
             ["  piped  \n"]
         );
-        assert_eq!(collect_messages(Some("only"), &[]).unwrap(), ["only"]);
+        assert_eq!(collect_messages(Some("only"), "", &[]).unwrap(), ["only"]);
     }
 
     #[test]
     fn empty_stdin_is_ignored() {
         let messages = vec!["hello".to_string()];
         assert_eq!(
-            collect_messages(Some(" \n\n"), &messages).unwrap(),
+            collect_messages(Some(" \n\n"), "", &messages).unwrap(),
             ["hello"]
         );
     }
@@ -473,11 +524,11 @@ mod tests {
 
     #[test]
     fn no_prompt_is_an_argument_error() {
-        let err = collect_messages(None, &[]).unwrap_err();
+        let err = collect_messages(None, "", &[]).unwrap_err();
         assert_eq!(err.exit_code(), 1);
         assert!(err.to_string().contains("no prompt provided"));
 
-        let err = collect_messages(Some("\n"), &["  ".to_string()]).unwrap_err();
+        let err = collect_messages(Some("\n"), "", &["  ".to_string()]).unwrap_err();
         assert_eq!(err.exit_code(), 1);
     }
 

@@ -200,9 +200,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
         std::fs::write(dir.path().join("beta.txt"), "b").unwrap();
+        std::fs::write(dir.path().join("with space.txt"), "s").unwrap();
         std::fs::write(dir.path().join(".hidden"), "h").unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src").join("main.rs"), "fn main() {}").unwrap();
+        std::fs::create_dir(dir.path().join(".config")).unwrap();
+        std::fs::write(dir.path().join(".config").join("settings.json"), "{}").unwrap();
         std::fs::create_dir(dir.path().join("docs")).unwrap();
         dir
     }
@@ -242,6 +245,79 @@ mod tests {
 
         let candidates = candidates_for("@*.txt", 0, tree.path());
         assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn at_completes_dot_relative_and_nested_paths() {
+        let tree = tree();
+
+        let candidates = candidates_for("@./", 0, tree.path());
+        let found = labels(&candidates);
+        assert!(found.contains(&"@./alpha.txt"));
+        assert!(found.contains(&"@./docs/"));
+
+        let candidates = candidates_for("@./sr", 0, tree.path());
+        assert_eq!(labels(&candidates), ["@./src/"]);
+
+        let candidates = candidates_for("@src/", 0, tree.path());
+        assert_eq!(labels(&candidates), ["@src/main.rs"]);
+        assert_eq!(candidates[0].description, "file");
+
+        // Leaving the trailing slash off still completes inside the directory
+        // once the prefix is unambiguous.
+        let candidates = candidates_for("@src/m", 0, tree.path());
+        assert_eq!(labels(&candidates), ["@src/main.rs"]);
+    }
+
+    #[test]
+    fn at_completes_hidden_entries_and_names_with_spaces() {
+        let tree = tree();
+
+        let candidates = candidates_for("@.h", 0, tree.path());
+        assert_eq!(labels(&candidates), ["@.hidden"]);
+
+        let candidates = candidates_for("@.c", 0, tree.path());
+        assert_eq!(labels(&candidates), ["@.config/"]);
+
+        let candidates = candidates_for("@with", 0, tree.path());
+        assert_eq!(labels(&candidates), ["@with space.txt"]);
+    }
+
+    #[test]
+    fn at_candidates_are_capped_and_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..8 {
+            std::fs::write(dir.path().join(format!("f{index}.txt")), "x").unwrap();
+        }
+        let candidates = candidates_for("@", 0, dir.path());
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        assert_eq!(
+            labels(&candidates),
+            ["@f0.txt", "@f1.txt", "@f2.txt", "@f3.txt", "@f4.txt"]
+        );
+    }
+
+    #[test]
+    fn slash_completion_still_wins_at_the_line_start() {
+        let tree = tree();
+        // A `/` at the line start is a command, even though the directory has
+        // entries whose names could match a path query.
+        let candidates = candidates_for("/mo", 0, tree.path());
+        assert_eq!(labels(&candidates), ["/model"]);
+
+        // The same prefix after `@` is a path, never a command.
+        let candidates = candidates_for("@mo", 0, tree.path());
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn path_completion_reads_directories_but_never_files() {
+        let tree = tree();
+        // A query naming an existing file returns only entries in the cwd that
+        // share the prefix; completion never opens or parses the file.
+        std::fs::write(tree.path().join("alpha.txt"), "not a directory").unwrap();
+        assert!(candidates_for("@alpha.txt/", 0, tree.path()).is_empty());
+        assert!(candidates_for("@missing/", 0, tree.path()).is_empty());
     }
 
     #[test]

@@ -41,7 +41,7 @@ use crate::exit;
 use crate::model::Model;
 use crate::modes::setup::PreparedBase;
 use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall};
-use crate::session::{Session, SessionSummary};
+use crate::session::{self, Session, SessionSummary};
 use crate::tools::{ToolContext, ToolSet};
 
 use commands::{Command, Input};
@@ -247,6 +247,7 @@ pub async fn run(
                         )
                         .await?;
 
+                        let mut turn_completed = false;
                         match outcome {
                             TurnOutcome::Completed(Ok(result)) => {
                                 if let Some(message) = result.error_message.as_deref() {
@@ -258,6 +259,8 @@ pub async fn run(
                                     );
                                 } else if result.stop_reason == Some(StopReason::Aborted) {
                                     ui.push(LineKind::Info, "aborted");
+                                } else {
+                                    turn_completed = true;
                                 }
                             }
                             TurnOutcome::Completed(Err(err)) => {
@@ -271,11 +274,39 @@ pub async fn run(
 
                         ui.status.set_context(&base.request.messages);
                         ui.status.set_usage(&base.session.usage());
+                        // Automatic compaction runs at most once, after a
+                        // completed turn, before the next user request.
+                        if turn_completed && actions::auto_compaction_due(&base) {
+                            run_compaction(
+                                provider,
+                                &mut base,
+                                &mut ui,
+                                &mut terminal,
+                                &mut events,
+                                &mut ticker,
+                                &mut sigint,
+                                None,
+                                false,
+                            )
+                            .await?;
+                        }
                         let line = ui.status.line();
                         ui.push(LineKind::Info, line);
                     }
                     Input::Command(command) => {
-                        if dispatch_command(command, &mut base, &mut ui, &mut pending) {
+                        if dispatch_command(
+                            command,
+                            provider,
+                            &mut base,
+                            &mut ui,
+                            &mut pending,
+                            &mut terminal,
+                            &mut events,
+                            &mut ticker,
+                            &mut sigint,
+                        )
+                        .await?
+                        {
                             break;
                         }
                     }
@@ -396,12 +427,19 @@ fn apply_pending(
 }
 
 /// Execute one slash command. Returns `true` when the UI should exit.
-fn dispatch_command(
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_command(
     command: Command,
+    provider: &dyn Provider,
     base: &mut PreparedBase,
     ui: &mut UiState,
     pending: &mut Pending,
-) -> bool {
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    events: &mut EventStream,
+    ticker: &mut Interval,
+    sigint: &mut Sigint,
+) -> Result<bool, AppError> {
+    let mut exit = false;
     match command {
         Command::Help => {
             for line in commands::help_lines() {
@@ -449,7 +487,21 @@ fn dispatch_command(
             }
         }
         Command::Session => actions::session_info(base, ui),
-        Command::Quit => return true,
+        Command::Compact(instructions) => {
+            run_compaction(
+                provider,
+                base,
+                ui,
+                terminal,
+                events,
+                ticker,
+                sigint,
+                instructions.as_deref(),
+                true,
+            )
+            .await?;
+        }
+        Command::Quit => exit = true,
         Command::Unsupported(name) => {
             ui.push(LineKind::Error, format!("error: /{name} is not supported"))
         }
@@ -458,7 +510,7 @@ fn dispatch_command(
             format!("error: unknown command /{name}; type /help"),
         ),
     }
-    false
+    Ok(exit)
 }
 
 /// Put the shell prompt below the inline viewport instead of over the status
@@ -577,6 +629,97 @@ async fn run_turn(
     repair_missing_tool_results(&mut new_messages);
     request.messages.extend(new_messages);
     Ok(outcome)
+}
+
+/// Outcome of one compaction summary request.
+enum CompactionOutcome {
+    Done(Result<session::compaction::CompactionSummary, AppError>),
+    Aborted,
+    Sigint,
+}
+
+/// Run a manual or automatic compaction while keeping the UI responsive.
+///
+/// The plan is prepared before the request starts, so a failure or abort never
+/// writes an entry and never changes the session. Esc/Ctrl+C drop the request
+/// future, which stops provider streaming.
+#[allow(clippy::too_many_arguments)]
+async fn run_compaction(
+    provider: &dyn Provider,
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    events: &mut EventStream,
+    ticker: &mut Interval,
+    sigint: &mut Sigint,
+    instructions: Option<&str>,
+    announce_empty: bool,
+) -> Result<(), AppError> {
+    let Some(plan) = session::compaction::prepare(&base.session, &base.settings.compaction) else {
+        if announce_empty {
+            ui.push(LineKind::Info, "nothing to compact");
+        }
+        return Ok(());
+    };
+
+    ui.status.running = true;
+    redraw(terminal, ui)?;
+
+    let outcome = {
+        let mut future = Box::pin(session::compaction::summarize(
+            provider,
+            &base.request,
+            &plan,
+            instructions,
+        ));
+
+        loop {
+            tokio::select! {
+                result = future.as_mut() => break CompactionOutcome::Done(result),
+                maybe = events.next() => {
+                    match maybe {
+                        Some(Ok(Event::Key(key))) => {
+                            match keys::handle(&mut ui.editor, key, true) {
+                                KeyAction::Abort => break CompactionOutcome::Aborted,
+                                KeyAction::ToggleToolExpand => ui.expand_last_tool(),
+                                KeyAction::ToggleThinking => ui.toggle_thinking(),
+                                _ => {}
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            break CompactionOutcome::Done(Err(AppError::runtime(format!(
+                                "cannot read terminal input: {err}"
+                            ))));
+                        }
+                        None => {
+                            break CompactionOutcome::Done(Err(AppError::runtime(
+                                "terminal input stream ended",
+                            )));
+                        }
+                    }
+                }
+                _ = ticker.tick() => {}
+                _ = sigint.recv() => break CompactionOutcome::Sigint,
+            }
+            redraw(terminal, ui)?;
+        }
+    };
+
+    ui.status.running = false;
+    match outcome {
+        CompactionOutcome::Done(Ok(summary)) => {
+            if let Err(err) = actions::apply_compaction(base, ui, plan, summary) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
+        CompactionOutcome::Done(Err(err)) => {
+            ui.push(LineKind::Error, format!("error: {err}"));
+        }
+        CompactionOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
+        CompactionOutcome::Sigint => return Err(AppError::interrupted("SIGINT")),
+    }
+    Ok(())
 }
 
 /// Run one `!`/`!!` command with the same running-input rules as an agent turn.

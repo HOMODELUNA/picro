@@ -8,6 +8,7 @@
 //! entries survive, `context_edit` entries rewrite or omit contributions, and
 //! `branch_summary`/`custom_message` entries become user-visible messages.
 
+pub mod compaction;
 pub mod entry;
 pub mod list;
 pub mod paths;
@@ -471,8 +472,15 @@ impl Session {
             tools: BTreeMap::new(),
         };
 
+        session.refresh_context(diagnostics);
+        session
+    }
+
+    /// Recompute the provider projection, cumulative usage, and effective
+    /// system state from the current branch.
+    fn refresh_context(&mut self, diagnostics: &mut Diagnostics) {
         let (history, usage, system_sections, tools) = {
-            let chain = session.branch();
+            let chain = self.branch();
             let history = project(&chain, diagnostics);
             let usage = restored_usage(&chain);
             let mut system_sections = BTreeMap::new();
@@ -481,11 +489,10 @@ impl Session {
             (history, usage, system_sections, tools)
         };
 
-        session.history = history;
-        session.usage = usage;
-        session.system_sections = system_sections;
-        session.tools = tools;
-        session
+        self.history = history;
+        self.usage = usage;
+        self.system_sections = system_sections;
+        self.tools = tools;
     }
 
     /// Entry IDs from the root to the current leaf.
@@ -727,6 +734,40 @@ impl Session {
         let mut data = Map::new();
         data.insert("name".to_string(), Value::String(sanitize_name(name)));
         self.append_entry("session_info", data)
+    }
+
+    /// Append a `compaction` entry and refresh the provider projection.
+    ///
+    /// The entry records the structured summary, the first retained session
+    /// entry, the pre-compaction context size, the summarization usage, the
+    /// touched files, and a system checkpoint holding the current system
+    /// prompt. The summarization usage enters the session totals through
+    /// [`restored_usage`].
+    pub fn append_compaction(
+        &mut self,
+        record: &compaction::CompactionRecord<'_>,
+    ) -> Result<String, AppError> {
+        let mut data = compaction::entry_data(record)?;
+        // Mirror pi's system checkpoint shape: the full content is the source
+        // of truth, while these fields let a reader replay the current prompt
+        // and tool loadout without parsing the content string.
+        if let Some(system) = data.get_mut("systemMessage").and_then(Value::as_object_mut) {
+            system.insert(
+                "sections".to_string(),
+                serde_json::to_value(&self.system_sections).map_err(|err| {
+                    AppError::runtime(format!("cannot encode system sections: {err}"))
+                })?,
+            );
+            system.insert(
+                "toolsAdded".to_string(),
+                serde_json::to_value(self.tools.values().collect::<Vec<_>>()).map_err(|err| {
+                    AppError::runtime(format!("cannot encode system tools: {err}"))
+                })?,
+            );
+        }
+        let id = self.append_entry("compaction", data)?;
+        self.refresh_context(&mut Diagnostics::new());
+        Ok(id)
     }
 
     /// Write only the changed system prompt sections and tool declarations.

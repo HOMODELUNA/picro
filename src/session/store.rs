@@ -22,6 +22,15 @@ pub struct Store {
     path: PathBuf,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Closing the descriptor releases a `flock`, but unlock explicitly so a
+        // test or caller that immediately reopens the same file never observes a
+        // stale lock while the old descriptor is being torn down.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
 impl Store {
     /// Open (or create) `path`, take the exclusive lock, and return the existing
     /// file contents.

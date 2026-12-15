@@ -27,6 +27,27 @@ pub enum QuietStartup {
     Header,
 }
 
+/// Automatic compaction settings (spec sections 5.3 and 10.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionSettings {
+    /// Whether the automatic threshold check may compact.
+    pub enabled: bool,
+    /// Headroom kept free in the context window for the next response.
+    pub reserve_tokens: u64,
+    /// Approximate number of recent tokens to keep uncompacted.
+    pub keep_recent_tokens: u64,
+}
+
+impl Default for CompactionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reserve_tokens: 16_384,
+            keep_recent_tokens: 20_000,
+        }
+    }
+}
+
 /// Settings that influence model selection and the interactive UI in v1.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
@@ -49,6 +70,8 @@ pub struct Settings {
     pub hide_thinking_block: bool,
     /// `quietStartup`: how much of the startup summary to show (spec 11.7).
     pub quiet_startup: QuietStartup,
+    /// `compaction`: automatic context compaction thresholds (spec 10.8).
+    pub compaction: CompactionSettings,
 }
 
 /// Top-level keys recognized by v1.
@@ -107,6 +130,15 @@ struct RawSettings {
     shell_command_prefix: Option<String>,
     hide_thinking_block: bool,
     quiet_startup: Option<Value>,
+    compaction: Option<RawCompaction>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawCompaction {
+    enabled: Option<bool>,
+    reserve_tokens: Option<u64>,
+    keep_recent_tokens: Option<u64>,
 }
 
 /// Load `<agent-dir>/settings.json`; a missing file means defaults.
@@ -287,6 +319,19 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         }
     };
 
+    let compaction = match raw.compaction {
+        None => CompactionSettings::default(),
+        Some(raw) => CompactionSettings {
+            enabled: raw.enabled.unwrap_or(true),
+            reserve_tokens: raw
+                .reserve_tokens
+                .unwrap_or(CompactionSettings::default().reserve_tokens),
+            keep_recent_tokens: raw
+                .keep_recent_tokens
+                .unwrap_or(CompactionSettings::default().keep_recent_tokens),
+        },
+    };
+
     Ok(Settings {
         default_provider: raw.default_provider,
         default_model: raw.default_model,
@@ -299,6 +344,7 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         shell_command_prefix: raw.shell_command_prefix,
         hide_thinking_block: raw.hide_thinking_block,
         quiet_startup,
+        compaction,
     })
 }
 
@@ -427,6 +473,55 @@ mod tests {
             assert_eq!(settings.quiet_startup, expected);
             assert!(warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn parses_compaction_settings_with_pi_defaults() {
+        let (settings, warnings) = parse_json(json!({}));
+        assert_eq!(
+            settings.compaction,
+            CompactionSettings {
+                enabled: true,
+                reserve_tokens: 16_384,
+                keep_recent_tokens: 20_000,
+            }
+        );
+        assert!(warnings.is_empty());
+
+        let (settings, warnings) = parse_json(json!({
+            "compaction": {
+                "enabled": false,
+                "reserveTokens": 4096,
+                "keepRecentTokens": 8000
+            }
+        }));
+        assert_eq!(
+            settings.compaction,
+            CompactionSettings {
+                enabled: false,
+                reserve_tokens: 4_096,
+                keep_recent_tokens: 8_000,
+            }
+        );
+        assert!(warnings.is_empty());
+
+        // A partial object keeps the other defaults.
+        let (settings, _) = parse_json(json!({ "compaction": { "reserveTokens": 1 } }));
+        assert!(settings.compaction.enabled);
+        assert_eq!(settings.compaction.reserve_tokens, 1);
+        assert_eq!(settings.compaction.keep_recent_tokens, 20_000);
+    }
+
+    #[test]
+    fn invalid_compaction_values_are_config_errors() {
+        let mut diagnostics = Diagnostics::new();
+        let err = parse(
+            &json!({ "compaction": { "reserveTokens": "lots" } }),
+            &mut diagnostics,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("settings.json"));
     }
 
     #[test]

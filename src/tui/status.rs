@@ -39,6 +39,13 @@ impl Status {
         format!("{}/{}", self.provider, self.model)
     }
 
+    /// Update the model identity without resetting cumulative usage.
+    pub fn set_model(&mut self, model: &Model) {
+        self.provider = model.provider.clone();
+        self.model = model.id.clone();
+        self.context_window = model.context_window;
+    }
+
     /// Estimated context tokens for the next request, capped to the model's
     /// window for the percentage.
     pub fn set_context(&mut self, messages: &[Message]) {
@@ -174,6 +181,26 @@ mod tests {
             status.line(),
             "[openai/gpt-5.1 · ctx 12% · 1.2k in / 300 out · $0.004]"
         );
+    }
+
+    #[test]
+    fn setting_a_model_keeps_cumulative_usage() {
+        let mut status = Status::new(&model());
+        status.input = 42;
+        status.output = 7;
+        status.cost = 0.5;
+        let mut next = model();
+        next.provider = "local".to_string();
+        next.id = "other".to_string();
+        next.context_window = 20_000;
+
+        status.set_model(&next);
+
+        assert_eq!(status.label(), "local/other");
+        assert_eq!(status.context_window, 20_000);
+        assert_eq!(status.input, 42);
+        assert_eq!(status.output, 7);
+        assert_eq!(status.cost, 0.5);
     }
 
     #[test]

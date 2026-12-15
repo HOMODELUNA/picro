@@ -31,7 +31,7 @@ use crate::error::{AppError, ErrorCategory};
 use crate::model::ThinkingLevel;
 use crate::provider::{ToolCall, ToolDeclaration};
 
-pub use bash::{BASH_DESCRIPTION, BASH_SUMMARY, BashTool, ShellSettings};
+pub use bash::{BASH_DESCRIPTION, BASH_SUMMARY, BashTool, ShellSettings, resolve_shell};
 pub use edit::{EDIT_DESCRIPTION, EDIT_SUMMARY, EditTool, edit_parameters};
 pub use read::{READ_DESCRIPTION, READ_SUMMARY, ReadTool};
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH};

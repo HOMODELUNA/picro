@@ -17,6 +17,14 @@ pub enum KeyAction {
     Send,
     /// Esc/Ctrl+C during a run: abort it.
     Abort,
+    /// Ctrl+O: append the full most-recent tool result.
+    ToggleToolExpand,
+    /// Ctrl+T: toggle display of future thinking blocks.
+    ToggleThinking,
+    /// Ctrl+L: list models for selection.
+    ListModels,
+    /// Shift+Tab: cycle the thinking level.
+    CycleThinking,
     /// Ctrl+C/Ctrl+D on an empty idle buffer: leave the TUI.
     Exit,
     /// The key does not change anything.
@@ -42,6 +50,8 @@ pub fn handle(editor: &mut Editor, key: KeyEvent, running: bool) -> KeyAction {
         return match code {
             KeyCode::Esc => KeyAction::Abort,
             KeyCode::Char('c') | KeyCode::Char('C') if ctrl => KeyAction::Abort,
+            KeyCode::Char('o') | KeyCode::Char('O') if ctrl => KeyAction::ToggleToolExpand,
+            KeyCode::Char('t') | KeyCode::Char('T') if ctrl => KeyAction::ToggleThinking,
             _ => KeyAction::Ignore,
         };
     }
@@ -66,6 +76,10 @@ pub fn handle(editor: &mut Editor, key: KeyEvent, running: bool) -> KeyAction {
                 KeyAction::Ignore
             }
         }
+        KeyCode::Char('o') | KeyCode::Char('O') if ctrl => KeyAction::ToggleToolExpand,
+        KeyCode::Char('t') | KeyCode::Char('T') if ctrl => KeyAction::ToggleThinking,
+        KeyCode::Char('l') | KeyCode::Char('L') if ctrl => KeyAction::ListModels,
+        KeyCode::BackTab => KeyAction::CycleThinking,
         KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
             editor.insert_newline();
             KeyAction::Redraw
@@ -274,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn running_accepts_only_abort_keys() {
+    fn running_accepts_only_abort_and_display_toggles() {
         let mut editor = Editor::new();
         editor.insert_text("draft");
         let running =
@@ -289,9 +303,49 @@ mod tests {
             KeyAction::Abort
         );
         assert_eq!(
-            running(&mut editor, KeyCode::Char('x'), KeyModifiers::NONE),
-            KeyAction::Ignore
+            running(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL),
+            KeyAction::ToggleToolExpand
         );
+        assert_eq!(
+            running(&mut editor, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            KeyAction::ToggleThinking
+        );
+        for (code, modifiers) in [
+            (KeyCode::Char('x'), KeyModifiers::NONE),
+            (KeyCode::Char('l'), KeyModifiers::CONTROL),
+            (KeyCode::BackTab, KeyModifiers::SHIFT),
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Tab, KeyModifiers::NONE),
+            (KeyCode::Backspace, KeyModifiers::NONE),
+        ] {
+            assert_eq!(
+                running(&mut editor, code, modifiers),
+                KeyAction::Ignore,
+                "{code:?} {modifiers:?}"
+            );
+        }
         assert_eq!(editor.text(), "draft");
+    }
+
+    #[test]
+    fn display_shortcuts_are_available_while_idle() {
+        let mut editor = Editor::new();
+        assert_eq!(
+            press(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL),
+            KeyAction::ToggleToolExpand
+        );
+        assert_eq!(
+            press(&mut editor, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            KeyAction::ToggleThinking
+        );
+        assert_eq!(
+            press(&mut editor, KeyCode::Char('l'), KeyModifiers::CONTROL),
+            KeyAction::ListModels
+        );
+        assert_eq!(
+            press(&mut editor, KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyAction::CycleThinking
+        );
+        assert!(editor.is_empty());
     }
 }

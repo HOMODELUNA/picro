@@ -9,6 +9,7 @@
 //! `branch_summary`/`custom_message` entries become user-visible messages.
 
 pub mod entry;
+pub mod list;
 pub mod paths;
 pub mod store;
 
@@ -29,6 +30,7 @@ pub use entry::{
     ContentBlock, Entry, SessionCost, SessionHeader, SessionMessage, SessionTool, SessionToolRef,
     SessionUsage,
 };
+pub use list::{SessionSummary, list_sessions};
 pub use paths::{SESSION_DIR_ENV, default_session_dir, encode_session_cwd, session_file_name};
 pub use store::Store;
 

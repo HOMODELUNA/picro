@@ -411,6 +411,7 @@ fn render(
     ToolOutput {
         content: sections.join("\n"),
         is_error,
+        details: None,
     }
 }
 

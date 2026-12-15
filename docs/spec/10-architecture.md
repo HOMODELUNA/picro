@@ -42,7 +42,6 @@ src/
     write.rs
     diff.rs            edit 的 unified diff
     truncate.rs
-    shell.rs
     output.rs
   prompt/
     mod.rs             section 构建
@@ -59,13 +58,29 @@ src/
     interactive.rs
     print.rs
     json.rs
-    events.rs
+    records.rs        pi 兼容事件记录（JSON 与 RPC 共用）
+    rpc/              第 18 章：jsonl.rs 帧、writer.rs、turn.rs、mod.rs 命令循环
+    model_ops.rs      模型与 thinking 切换（TUI 与 RPC 共用）
+    session_ops.rs    新建/切换会话与统计（TUI 与 RPC 共用）
+  shell.rs            `!command` 与 RPC `bash` 的执行（不注入 PI_*）
   tui/
-    mod.rs             TuiApp、视口模式、事件循环
+    mod.rs             TuiApp、事件循环、单轮执行
+    viewport.rs        视口模式（来自 config）与 fullscreen 滚动模型
+    terminal.rs        raw mode、alternate screen、鼠标、panic/SIGINT 恢复
     editor.rs          多行编辑、光标、历史
-    transcript.rs      逻辑行、样式、换行缓存
-    render.rs          Inline / Fullscreen 渲染
-    keymap.rs          按键映射
+    transcript.rs      逻辑行、块、样式、换行缓存
+    markdown.rs        Markdown 与宽度换行
+    blocks.rs          thinking 与状态块
+    dock.rs            pending/editor/footer 的 dock 布局
+    footer.rs          两行 footer 与截断
+    activity.rs        spinner、重试倒计时、压缩状态
+    pending.rs         pending 消息区
+    tool_render/       工具卡片（read/bash/edit/write 专用）
+    replay.rs          session 回放
+    mouse.rs           点击命中区域
+    theme.rs           颜色 token 与 NO_COLOR
+    golden.rs          TestBackend 快照助手
+    keys.rs            按键映射
     completion.rs      命令与路径补全
   util/
     text.rs json.rs time.rs fs.rs
@@ -75,14 +90,14 @@ src/
 
 - `provider` 不依赖 `session` 或 `tui`。
 - `agent` 依赖 `provider`、`tools`、`session` 的抽象，不依赖具体模式。
-- `modes` 只做 I/O 和事件翻译。
+- `modes` 只做 I/O 和事件翻译，不依赖 `tui`。模型和会话操作放在 `model_ops`/`session_ops`，两个模式共用。
 - 所有跨模块数据类型使用 `serde` 可序列化结构，便于 fixture 测试。
 
 ### 14.2 依赖
 
 | crate | 用途 |
 |---|---|
-| `tokio`（rt-multi-thread, macros, process, time, sync, io-util, signal） | 异步运行时、子进程、取消 |
+| `tokio`（rt-multi-thread, macros, process, time, sync, io-util, io-std, signal） | 异步运行时、子进程、RPC 的 stdin、取消 |
 | `tokio-util` | `CancellationToken` |
 | `reqwest`（rustls-tls, json, stream） | HTTP 与 SSE |
 | `eventsource-stream` | SSE 解析 |
@@ -113,8 +128,8 @@ src/
 
 - 主任务：CLI → 模式循环。
 - 每个 provider 请求是一个可取消的 `async` 任务。
-- 工具执行：`futures::future::join_all`；`edit`/`write` 对同一路径加进程内 `Mutex`。
-- 输入任务与流任务通过 `mpsc` 通信；Esc/Ctrl+C 通过 `CancellationToken` 广播。
+- 工具执行：`futures::future::join_all`。`edit`/`write` 对同一路径加进程内 `Mutex`。
+- 输入任务与流任务通过 `mpsc` 通信。Esc/Ctrl+C 通过 `CancellationToken` 广播。
 - 阻塞操作（文件读写、diff）放进 `tokio::task::spawn_blocking` 或保持短小同步调用。
 - JSON 模式写 stdout 时处理背压（`write_all` + `flush`）。
 
@@ -134,7 +149,7 @@ src/
 |---|---|
 | config | 优先级、深合并、`defaultTools` 增删、未知键警告 |
 | paths | cwd 编码、session 文件名、`--session` 解析 |
-| models.json | provider 默认值、必填校验、模型重复、modelOverrides、无模型报错 |
+| models.json | provider 默认值、必填校验、模型重复、modelOverrides、无模型错误 |
 | model resolve | 精确、provider/id、模糊、多 provider、thinking 后缀、enabledModels 过滤 |
 | auth | 优先级、`$ENV`、`!command`、OAuth 忽略 |
 | provider | SSE 解析（v1 录制的 OpenAI 字节流；v1.1 加 Anthropic）、tool call 聚合、错误映射 |
@@ -163,19 +178,22 @@ src/
   - `picro -p "..."` 输出与退出码。
   - `--mode json` 的记录顺序与字段。
   - 重定向 stdin/stdout 的模式选择。
-  - 不支持参数报错。
+  - 不支持参数返回错误。
+  - `--mode rpc`：子进程管道往返（`tests/rpc_stdio.rs`），断言 stdout 只有 JSONL、EOF 退出 0。
+- RPC 命令语义在 `tests/rpc.rs` 用内存输入/输出驱动，不启动进程。
 - 工具测试在临时目录执行真实文件操作和 `bash`。
 - 互操作测试：
   - 读取 pi 1.10.0 生成的会话 fixture，构建上下文并与期望消息列表比对。
-  - 写出会话，用 JSON schema/fixture 校验；如果环境有 pi，可选执行 `pi --session <file> -p "..."` 的冒烟测试（CI 默认跳过）。
+  - 写出会话，用 JSON schema/fixture 校验。如果环境有 pi，可选执行 `pi --session <file> -p "..."` 的冒烟测试（CI 默认跳过）。
 
 ### 15.4 约束
 
-- 测试不得访问真实 provider 或需要 API key。
-- 测试不得写用户真实 `~/.pi/agent`；全部使用 `tempdir` + `PI_CODING_AGENT_DIR`。
+- 测试禁止访问真实 provider，也禁止需要 API key。
+- 测试禁止写用户真实的 `~/.pi/agent`。全部使用 `tempdir` + `PI_CODING_AGENT_DIR`。
 - 测试默认提供最小 `models.json` fixture，不依赖任何内置模型。
-- 网络测试使用本地 mock server；v1 本身不请求模型目录。
-- TUI 测试只测状态和换行逻辑，不启动真实终端；用 `ratatui::backend::TestBackend` 做渲染快照。
+- 网络测试使用本地 mock server。v1 本身不请求模型目录。
+- TUI 测试只测状态和换行逻辑，不启动真实终端。测试用 `ratatui::backend::TestBackend` 做渲染快照。
+- RPC 测试禁止依赖命令到达顺序。运行中的命令用可控制的 provider 流（`tests/rpc.rs` 的 `GatedProvider`）或真进程管道。
 
 ---
 

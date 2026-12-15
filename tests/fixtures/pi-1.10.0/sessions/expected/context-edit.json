@@ -1,0 +1,22 @@
+[
+  {
+    "role": "assistant",
+    "content": "Calling bash.",
+    "toolCalls": [
+      {
+        "id": "call_1",
+        "name": "bash",
+        "arguments": { "command": "false" }
+      }
+    ]
+  },
+  {
+    "role": "toolResult",
+    "toolCallId": "call_1",
+    "name": "bash",
+    "content": "latest output",
+    "isError": true
+  },
+  { "role": "assistant", "content": "Final answer.", "toolCalls": [] },
+  { "role": "user", "content": "Follow-up." }
+]

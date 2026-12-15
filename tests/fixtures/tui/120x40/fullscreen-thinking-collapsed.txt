@@ -1,0 +1,40 @@
+picro v0.1.1  openai/gpt-5.1  thinking=medium
+Enter send · Ctrl+J newline · Ctrl+O tools · Ctrl+T thinking · Esc abort
+▸ resources: AGENTS.md, 2 skills, 3 prompts
+
+ show the thinking block
+
+▸ thinking (3 lines)
+
+Only the tail stays in the inline viewport.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k W0 12.0%/$0.004                                                                   openai/gpt-5.1 • medium

@@ -1,0 +1,24 @@
+• assistant line 36                                                            │
+• assistant line 37                                                            │
+• assistant line 38                                                            │
+• assistant line 39                                                            │
+• assistant line 40                                                            │
+• assistant line 41                                                            │
+• assistant line 42                                                            │
+• assistant line 43                                                            │
+• assistant line 44                                                            │
+• assistant line 45                                                            │
+• assistant line 46                                                            │
+• assistant line 47                                                            │
+• assistant line 48                                                            █
+• assistant line 49                                                            █
+• assistant line 50                                                            █
+• assistant line 51                                                            █
+• assistant line 52                                                            █
+• assistant line 53                                                            │
+• assistant line 54                                                            │
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k W0 12.0%/$0.004                           openai/gpt-5.1 • medium

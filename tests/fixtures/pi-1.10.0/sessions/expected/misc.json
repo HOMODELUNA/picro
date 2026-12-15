@@ -1,0 +1,6 @@
+[
+  { "role": "user", "content": "Hello." },
+  { "role": "user", "content": "Remember to run tests." },
+  { "role": "user", "content": "And update docs." },
+  { "role": "assistant", "content": "Done.", "toolCalls": [] }
+]

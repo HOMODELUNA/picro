@@ -1,0 +1,15 @@
+  test case_4 ... ok                   │
+  test case_5 ... ok                   │
+  test case_6 ... ok                   │
+  test case_7 ... ok                   │
+  test case_8 ... ok                   │
+  test case_9 ... ok                   │
+  test case_10 ... ok                  █
+  ... (15 more lines, Ctrl+O to expand)█
+  [Showing lines 6-25 of 100. Full     █
+  output: /tmp/picro-bash-1.log]       █
+────────────────────────────────────────
+
+────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k … openai/gpt-5.1 • medium

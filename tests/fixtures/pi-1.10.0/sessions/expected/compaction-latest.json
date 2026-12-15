@@ -1,0 +1,11 @@
+[
+  { "role": "system", "content": "Checkpoint two." },
+  {
+    "role": "user",
+    "content": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nSummary two.\n</summary>"
+  },
+  { "role": "user", "content": "Second question." },
+  { "role": "assistant", "content": "Second answer.", "toolCalls": [] },
+  { "role": "user", "content": "Third question." },
+  { "role": "assistant", "content": "Third answer.", "toolCalls": [] }
+]

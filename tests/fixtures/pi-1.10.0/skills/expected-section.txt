@@ -1,0 +1,18 @@
+<skills>
+The following skills provide specialized instructions for specific tasks.
+Use the read tool to load a skill's file when the task matches its description.
+Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.
+
+<available_skills>
+  <skill>
+    <name>bundle</name>
+    <description>Work with the bundled fixture tree &amp; its &lt;assets&gt;. Use when a test needs XML escaping.</description>
+    <location><fixtures>/skills/agent/skills/bundle/SKILL.md</location>
+  </skill>
+  <skill>
+    <name>pdf-tools</name>
+    <description>Extract text and tables from PDF files. Use when reading, converting, or inspecting PDFs.</description>
+    <location><fixtures>/skills/agent/skills/pdf-tools/SKILL.md</location>
+  </skill>
+</available_skills>
+</skills>

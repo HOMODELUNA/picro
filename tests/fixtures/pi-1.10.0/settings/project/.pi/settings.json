@@ -1,0 +1,11 @@
+{
+  "defaultModel": "gpt-5.2",
+  "defaultTools": ["read", "-bash", "+grep"],
+  "compaction": {
+    "reserveTokens": 4096
+  },
+  "skills": ["skills/project-extra"],
+  "prompts": ["prompts/project-extra"],
+  "defaultProjectTrust": "always",
+  "unknownProjectSetting": 1
+}

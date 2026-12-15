@@ -1,0 +1,15 @@
+  +parity note 7                       │
+  +parity note 8                       │
+  +parity note 9                       │
+  +parity note 10                      │
+  +parity note 11                      │
+  +parity note 12                      │
+  +parity note 13                      │
+  +parity note 14                      █
+  +parity note 15                      █
+  +parity note 16                      █
+────────────────────────────────────────
+
+────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k … openai/gpt-5.1 • medium

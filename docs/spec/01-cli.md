@@ -10,23 +10,26 @@
 |---|---|
 | 显式 `-p`/`--print` | 单次执行，输出最终文本 |
 | 显式 `--mode json` | 单次执行，输出 JSONL 事件 |
+| 显式 `--mode rpc` | 常驻进程，stdin 收 JSONL 命令、stdout 发 JSONL 记录（见 18） |
 | 显式 `--mode text` 且 stdin/stdout 都是 TTY | 交互模式 |
-| 显式 `--mode text` 且任一流被重定向 | 单次执行，输出最终文本 |
+| 显式 `--mode text` 且 stdin 或 stdout 重定向到非 TTY | 单次执行，输出最终文本 |
 | 无模式参数，stdin/stdout 都是 TTY | 交互模式 |
-| 无模式参数，任一流被重定向 | 单次执行，输出最终文本 |
+| 无模式参数，且 stdin 或 stdout 重定向到非 TTY | 单次执行，输出最终文本 |
 
-`--mode rpc` 在 v1 必须报错：`picro: --mode rpc is not supported in this build`。
+`--mode rpc` 自 v0.2 起受支持（见 18）。它不接受位置参数与 `--print`。RPC 模式从 stdin 读命令。两种情况都返回参数错误，退出码 1。
 
 ### 3.2 退出码
 
 | 码 | 含义 |
 |---|---|
 | 0 | 成功结束 |
-| 1 | 运行错误：provider 错误、工具链错误、输出被截断（`stopReason: length`）、参数错误 |
+| 1 | 运行错误：provider 错误、工具链错误、输出截断（`stopReason: length`）、参数错误 |
 | 2 | 配置错误：配置文件无法解析、模型无法解析、缺少凭证 |
-| 130 | 被 SIGINT 中止 |
+| 130 | SIGINT 中止 |
 
 SIGTERM 返回 143，SIGHUP 返回 129，与常见 Unix 约定一致。
+
+交互模式正常退出时，若会话已持久化、会话文件存在且 stdout 是 TTY，会在终端恢复后打印一行 `To resume this session: picro --session <id>`（见 11.11.4）。这行只是提示，不影响退出码；SIGINT 中止时不打印。
 
 ---
 
@@ -70,7 +73,7 @@ picro [options] [--] [@files...] [messages...]
 | `--no-session` | 内存会话，不落盘 |
 | `-n`, `--name <name>` | 设置会话显示名 |
 
-v1 暂不支持 `-r/--resume` 选择器与 `--fork`；传这些参数必须报错。交互模式内提供 `/resume` 的简化列表。
+v1 暂不支持 `-r/--resume` 选择器与 `--fork`。传这些参数必须返回错误。交互模式内提供 `/resume` 的简化列表。
 
 ### 4.4 工具
 
@@ -98,19 +101,19 @@ v1 暂不支持 `-r/--resume` 选择器与 `--fork`；传这些参数必须报�
 | `-na`, `--no-approve` | 本次不信任项目资源 |
 | `--offline` | 兼容参数；v1 不发起模型目录网络请求，因此无实际效果 |
 
-### 4.6 明确拒绝的 pi 参数
+### 4.6 TUI 模式与明确拒绝的 pi 参数
 
-以下参数必须报错并退出码 1，不得静默忽略：
+`--tui-mode <mode>` 受支持，取值为 `fullscreen`、`inline`、`regular`。`regular` 等同于 `inline`。默认值来自 `tuiMode` 设置（见 5.3）。未设置时默认 `fullscreen`。非法值返回错误，退出码 1。行为见 11.11。
+
+以下参数必须返回错误，退出码 1。禁止静默忽略：
 
 ```text
---mode rpc
 -r, --resume
 --fork
 --export
 -e, --extension
 -ne, --no-extensions
 --theme, --use-theme, --no-themes
---tui-mode fullscreen
 --mcp, --no-mcp
 install, remove, uninstall, update, list, config, auth, mcp
 ```
@@ -130,7 +133,7 @@ CONTENT
 
 3. 第一个位置参数 `messages[0]`。
 
-后续位置参数各作为一条后续用户消息依次发送。`@` 参数只支持文本文件；图片必须报错 `picro: image input is not supported`。
+后续位置参数各作为一条后续用户消息依次发送。`@` 参数只支持文本文件。图片必须返回错误 `picro: image input is not supported`。
 
 ---
 

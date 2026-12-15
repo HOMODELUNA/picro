@@ -1,0 +1,15 @@
+   7 pub enum LineKind {               │
+   8     Startup,                      │
+   9     Info,                         │
+  10     Warning,                      │
+  11     User,                         │
+  12     Assistant,                    │
+  13     Tool,                         │
+  +14     Edit,                        █
+  +15     Write,                       █
+  16 }                                 █
+────────────────────────────────────────
+
+────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k … openai/gpt-5.1 • medium

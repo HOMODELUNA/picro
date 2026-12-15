@@ -5,8 +5,7 @@ use std::path::Path;
 use crate::config::settings::QuietStartup;
 
 /// Shortcut hint shown by the full summary and by `quietStartup: "header"`.
-pub const SHORTCUT_HINT: &str =
-    "keys: Enter send · Ctrl+J newline · Esc abort · Ctrl+C exit · Ctrl+D exit";
+pub const SHORTCUT_HINT: &str = "keys: Enter send · Ctrl+J newline · Ctrl+O expand tool output · Ctrl+T thinking · Ctrl+L models · Shift+Tab thinking level · Tab complete · Esc abort · Ctrl+C exit · Ctrl+D exit";
 
 /// Values rendered into the startup summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +117,13 @@ mod tests {
                 SHORTCUT_HINT,
             ]
         );
+    }
+
+    #[test]
+    fn the_shortcut_hint_mentions_the_ticket_features() {
+        for key in ["Ctrl+O", "Ctrl+T", "Ctrl+L", "Shift+Tab", "Tab complete"] {
+            assert!(SHORTCUT_HINT.contains(key), "missing {key}");
+        }
     }
 
     #[test]

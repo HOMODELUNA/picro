@@ -11,9 +11,10 @@ use std::path::PathBuf;
 
 use crate::cli::Cli;
 use crate::config::auth::{self, AuthFile};
-use crate::config::settings::QuietStartup;
+use crate::config::settings::{QuietStartup, Settings};
 use crate::config::{self, Diagnostics};
 use crate::error::AppError;
+use crate::model::Model;
 use crate::model::resolve::{self, Selection};
 use crate::prompt;
 use crate::provider::{ChatRequest, Message};
@@ -47,6 +48,20 @@ pub struct PreparedBase {
     pub tools: ToolSet,
     pub context: ToolContext,
     pub session: session::Session,
+    /// Filtered models available to `/model` and `Ctrl+L` (respects
+    /// `--models`/`enabledModels`).
+    pub models: Vec<Model>,
+    /// Parsed `auth.json`, reused when switching models.
+    pub auth: AuthFile,
+    /// Settings used to resolve thinking levels and shell behavior.
+    pub settings: Settings,
+    /// The complete system prompt, used when `/new` or `/resume` rebuilds the
+    /// request messages.
+    pub system_prompt: String,
+    /// Ordered system prompt sections, recorded in a new session.
+    pub system_sections: Vec<(String, String)>,
+    /// Directory where persisted sessions for this cwd are created.
+    pub session_dir: PathBuf,
     /// Project context files loaded for the system prompt, shown by the startup
     /// summary (spec section 11.7).
     pub context_files: Vec<PathBuf>,
@@ -118,6 +133,11 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         thinking: cli.thinking,
     };
     let selected = resolve::select(&config.registry, &config.settings, &selection)?;
+    let models =
+        resolve::filter_candidates(&config.registry, &config.settings, cli.models.as_deref())?
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
 
     let auth_file = AuthFile::load(&config.agent_dir)?;
     let credentials =
@@ -159,6 +179,13 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
     session_options.session = cli.session.as_deref();
     session_options.session_id = cli.session_id.as_deref();
     session_options.no_session = cli.no_session;
+    let session_dir = session::paths::resolve_session_dir_with(
+        session_options.cli_session_dir.as_deref(),
+        session_options.env_session_dir.as_deref(),
+        session_options.settings_session_dir.as_deref(),
+        &config.agent_dir,
+        &prompt_options.cwd,
+    );
     let mut session = session::open(&session_options, diagnostics)?;
     tool_context = tool_context.with_session(
         session.id(),
@@ -171,12 +198,14 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
 
     // The system entry precedes this turn's user messages; only changed sections
     // and tools are written when continuing a session.
-    session.record_system_prompt(&prompt::sections(&prompt_options), &declarations)?;
+    let system_sections = prompt::sections(&prompt_options);
+    let system_prompt = prompt::build(&prompt_options);
+    session.record_system_prompt(&system_sections, &declarations)?;
 
     let history = session.history().to_vec();
     let mut provider_messages = Vec::with_capacity(history.len() + 1);
     provider_messages.push(Message::System {
-        content: prompt::build(&prompt_options),
+        content: system_prompt.clone(),
     });
     provider_messages.extend(history);
 
@@ -188,14 +217,23 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         thinking: selected.thinking,
     };
 
+    let hide_thinking_block = config.settings.hide_thinking_block;
+    let quiet_startup = config.settings.quiet_startup;
+
     Ok(PreparedBase {
         request,
         tools: tool_set,
         context: tool_context,
         session,
+        models,
+        auth: auth_file,
+        settings: config.settings,
+        system_prompt,
+        system_sections,
+        session_dir,
         context_files,
-        hide_thinking_block: config.settings.hide_thinking_block,
-        quiet_startup: config.settings.quiet_startup,
+        hide_thinking_block,
+        quiet_startup,
     })
 }
 

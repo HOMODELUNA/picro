@@ -30,6 +30,14 @@ impl Default for Editor {
     }
 }
 
+/// The token immediately before the editor cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    /// Grapheme column where the token starts on the current row.
+    pub start: usize,
+    pub text: String,
+}
+
 /// Visible editor content and cursor for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorView {
@@ -267,6 +275,39 @@ impl Editor {
             self.set_text(&draft);
             self.history_index = None;
         }
+    }
+
+    /// Grapheme cursor as `(row, column)`.
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.row, self.col)
+    }
+
+    /// The whitespace-delimited token that ends at the cursor on the current
+    /// line. Completion replaces this token without touching the rest of the
+    /// buffer.
+    pub fn token_before_cursor(&self) -> Token {
+        let line = &self.lines[self.row];
+        let mut start = self.col;
+        while start > 0 && !line[start - 1].chars().all(char::is_whitespace) {
+            start -= 1;
+        }
+        Token {
+            start,
+            text: line[start..self.col].concat(),
+        }
+    }
+
+    /// Replace `token` up to the cursor with `replacement`, leaving the rest of
+    /// the row and every other line unchanged.
+    pub fn replace_token(&mut self, token: &Token, replacement: &str) {
+        let replacement = replacement
+            .graphemes(true)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let end = self.col.min(self.lines[self.row].len());
+        let start = token.start.min(end);
+        self.lines[self.row].splice(start..end, replacement.iter().cloned());
+        self.col = start + replacement.len();
     }
 
     /// Wrapped physical rows, the vertical scroll offset, and the cursor
@@ -517,5 +558,50 @@ mod tests {
         let mut editor = Editor::new();
         editor.insert_text("a\r\nb\rc");
         assert_eq!(editor.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn the_token_before_the_cursor_starts_after_whitespace() {
+        let mut editor = with_text("one two");
+        assert_eq!(
+            editor.token_before_cursor(),
+            Token {
+                start: 4,
+                text: "two".to_string()
+            }
+        );
+        editor.insert_text(" three");
+        assert_eq!(editor.token_before_cursor().text, "three");
+
+        editor.set_text("");
+        assert_eq!(
+            editor.token_before_cursor(),
+            Token {
+                start: 0,
+                text: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn replacing_a_token_keeps_the_rest_of_the_buffer() {
+        let mut editor = with_text("say @sr now\nnext");
+        for _ in 0..9 {
+            editor.move_left();
+        }
+        let token = editor.token_before_cursor();
+        assert_eq!(token.text, "@sr");
+        editor.replace_token(&token, "@src/");
+        assert_eq!(editor.text(), "say @src/ now\nnext");
+        assert_eq!(editor.cursor(), (0, 9));
+    }
+
+    #[test]
+    fn a_command_token_at_the_line_start_can_be_replaced() {
+        let mut editor = with_text("/he");
+        let token = editor.token_before_cursor();
+        assert_eq!(token.start, 0);
+        editor.replace_token(&token, "/help ");
+        assert_eq!(editor.text(), "/help ");
     }
 }

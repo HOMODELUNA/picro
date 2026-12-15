@@ -3,7 +3,7 @@
 //! No test starts a real terminal, reads a TTY, touches the network, or needs an
 //! API key.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ratatui::Terminal;
@@ -83,7 +83,9 @@ fn initial_view_has_startup_summary_empty_editor_and_status() {
     assert!(text.contains("cwd: /work"));
     assert!(text.contains("session: s1  in-memory"));
     assert!(text.contains("resources: AGENTS.md, 0 skills, 0 prompts"));
-    assert!(text.contains(SHORTCUT_HINT));
+    assert!(text.contains("Ctrl+O"));
+    assert!(text.contains("Ctrl+T"));
+    assert!(text.contains("Shift+Tab"));
     assert_eq!(
         rows[9],
         "[openai/gpt-5.1 · ctx 12% · 1.2k in / 300 out · $0.004]"
@@ -135,7 +137,8 @@ fn quiet_startup_header_keeps_the_header_and_the_hint() {
     let (text, _) = snapshot(&ui, 80, 10);
     assert!(text.contains("picro v0.1.0  openai/gpt-5.1  thinking=medium"));
     assert!(!text.contains("cwd: /work"));
-    assert!(text.contains(SHORTCUT_HINT));
+    assert!(text.contains("Ctrl+O"));
+    assert!(text.contains("Ctrl+T"));
 }
 
 #[test]
@@ -165,7 +168,8 @@ fn thinking_is_visible_or_hidden_by_setting() {
     let observer = UiObserver::new(
         visible.transcript.clone(),
         Rc::new(RefCell::new(Vec::new())),
-        false,
+        visible.tools.clone(),
+        visible.hide_thinking.clone(),
     );
     observer.stream_event(&StreamEvent::ThinkingDelta {
         index: 0,
@@ -180,7 +184,8 @@ fn thinking_is_visible_or_hidden_by_setting() {
     let observer = UiObserver::new(
         hidden.transcript.clone(),
         Rc::new(RefCell::new(Vec::new())),
-        true,
+        hidden.tools.clone(),
+        hidden.hide_thinking.clone(),
     );
     observer.stream_event(&StreamEvent::ThinkingDelta {
         index: 0,
@@ -198,7 +203,8 @@ fn terminal_only_blocks_still_render_thinking_before_text() {
     let observer = UiObserver::new(
         ui.transcript.clone(),
         Rc::new(RefCell::new(Vec::new())),
-        false,
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
     );
     observer.message_end(&AssistantResult {
         thinking: "why".to_string(),
@@ -309,7 +315,8 @@ fn tool_calls_and_results_have_a_minimal_representation() {
     let observer = UiObserver::new(
         ui.transcript.clone(),
         Rc::new(RefCell::new(Vec::new())),
-        false,
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
     );
     let call = ToolCall {
         id: "call-1".to_string(),
@@ -332,7 +339,12 @@ fn tool_calls_and_results_have_a_minimal_representation() {
 fn the_observer_records_a_reusable_multi_turn_conversation() {
     let transcript = Rc::new(RefCell::new(Transcript::new()));
     let conversation = Rc::new(RefCell::new(Vec::new()));
-    let observer = UiObserver::new(transcript, conversation.clone(), false);
+    let observer = UiObserver::new(
+        transcript,
+        conversation.clone(),
+        Rc::new(RefCell::new(None)),
+        Rc::new(Cell::new(false)),
+    );
 
     let call = ToolCall {
         id: "call-1".to_string(),
@@ -430,13 +442,32 @@ fn empty_assistant_messages_are_not_added_to_the_conversation() {
     let observer = UiObserver::new(
         Rc::new(RefCell::new(Transcript::new())),
         conversation.clone(),
-        false,
+        Rc::new(RefCell::new(None)),
+        Rc::new(Cell::new(false)),
     );
     observer.message_end(&AssistantResult {
         stop_reason: Some(StopReason::Aborted),
         ..AssistantResult::default()
     });
     assert!(conversation.borrow().is_empty());
+}
+
+#[test]
+fn pushing_a_block_while_streaming_preserves_transcript_order() {
+    let ui = ui(false, false);
+    ui.transcript
+        .borrow_mut()
+        .stream(LineKind::Assistant, "partial answer");
+    ui.push(LineKind::Info, "toggle");
+
+    let transcript = ui.transcript.borrow();
+    let texts = transcript
+        .lines()
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(texts, ["partial answer", "toggle"]);
+    assert!(!transcript.is_streaming());
 }
 
 #[test]
@@ -450,4 +481,298 @@ fn transcript_tail_never_commits_the_streaming_line() {
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].text, "line 0");
     assert!(transcript.is_streaming());
+}
+
+#[test]
+fn tool_results_preview_ten_lines_and_hint_at_ctrl_o() {
+    let ui = ui(false, false);
+    let observer = UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    );
+    let call = ToolCall {
+        id: "call-1".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::json!({ "path": "big.txt" }),
+    };
+    let content = (0..25)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    observer.tool_start(&call);
+    observer.tool_end(
+        &call,
+        &crate::tools::ToolOutput::success(content),
+        std::time::Duration::from_millis(1),
+    );
+
+    let texts = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"  line 0".to_string()));
+    assert!(texts.contains(&"  line 9".to_string()));
+    assert!(!texts.contains(&"  line 10".to_string()));
+    assert!(
+        texts
+            .iter()
+            .any(|line| line.contains("15 more lines hidden") && line.contains("Ctrl+O"))
+    );
+
+    observer.tool_end(
+        &call,
+        &crate::tools::ToolOutput::success("short"),
+        std::time::Duration::from_millis(1),
+    );
+    ui.expand_last_tool();
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The latest result is expanded, not the older truncated one.
+    assert!(text.contains("[tool result: read]"));
+    assert!(text.contains("  short"));
+    assert!(!text.contains("  line 10"));
+}
+
+#[test]
+fn ctrl_o_appends_the_full_most_recent_tool_result() {
+    let ui = ui(false, false);
+    let observer = UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    );
+    let call = ToolCall {
+        id: "call-1".to_string(),
+        name: "bash".to_string(),
+        arguments: serde_json::json!({ "command": "seq 1 25" }),
+    };
+    let content = (0..25)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    observer.tool_end(
+        &call,
+        &crate::tools::ToolOutput::success(content),
+        std::time::Duration::from_millis(1),
+    );
+
+    let before = ui.transcript.borrow().lines().len();
+    ui.expand_last_tool();
+    let lines = ui.transcript.borrow();
+    let text = lines
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(lines.lines().len() > before);
+    assert!(text.contains("[tool result: bash]"));
+    for index in 0..25 {
+        assert!(text.contains(&format!("  line {index}")), "missing {index}");
+    }
+
+    // Expanding again appends another block; results are never rewritten.
+    let before = lines.lines().len();
+    drop(lines);
+    ui.expand_last_tool();
+    assert!(ui.transcript.borrow().lines().len() > before);
+}
+
+#[test]
+fn tool_errors_render_with_the_red_foreground() {
+    let ui = ui(false, false);
+    let observer = UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    );
+    let call = ToolCall {
+        id: "call-1".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::json!({ "path": "missing.txt" }),
+    };
+    observer.tool_end(
+        &call,
+        &crate::tools::ToolOutput::error("file not found"),
+        std::time::Duration::from_millis(1),
+    );
+
+    let (text, _) = snapshot(&ui, 40, 10);
+    assert!(text.contains("file not found"));
+
+    let backend = TestBackend::new(40, 10);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| render::draw(frame, &ui)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let found_red = (0..10u16).any(|y| buffer[(0, y)].fg == Color::Red);
+    assert!(found_red, "the tool error should use the red foreground");
+}
+
+#[test]
+fn ctrl_t_affects_only_subsequent_thinking_deltas() {
+    let ui = ui(false, false);
+    let observer = UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    );
+    observer.message_start(0);
+    observer.stream_event(&StreamEvent::ThinkingDelta {
+        index: 0,
+        delta: "before toggle".to_string(),
+    });
+
+    ui.toggle_thinking();
+    observer.stream_event(&StreamEvent::ThinkingDelta {
+        index: 0,
+        delta: "after toggle".to_string(),
+    });
+    observer.message_end(&AssistantResult {
+        thinking: "after toggle".to_string(),
+        text: "answer".to_string(),
+        ..AssistantResult::default()
+    });
+
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("[thinking] before toggle"));
+    assert!(!text.contains("[thinking] after toggle"));
+    assert!(text.contains("thinking display: hidden"));
+    assert!(text.contains("answer"));
+
+    // Toggling back only affects the next message.
+    ui.toggle_thinking();
+    let observer = UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    );
+    observer.message_end(&AssistantResult {
+        thinking: "later".to_string(),
+        text: "next answer".to_string(),
+        ..AssistantResult::default()
+    });
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("[thinking] later"));
+}
+
+#[test]
+fn the_completion_overlay_sits_above_the_editor() {
+    let mut ui = ui(false, false);
+    ui.editor.set_text("/m");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    let (text, cursor) = snapshot(&ui, 80, 10);
+    let rows = rows(&text);
+    assert!(rows[7].contains("> /model"), "{}", rows[7]);
+    assert!(rows[7].contains("list models"), "{}", rows[7]);
+    assert!(rows[8].starts_with("/m"));
+    assert_eq!(cursor, ratatui::layout::Position { x: 2, y: 8 });
+    assert_eq!(
+        rows[9],
+        "[openai/gpt-5.1 · ctx 12% · 1.2k in / 300 out · $0.004]"
+    );
+}
+
+#[test]
+fn the_completion_overlay_clears_the_tail_row_under_it() {
+    let mut ui = ui(false, false);
+    ui.push(LineKind::Assistant, "TAIL-TEXT-THAT-SHOULD-NOT-LEAK");
+    ui.editor.set_text("/m");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    let (text, _) = snapshot(&ui, 80, 10);
+    let overlay = rows(&text)
+        .into_iter()
+        .find(|row| row.contains("> /model"))
+        .expect("completion row");
+    assert!(!overlay.contains("SHOULD-NOT-LEAK"), "{overlay}");
+}
+
+#[test]
+fn a_short_overlay_scrolls_to_keep_the_selection_visible() {
+    let mut ui = ui(false, false);
+    ui.editor.set_text("x\nx\nx\nx\nx\n/");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    for _ in 0..4 {
+        ui.completion.next();
+    }
+    let (text, _) = snapshot(&ui, 80, 10);
+    let rows = rows(&text);
+    assert!(rows[2].starts_with("> /resume"), "{}", rows[2]);
+}
+
+#[test]
+fn bracketed_paste_does_not_open_the_completion_overlay() {
+    let mut ui = ui(false, false);
+    let cwd = tempfile::tempdir().unwrap();
+    let action = idle_event(
+        Some(Ok(Event::Paste("@alpha".to_string()))),
+        &mut ui,
+        cwd.path(),
+    )
+    .unwrap();
+    assert_eq!(action, KeyAction::Redraw);
+    assert_eq!(ui.editor.text(), "@alpha");
+    assert!(ui.completion.is_empty());
+}
+
+#[test]
+fn showing_thinking_mid_stream_does_not_reveal_hidden_deltas() {
+    let ui = ui(true, false);
+    let observer = UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    );
+    observer.message_start(0);
+    observer.stream_event(&StreamEvent::ThinkingDelta {
+        index: 0,
+        delta: "already hidden".to_string(),
+    });
+
+    ui.toggle_thinking();
+    observer.message_end(&AssistantResult {
+        thinking: "already hidden".to_string(),
+        text: "answer".to_string(),
+        ..AssistantResult::default()
+    });
+
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("[thinking] already hidden"));
+    assert!(text.contains("answer"));
 }

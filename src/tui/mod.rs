@@ -9,20 +9,26 @@
 //! This module owns only the real-terminal event loop. Rendering lives in
 //! [`render`] and is snapshot-tested with `TestBackend`.
 
+pub mod actions;
+pub mod commands;
+pub mod completion;
 pub mod editor;
 pub mod keys;
 pub mod render;
+pub mod shell;
 pub mod startup;
 pub mod status;
 pub mod terminal;
+pub mod tools;
 pub mod transcript;
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Stdout};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -32,16 +38,20 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{self, AssistantResult, Observer, ToolReport};
 use crate::error::AppError;
 use crate::exit;
+use crate::model::Model;
 use crate::modes::setup::PreparedBase;
 use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall};
-use crate::session::Session;
+use crate::session::{Session, SessionSummary};
 use crate::tools::{ToolContext, ToolSet};
 
+use commands::{Command, Input};
+use completion::CompletionState;
 use editor::Editor;
 use keys::KeyAction;
 use startup::StartupInfo;
 use status::Status;
 use terminal::TerminalGuard;
+use tools::ToolDisplay;
 use transcript::{LineKind, Transcript};
 
 /// Mutable UI state shared by the renderer and the agent observer.
@@ -52,7 +62,12 @@ pub struct UiState {
     pub transcript: Rc<RefCell<Transcript>>,
     pub editor: Editor,
     pub status: Status,
-    pub hide_thinking: bool,
+    /// Shared with the observer so `Ctrl+T` changes subsequent deltas without
+    /// rewriting committed lines.
+    pub hide_thinking: Rc<Cell<bool>>,
+    /// Most-recent tool result, kept for `Ctrl+O`.
+    pub tools: Rc<RefCell<Option<ToolDisplay>>>,
+    pub completion: CompletionState,
     pub no_color: bool,
 }
 
@@ -62,13 +77,61 @@ impl UiState {
             transcript: Rc::new(RefCell::new(Transcript::new())),
             editor: Editor::new(),
             status,
-            hide_thinking,
+            hide_thinking: Rc::new(Cell::new(hide_thinking)),
+            tools: Rc::new(RefCell::new(None)),
+            completion: CompletionState::new(),
             no_color,
         }
     }
 
     pub fn push(&self, kind: LineKind, text: impl Into<String>) {
-        self.transcript.borrow_mut().push(kind, text);
+        let mut transcript = self.transcript.borrow_mut();
+        // A toggle or expansion can happen while a response is streaming. Close
+        // the partial line first so the new block is not rendered before text
+        // that was produced earlier.
+        transcript.finish_stream();
+        transcript.push(kind, text);
+    }
+
+    /// Recompute completion candidates after an editor change.
+    pub fn refresh_completion(&mut self, cwd: &Path) {
+        self.completion.refresh(&self.editor, cwd);
+    }
+
+    /// `Ctrl+T`: affect future thinking deltas only.
+    pub fn toggle_thinking(&self) {
+        let hidden = !self.hide_thinking.get();
+        self.hide_thinking.set(hidden);
+        self.push(
+            LineKind::Info,
+            format!(
+                "thinking display: {}",
+                if hidden { "hidden" } else { "shown" }
+            ),
+        );
+    }
+
+    /// `Ctrl+O`: append the full most-recent tool result as a new block.
+    pub fn expand_last_tool(&self) {
+        let tools = self.tools.borrow();
+        let Some(display) = tools.as_ref() else {
+            self.push(LineKind::Info, "no tool output to expand");
+            return;
+        };
+
+        let kind = if display.is_error {
+            LineKind::ToolError
+        } else {
+            LineKind::ToolResult
+        };
+        self.push(LineKind::Info, format!("[tool result: {}]", display.name));
+        if display.result.is_empty() {
+            self.push(kind, "  (no output)");
+            return;
+        }
+        for line in display.result.lines() {
+            self.push(kind, format!("  {line}"));
+        }
     }
 }
 
@@ -126,12 +189,13 @@ pub async fn run(
     let mut events = EventStream::new();
     let mut ticker = ticker();
     let mut sigint = Sigint::new()?;
+    let mut pending = Pending::None;
 
     loop {
         redraw(&mut terminal, &ui)?;
 
         let action = tokio::select! {
-            maybe = events.next() => idle_event(maybe, &mut ui)?,
+            maybe = events.next() => idle_event(maybe, &mut ui, &base.context.cwd)?,
             _ = ticker.tick() => KeyAction::Ignore,
             _ = sigint.recv() => return Err(AppError::interrupted("SIGINT")),
         };
@@ -141,56 +205,120 @@ pub async fn run(
             KeyAction::Send => {
                 let text = ui.editor.take_text();
                 if text.trim().is_empty() {
+                    ui.completion.clear();
                     continue;
                 }
                 ui.editor.push_history(&text);
-                ui.transcript.borrow_mut().push_user(&text);
+                ui.completion.clear();
 
-                // The session and the provider request each receive the user
-                // message exactly once.
-                base.session.append_user(&text)?;
-                base.request.messages.push(Message::User {
-                    content: text.clone(),
-                });
-
-                let outcome = run_turn(
-                    provider,
-                    &mut base.request,
-                    &base.tools,
-                    &base.context,
-                    &mut base.session,
-                    &mut ui,
-                    &mut terminal,
-                    &mut events,
-                    &mut ticker,
-                    &mut sigint,
-                )
-                .await?;
-
-                match outcome {
-                    TurnOutcome::Completed(Ok(result)) => {
-                        if let Some(message) = result.error_message.as_deref() {
-                            ui.push(LineKind::Error, format!("error: {message}"));
-                        } else if result.stop_reason == Some(StopReason::Length) {
-                            ui.push(
-                                LineKind::Error,
-                                "error: response was truncated (stopReason: length)",
-                            );
-                        } else if result.stop_reason == Some(StopReason::Aborted) {
-                            ui.push(LineKind::Info, "aborted");
-                        }
+                // A pending numbered selection consumes numeric input; any
+                // other input cancels it and is processed normally.
+                let pending_state = std::mem::take(&mut pending);
+                match apply_pending(pending_state, &text, &mut base, &mut ui) {
+                    PendingResult::Handled => {
+                        ui.refresh_completion(&base.context.cwd);
+                        continue;
                     }
-                    TurnOutcome::Completed(Err(err)) => {
-                        ui.push(LineKind::Error, format!("error: {err}"));
-                    }
-                    TurnOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
-                    TurnOutcome::Sigint => return Err(AppError::interrupted("SIGINT")),
+                    PendingResult::Cancelled | PendingResult::None => {}
                 }
 
-                ui.status.set_context(&base.request.messages);
-                ui.status.set_usage(&base.session.usage());
-                let line = ui.status.line();
-                ui.push(LineKind::Info, line);
+                match commands::classify(&text) {
+                    Input::Prompt(prompt) => {
+                        ui.transcript.borrow_mut().push_user(&prompt);
+
+                        // The session and the provider request each receive the
+                        // user message exactly once.
+                        base.session.append_user(&prompt)?;
+                        base.request.messages.push(Message::User {
+                            content: prompt.clone(),
+                        });
+
+                        let outcome = run_turn(
+                            provider,
+                            &mut base.request,
+                            &base.tools,
+                            &base.context,
+                            &mut base.session,
+                            &mut ui,
+                            &mut terminal,
+                            &mut events,
+                            &mut ticker,
+                            &mut sigint,
+                        )
+                        .await?;
+
+                        match outcome {
+                            TurnOutcome::Completed(Ok(result)) => {
+                                if let Some(message) = result.error_message.as_deref() {
+                                    ui.push(LineKind::Error, format!("error: {message}"));
+                                } else if result.stop_reason == Some(StopReason::Length) {
+                                    ui.push(
+                                        LineKind::Error,
+                                        "error: response was truncated (stopReason: length)",
+                                    );
+                                } else if result.stop_reason == Some(StopReason::Aborted) {
+                                    ui.push(LineKind::Info, "aborted");
+                                }
+                            }
+                            TurnOutcome::Completed(Err(err)) => {
+                                ui.push(LineKind::Error, format!("error: {err}"));
+                            }
+                            TurnOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
+                            TurnOutcome::Sigint => {
+                                return Err(AppError::interrupted("SIGINT"));
+                            }
+                        }
+
+                        ui.status.set_context(&base.request.messages);
+                        ui.status.set_usage(&base.session.usage());
+                        let line = ui.status.line();
+                        ui.push(LineKind::Info, line);
+                    }
+                    Input::Command(command) => {
+                        if dispatch_command(command, &mut base, &mut ui, &mut pending) {
+                            break;
+                        }
+                    }
+                    Input::Shell {
+                        command,
+                        into_context,
+                    } => {
+                        if command.trim().is_empty() {
+                            let marker = if into_context { "!" } else { "!!" };
+                            ui.push(
+                                LineKind::Error,
+                                format!("error: {marker} requires a command"),
+                            );
+                        } else {
+                            run_shell_command(
+                                &mut base,
+                                &mut ui,
+                                &mut terminal,
+                                &mut events,
+                                &mut ticker,
+                                &mut sigint,
+                                command,
+                                into_context,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+
+                ui.refresh_completion(&base.context.cwd);
+            }
+            KeyAction::ToggleToolExpand => ui.expand_last_tool(),
+            KeyAction::ToggleThinking => ui.toggle_thinking(),
+            KeyAction::ListModels => {
+                let models = actions::list_models(&base, &ui);
+                if !models.is_empty() {
+                    pending = Pending::Model(models);
+                }
+            }
+            KeyAction::CycleThinking => {
+                if let Err(err) = actions::cycle_thinking(&mut base, &mut ui) {
+                    ui.push(LineKind::Error, format!("error: {err}"));
+                }
             }
             KeyAction::Redraw | KeyAction::Abort | KeyAction::Ignore => {}
         }
@@ -198,6 +326,139 @@ pub async fn run(
 
     leave_viewport(&mut terminal);
     Ok(exit::OK)
+}
+
+/// A numbered selection awaiting the next input.
+#[derive(Default)]
+enum Pending {
+    #[default]
+    None,
+    Model(Vec<Model>),
+    Resume(Vec<SessionSummary>),
+}
+
+enum PendingResult {
+    /// The input was consumed by the pending selection (or rejected as a
+    /// numeric choice) and must not reach the model.
+    Handled,
+    /// The pending selection was cancelled; process the input normally.
+    Cancelled,
+    /// No selection was pending.
+    None,
+}
+
+/// Apply a pending `/model` or `/resume` numeric choice.
+fn apply_pending(
+    pending: Pending,
+    text: &str,
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+) -> PendingResult {
+    let trimmed = text.trim();
+    match pending {
+        Pending::None => PendingResult::None,
+        Pending::Model(models) => {
+            let Ok(number) = trimmed.parse::<usize>() else {
+                ui.push(LineKind::Info, "selection cancelled");
+                return PendingResult::Cancelled;
+            };
+            if number == 0 || number > models.len() {
+                ui.push(
+                    LineKind::Error,
+                    format!("error: no model number {number}; selection cancelled"),
+                );
+                return PendingResult::Handled;
+            }
+            let pattern = models[number - 1].qualified_id();
+            if let Err(err) = actions::switch_model(base, ui, &pattern) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+            PendingResult::Handled
+        }
+        Pending::Resume(sessions) => {
+            let Ok(number) = trimmed.parse::<usize>() else {
+                ui.push(LineKind::Info, "selection cancelled");
+                return PendingResult::Cancelled;
+            };
+            if number == 0 || number > sessions.len() {
+                ui.push(
+                    LineKind::Error,
+                    format!("error: no session number {number}; selection cancelled"),
+                );
+                return PendingResult::Handled;
+            }
+            if let Err(err) = actions::resume_session(base, ui, &sessions[number - 1]) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+            PendingResult::Handled
+        }
+    }
+}
+
+/// Execute one slash command. Returns `true` when the UI should exit.
+fn dispatch_command(
+    command: Command,
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+    pending: &mut Pending,
+) -> bool {
+    match command {
+        Command::Help => {
+            for line in commands::help_lines() {
+                ui.push(LineKind::Info, line);
+            }
+        }
+        Command::Model(None) => {
+            let models = actions::list_models(base, ui);
+            if !models.is_empty() {
+                *pending = Pending::Model(models);
+            }
+        }
+        Command::Model(Some(pattern)) => {
+            if let Err(err) = actions::switch_model(base, ui, &pattern) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
+        Command::Thinking(None) => ui.push(
+            LineKind::Error,
+            format!(
+                "error: usage: /thinking <level>; levels: {}",
+                commands::thinking_levels()
+            ),
+        ),
+        Command::Thinking(Some(level)) => {
+            if let Err(err) = actions::set_thinking_named(base, ui, &level) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
+        Command::New => {
+            if let Err(err) = actions::new_session(base, ui) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
+        Command::Resume => {
+            let sessions = actions::list_sessions(base, ui);
+            if !sessions.is_empty() {
+                *pending = Pending::Resume(sessions);
+            }
+        }
+        Command::Name(None) => ui.push(LineKind::Error, "error: usage: /name <name>"),
+        Command::Name(Some(name)) => {
+            if let Err(err) = actions::set_session_name(base, ui, &name) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
+        Command::Session => actions::session_info(base, ui),
+        Command::Quit => return true,
+        Command::Unsupported(name) => {
+            ui.push(LineKind::Error, format!("error: /{name} is not supported"))
+        }
+        Command::Unknown(name) => ui.push(
+            LineKind::Error,
+            format!("error: unknown command /{name}; type /help"),
+        ),
+    }
+    false
 }
 
 /// Put the shell prompt below the inline viewport instead of over the status
@@ -247,7 +508,8 @@ async fn run_turn(
     let observer = UiObserver::new(
         ui.transcript.clone(),
         conversation.clone(),
-        ui.hide_thinking,
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
     );
 
     ui.status.running = true;
@@ -269,9 +531,14 @@ async fn run_turn(
                 maybe = events.next() => {
                     match maybe {
                         Some(Ok(Event::Key(key))) => {
-                            if keys::handle(&mut ui.editor, key, true) == KeyAction::Abort {
-                                cancel.cancel();
-                                break TurnOutcome::Aborted;
+                            match keys::handle(&mut ui.editor, key, true) {
+                                KeyAction::Abort => {
+                                    cancel.cancel();
+                                    break TurnOutcome::Aborted;
+                                }
+                                KeyAction::ToggleToolExpand => ui.expand_last_tool(),
+                                KeyAction::ToggleThinking => ui.toggle_thinking(),
+                                _ => {}
                             }
                         }
                         Some(Ok(_)) => {}
@@ -310,6 +577,120 @@ async fn run_turn(
     repair_missing_tool_results(&mut new_messages);
     request.messages.extend(new_messages);
     Ok(outcome)
+}
+
+/// Run one `!`/`!!` command with the same running-input rules as an agent turn.
+#[allow(clippy::too_many_arguments)]
+async fn run_shell_command(
+    base: &mut PreparedBase,
+    ui: &mut UiState,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    events: &mut EventStream,
+    ticker: &mut Interval,
+    sigint: &mut Sigint,
+    command: String,
+    into_context: bool,
+) -> Result<(), AppError> {
+    let prefix = if into_context { "!" } else { "!!" };
+    ui.transcript
+        .borrow_mut()
+        .push_user(&format!("{prefix}{command}"));
+
+    let cancel = CancellationToken::new();
+    let cwd = base.context.cwd.clone();
+    let shell = base.context.shell.clone();
+    ui.status.running = true;
+    redraw(terminal, ui)?;
+
+    let result = {
+        let mut future = Box::pin(shell::execute(&cwd, &shell, &command, cancel.clone()));
+        loop {
+            tokio::select! {
+                result = future.as_mut() => break result,
+                maybe = events.next() => {
+                    match maybe {
+                        Some(Ok(Event::Key(key))) => match keys::handle(&mut ui.editor, key, true) {
+                            KeyAction::Abort => cancel.cancel(),
+                            KeyAction::ToggleToolExpand => ui.expand_last_tool(),
+                            KeyAction::ToggleThinking => ui.toggle_thinking(),
+                            _ => {}
+                        },
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            cancel.cancel();
+                            let _ = future.as_mut().await;
+                            break Err(AppError::runtime(format!(
+                                "cannot read terminal input: {err}"
+                            )));
+                        }
+                        None => {
+                            cancel.cancel();
+                            let _ = future.as_mut().await;
+                            break Err(AppError::runtime("terminal input stream ended"));
+                        }
+                    }
+                }
+                _ = ticker.tick() => {}
+                _ = sigint.recv() => {
+                    cancel.cancel();
+                    let _ = future.as_mut().await;
+                    return Err(AppError::interrupted("SIGINT"));
+                }
+            }
+            redraw(terminal, ui)?;
+        }
+    };
+
+    ui.status.running = false;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            ui.push(LineKind::Error, format!("error: {err}"));
+            return Ok(());
+        }
+    };
+
+    if outcome.cancelled {
+        ui.push(LineKind::Info, "aborted");
+        return Ok(());
+    }
+
+    let kind = if outcome.exit_code == Some(0) {
+        LineKind::ToolResult
+    } else {
+        LineKind::ToolError
+    };
+    let (lines, hidden) = shell::display_lines(&outcome.output);
+    if lines.is_empty() {
+        ui.push(kind, "  (no output)");
+    } else {
+        for line in lines {
+            ui.push(kind, format!("  {line}"));
+        }
+    }
+    if hidden > 0 {
+        ui.push(
+            LineKind::Info,
+            format!("  {}", shell::truncation_hint(hidden)),
+        );
+    }
+    if let Some(code) = outcome.exit_code {
+        if code != 0 {
+            ui.push(
+                LineKind::Error,
+                format!("error: command exited with code {code}"),
+            );
+        }
+    }
+
+    if into_context {
+        if let Err(err) = actions::append_shell_context(base, &command, &outcome) {
+            ui.push(LineKind::Error, format!("error: {err}"));
+        }
+    }
+    ui.status.set_context(&base.request.messages);
+    ui.status.set_usage(&base.session.usage());
+    Ok(())
 }
 
 /// Placeholder result matching `session`'s interrupted-history repair.
@@ -371,23 +752,29 @@ fn flush_missing_results(messages: &mut Vec<Message>, pending: &mut Vec<(String,
 struct UiObserver {
     transcript: Rc<RefCell<Transcript>>,
     conversation: Rc<RefCell<Vec<Message>>>,
-    hide_thinking: bool,
+    tools: Rc<RefCell<Option<ToolDisplay>>>,
+    hide_thinking: Rc<Cell<bool>>,
     saw_text: Cell<bool>,
-    saw_thinking: Cell<bool>,
+    /// Whether any thinking delta arrived, visible or not. The fallback render
+    /// only applies when the provider sent no deltas at all, so toggling
+    /// mid-stream never reveals already-hidden text.
+    saw_thinking_delta: Cell<bool>,
 }
 
 impl UiObserver {
     fn new(
         transcript: Rc<RefCell<Transcript>>,
         conversation: Rc<RefCell<Vec<Message>>>,
-        hide_thinking: bool,
+        tools: Rc<RefCell<Option<ToolDisplay>>>,
+        hide_thinking: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             transcript,
             conversation,
+            tools,
             hide_thinking,
             saw_text: Cell::new(false),
-            saw_thinking: Cell::new(false),
+            saw_thinking_delta: Cell::new(false),
         }
     }
 }
@@ -395,7 +782,7 @@ impl UiObserver {
 impl Observer for UiObserver {
     fn message_start(&self, _timestamp: i64) {
         self.saw_text.set(false);
-        self.saw_thinking.set(false);
+        self.saw_thinking_delta.set(false);
     }
 
     fn stream_event(&self, event: &StreamEvent) {
@@ -406,11 +793,13 @@ impl Observer for UiObserver {
                     .borrow_mut()
                     .stream(LineKind::Assistant, delta);
             }
-            StreamEvent::ThinkingDelta { delta, .. } if !self.hide_thinking => {
-                self.saw_thinking.set(true);
-                self.transcript
-                    .borrow_mut()
-                    .stream(LineKind::Thinking, delta);
+            StreamEvent::ThinkingDelta { delta, .. } => {
+                self.saw_thinking_delta.set(true);
+                if !self.hide_thinking.get() {
+                    self.transcript
+                        .borrow_mut()
+                        .stream(LineKind::Thinking, delta);
+                }
             }
             _ => {}
         }
@@ -422,7 +811,10 @@ impl Observer for UiObserver {
         // Some providers only emit a terminal block event; fall back to the
         // authoritative message text when no deltas arrived. Thinking is
         // rendered before the answer.
-        if !self.hide_thinking && !self.saw_thinking.get() && !result.thinking.is_empty() {
+        if !self.hide_thinking.get()
+            && !self.saw_thinking_delta.get()
+            && !result.thinking.is_empty()
+        {
             self.transcript.borrow_mut().push_thinking(&result.thinking);
         }
         if !self.saw_text.get() && !result.text.is_empty() {
@@ -442,24 +834,34 @@ impl Observer for UiObserver {
     }
 
     fn tool_start(&self, call: &ToolCall) {
-        self.transcript.borrow_mut().push(
-            LineKind::Tool,
-            format!("{}({})", call.name, compact_arguments(&call.arguments)),
-        );
+        self.transcript
+            .borrow_mut()
+            .push(LineKind::Tool, tools::call_line(call));
     }
 
-    fn tool_end(&self, _call: &ToolCall, output: &crate::tools::ToolOutput, _duration: Duration) {
-        // Ticket 13 only needs a non-crashing one-line summary; full tool
-        // rendering and Ctrl+O belong to ticket 14.
-        let first = output.content.lines().next().unwrap_or_default();
-        let kind = if output.is_error {
+    fn tool_end(&self, call: &ToolCall, output: &crate::tools::ToolOutput, _duration: Duration) {
+        let display = ToolDisplay::new(call, output);
+        let kind = if display.is_error {
             LineKind::ToolError
         } else {
             LineKind::ToolResult
         };
-        self.transcript
-            .borrow_mut()
-            .push(kind, format!("  {first}"));
+        let (preview, hidden) = display.preview();
+
+        let mut transcript = self.transcript.borrow_mut();
+        if preview.is_empty() {
+            transcript.push(kind, "  (no output)");
+        } else {
+            for line in preview {
+                transcript.push(kind, format!("  {line}"));
+            }
+        }
+        if hidden > 0 {
+            transcript.push(kind, format!("  {}", tools::truncation_hint(hidden)));
+        }
+        drop(transcript);
+
+        *self.tools.borrow_mut() = Some(display);
     }
 
     fn turn_end(&self, reports: &[ToolReport]) {
@@ -475,23 +877,47 @@ impl Observer for UiObserver {
     }
 }
 
-/// Compact tool arguments for the one-line call summary.
-fn compact_arguments(arguments: &serde_json::Value) -> String {
-    let text = arguments.to_string();
-    if text.chars().count() <= 60 {
-        text
-    } else {
-        let mut truncated = text.chars().take(60).collect::<String>();
-        truncated.push('…');
-        truncated
-    }
-}
-
 /// Handle one idle terminal event.
-fn idle_event(event: Option<io::Result<Event>>, ui: &mut UiState) -> Result<KeyAction, AppError> {
+fn idle_event(
+    event: Option<io::Result<Event>>,
+    ui: &mut UiState,
+    cwd: &Path,
+) -> Result<KeyAction, AppError> {
     match event {
-        Some(Ok(Event::Key(key))) => Ok(keys::handle(&mut ui.editor, key, false)),
-        Some(Ok(Event::Paste(text))) => Ok(keys::handle_paste(&mut ui.editor, &text)),
+        Some(Ok(Event::Key(key))) => {
+            if key.kind != KeyEventKind::Release && ui.completion.is_active() {
+                match key.code {
+                    KeyCode::Tab => {
+                        if ui.completion.accept(&mut ui.editor) {
+                            ui.refresh_completion(cwd);
+                        }
+                        return Ok(KeyAction::Redraw);
+                    }
+                    KeyCode::Up => {
+                        ui.completion.previous();
+                        return Ok(KeyAction::Redraw);
+                    }
+                    KeyCode::Down => {
+                        ui.completion.next();
+                        return Ok(KeyAction::Redraw);
+                    }
+                    _ => {}
+                }
+            }
+            let action = keys::handle(&mut ui.editor, key, false);
+            if !matches!(
+                action,
+                KeyAction::Send | KeyAction::Exit | KeyAction::Ignore
+            ) {
+                ui.refresh_completion(cwd);
+            }
+            Ok(action)
+        }
+        Some(Ok(Event::Paste(text))) => {
+            // Bracketed paste never triggers completion (spec section 11.3).
+            ui.completion.clear();
+            Ok(keys::handle_paste(&mut ui.editor, &text))
+        }
         Some(Ok(_)) => Ok(KeyAction::Ignore),
         Some(Err(err)) => Err(AppError::runtime(format!(
             "cannot read terminal input: {err}"
@@ -504,7 +930,8 @@ fn idle_event(event: Option<io::Result<Event>>, ui: &mut UiState) -> Result<KeyA
 fn redraw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, ui: &UiState) -> Result<(), AppError> {
     let area = terminal.get_frame().area();
     let width = area.width as usize;
-    let layout = render::layout(area.height, ui.editor.line_count());
+    let layout =
+        render::layout_with_completion(area.height, ui.editor.line_count(), ui.completion.len());
 
     let committed = ui
         .transcript

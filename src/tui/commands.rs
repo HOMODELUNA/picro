@@ -6,9 +6,8 @@
 //! provider. `/tree`, `/fork`, `/clone`, `/share`, `/export`, `/copy`, and
 //! `/debug` are recognized only so the UI can report them as unsupported.
 
-use std::fmt;
-
-use crate::model::{Model, ThinkingLevel};
+use crate::model::ThinkingLevel;
+pub use crate::model::resolve::{ModelMatchError, find_model};
 use crate::prompt::DynamicCommand;
 use crate::prompt::skills::Skill;
 use crate::prompt::templates::PromptTemplate;
@@ -232,71 +231,6 @@ impl CompletionCandidate {
     }
 }
 
-/// Why a model pattern did not resolve.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelMatchError {
-    NoMatch,
-    Ambiguous(Vec<String>),
-}
-
-impl fmt::Display for ModelMatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoMatch => f.write_str("no matching model"),
-            Self::Ambiguous(models) => write!(
-                f,
-                "multiple models match: {}; use provider/model",
-                models.join(", ")
-            ),
-        }
-    }
-}
-
-/// Resolve a `/model` pattern against the filtered model list.
-///
-/// Exact `provider/id` wins, then an exact bare ID, then a unique
-/// case-insensitive substring match on the ID, name, or qualified ID.
-pub fn find_model<'a>(models: &'a [Model], pattern: &str) -> Result<&'a Model, ModelMatchError> {
-    if let Some((provider, id)) = pattern.split_once('/') {
-        if let Some(model) = models
-            .iter()
-            .find(|model| model.provider == provider && model.id == id)
-        {
-            return Ok(model);
-        }
-    }
-
-    let exact = models
-        .iter()
-        .filter(|model| model.id == pattern)
-        .collect::<Vec<_>>();
-    match exact.len() {
-        1 => return Ok(exact[0]),
-        count if count > 1 => return Err(ModelMatchError::Ambiguous(qualified(&exact))),
-        _ => {}
-    }
-
-    let needle = pattern.to_lowercase();
-    let fuzzy = models
-        .iter()
-        .filter(|model| {
-            model.id.to_lowercase().contains(&needle)
-                || model.name.to_lowercase().contains(&needle)
-                || model.qualified_id().to_lowercase().contains(&needle)
-        })
-        .collect::<Vec<_>>();
-
-    match fuzzy.len() {
-        1 => Ok(fuzzy[0]),
-        0 => Err(ModelMatchError::NoMatch),
-        _ => Err(ModelMatchError::Ambiguous(qualified(&fuzzy))),
-    }
-}
-
-fn qualified(models: &[&Model]) -> Vec<String> {
-    models.iter().map(|model| model.qualified_id()).collect()
-}
-
 /// The next thinking level in the `Shift+Tab` cycle.
 pub fn next_thinking(current: ThinkingLevel) -> ThinkingLevel {
     let index = ThinkingLevel::ALL
@@ -335,39 +269,6 @@ pub fn thinking_levels() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Api, Compat, Cost};
-
-    fn model(provider: &str, id: &str) -> Model {
-        Model {
-            provider: provider.to_string(),
-            id: id.to_string(),
-            name: id.to_string(),
-            api: Api::OpenAiCompletions,
-            base_url: "http://127.0.0.1:1/v1".to_string(),
-            api_key: None,
-            headers: Default::default(),
-            auth_header: None,
-            reasoning: true,
-            thinking_level_map: Default::default(),
-            input: vec!["text".to_string()],
-            cost: Cost::default(),
-            context_window: 1000,
-            max_tokens: 100,
-            compat: Compat::default(),
-            sampling_params: None,
-            sampling_params_by_thinking_level: None,
-        }
-    }
-
-    fn models() -> Vec<Model> {
-        vec![
-            model("openai", "gpt-5.1"),
-            model("openai", "gpt-5.1-mini"),
-            model("local", "llama3"),
-            model("alpha", "shared"),
-            model("beta", "shared"),
-        ]
-    }
 
     #[test]
     fn prompts_are_distinguished_from_commands_and_shell_input() {
@@ -627,44 +528,6 @@ mod tests {
             .into_iter()
             .map(|candidate| candidate.text)
             .collect()
-    }
-
-    #[test]
-    fn model_matching_prefers_exact_then_unique_fuzzy_matches() {
-        let models = models();
-        assert_eq!(
-            find_model(&models, "openai/gpt-5.1-mini")
-                .unwrap()
-                .qualified_id(),
-            "openai/gpt-5.1-mini"
-        );
-        assert_eq!(
-            find_model(&models, "llama3").unwrap().qualified_id(),
-            "local/llama3"
-        );
-        assert_eq!(
-            find_model(&models, "MINI").unwrap().qualified_id(),
-            "openai/gpt-5.1-mini"
-        );
-        assert_eq!(
-            find_model(&models, "missing"),
-            Err(ModelMatchError::NoMatch)
-        );
-    }
-
-    #[test]
-    fn ambiguous_model_patterns_are_errors() {
-        let models = models();
-        match find_model(&models, "shared") {
-            Err(ModelMatchError::Ambiguous(found)) => {
-                assert_eq!(found, ["alpha/shared", "beta/shared"]);
-            }
-            other => panic!("expected ambiguity, got {other:?}"),
-        }
-        match find_model(&models, "gpt") {
-            Err(ModelMatchError::Ambiguous(found)) => assert_eq!(found.len(), 2),
-            other => panic!("expected ambiguity, got {other:?}"),
-        }
     }
 
     #[test]

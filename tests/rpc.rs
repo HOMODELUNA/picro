@@ -818,3 +818,145 @@ fn image_prompts_are_rejected() {
         assert!(provider.requests().is_empty(), "no provider traffic");
     });
 }
+
+/// Two models with different thinking support, for the model commands.
+const TWO_MODELS: &str = r#"{
+    "providers": {
+        "faux": {
+            "api": "openai-completions",
+            "baseUrl": "http://127.0.0.1:1/v1",
+            "apiKey": "test-key",
+            "models": [
+                { "id": "faux-1", "name": "Faux One", "reasoning": true },
+                { "id": "faux-2", "name": "Faux Two", "reasoning": false }
+            ]
+        }
+    }
+}"#;
+
+fn two_model_agent_dir() -> TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("models.json"), TWO_MODELS).expect("write models.json");
+    dir
+}
+
+#[test]
+fn model_commands_report_and_change_the_selection() {
+    let agent = two_model_agent_dir();
+    let cli = cli(agent.path(), &[]);
+    let (result, records) = serve(
+        &cli,
+        r#"{"id":"avail","type":"get_available_models"}
+{"id":"set","type":"set_model","provider":"faux","modelId":"faux-2"}
+{"id":"state","type":"get_state"}
+{"id":"cycle","type":"cycle_model"}
+{"id":"bad","type":"set_model","provider":"faux","modelId":"nope"}
+"#,
+    );
+
+    assert_eq!(result.expect("clean exit"), 0);
+    let responses = responses(&records);
+
+    let available = &responses[0];
+    assert_eq!(available["success"], json!(true));
+    assert_eq!(available["data"]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(available["data"]["models"][0]["id"], json!("faux-1"));
+    assert_eq!(available["data"]["models"][0]["provider"], json!("faux"));
+
+    let set = &responses[1];
+    assert_eq!(set["success"], json!(true), "{}", set);
+    assert_eq!(set["data"]["id"], json!("faux-2"));
+
+    let state = &responses[2];
+    assert_eq!(state["data"]["model"]["id"], json!("faux-2"));
+
+    let cycle = &responses[3];
+    assert_eq!(cycle["success"], json!(true));
+    assert_eq!(cycle["data"]["id"], json!("faux-1"), "cycling wraps around");
+
+    let bad = &responses[4];
+    assert_eq!(bad["success"], json!(false));
+    assert!(
+        bad["error"].as_str().unwrap().contains("no model matches"),
+        "{}",
+        bad["error"]
+    );
+}
+
+#[test]
+fn thinking_commands_clamp_and_cycle() {
+    let agent = two_model_agent_dir();
+    let cli = cli(agent.path(), &[]);
+    let (result, records) = serve(
+        &cli,
+        r#"{"id":"levels","type":"get_available_thinking_levels"}
+{"id":"set","type":"set_thinking_level","level":"high"}
+{"id":"state","type":"get_state"}
+{"id":"cycle","type":"cycle_thinking_level"}
+{"id":"bad","type":"set_thinking_level","level":"ultra"}
+"#,
+    );
+
+    assert_eq!(result.expect("clean exit"), 0);
+    let responses = responses(&records);
+
+    let levels = &responses[0];
+    assert_eq!(levels["success"], json!(true));
+    assert_eq!(levels["data"]["current"], json!("medium"));
+    let listed = levels["data"]["levels"].as_array().unwrap();
+    assert!(
+        listed.iter().any(|level| level == &json!("medium")),
+        "the current level is selectable: {listed:?}"
+    );
+    assert!(
+        listed.iter().any(|level| level == &json!("high")),
+        "implicit levels are listed: {listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|level| level == &json!("max")),
+        "xhigh/max need an explicit thinkingLevelMap: {listed:?}"
+    );
+
+    assert_eq!(responses[1]["success"], json!(true));
+    assert_eq!(responses[1]["data"]["level"], json!("high"));
+    assert_eq!(responses[2]["data"]["thinkingLevel"], json!("high"));
+
+    let cycle = &responses[3];
+    assert_eq!(cycle["success"], json!(true));
+    assert_ne!(cycle["data"]["level"], json!("high"), "cycling advances");
+
+    let bad = &responses[4];
+    assert_eq!(bad["success"], json!(false));
+    assert!(
+        bad["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid thinking level 'ultra'"),
+        "{}",
+        bad["error"]
+    );
+}
+
+#[test]
+fn a_non_reasoning_model_clamps_thinking_to_off() {
+    let agent = two_model_agent_dir();
+    let cli = cli(agent.path(), &[]);
+    let (result, records) = serve(
+        &cli,
+        r#"{"id":"set","type":"set_model","provider":"faux","modelId":"faux-2"}
+{"id":"think","type":"set_thinking_level","level":"high"}
+"#,
+    );
+
+    assert_eq!(result.expect("clean exit"), 0);
+    let responses = responses(&records);
+    assert_eq!(responses[0]["success"], json!(true));
+    let thinking = &responses[1];
+    assert_eq!(thinking["success"], json!(true));
+    assert_eq!(thinking["data"]["requested"], json!("high"));
+    assert_eq!(
+        thinking["data"]["level"],
+        json!("off"),
+        "a model without reasoning support clamps to off"
+    );
+}

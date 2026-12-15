@@ -25,6 +25,7 @@ use crate::config::Diagnostics;
 use crate::config::trust::TrustContext;
 use crate::error::AppError;
 use crate::exit;
+use crate::modes::model_ops;
 use crate::modes::records::RecordWriter;
 use crate::modes::setup::{self, PreparedBase};
 use crate::provider::Provider;
@@ -431,6 +432,72 @@ impl<'a> Host<'a> {
                     self.respond_failure(command.id.clone(), "set_session_name", message)
                 }
             },
+            "get_available_models" => success(
+                &*self.out,
+                command.id.as_ref(),
+                "get_available_models",
+                json!({
+                    "models": self
+                        .base
+                        .models
+                        .iter()
+                        .map(crate::model::to_json)
+                        .collect::<Vec<_>>(),
+                }),
+            ),
+            "set_model" => match self.set_model(command.id.as_ref(), &command.body) {
+                Ok(()) => Ok(()),
+                Err(message) => self.respond_failure(command.id.clone(), "set_model", message),
+            },
+            "cycle_model" => {
+                let data = self.cycle_model();
+                success(&*self.out, command.id.as_ref(), "cycle_model", data)
+            }
+            "get_available_thinking_levels" => success(
+                &*self.out,
+                command.id.as_ref(),
+                "get_available_thinking_levels",
+                json!({
+                    "levels": model_ops::available_thinking_levels(&self.base)
+                        .into_iter()
+                        .map(|level| level.as_str())
+                        .collect::<Vec<_>>(),
+                    "current": self.base.request.thinking.as_str(),
+                }),
+            ),
+            "set_thinking_level" => match command.string("level") {
+                Ok(level) => match model_ops::set_thinking_named(&mut self.base, level) {
+                    Ok(thinking) => success(
+                        &*self.out,
+                        command.id.as_ref(),
+                        "set_thinking_level",
+                        json!({
+                            "level": thinking.resolved.as_str(),
+                            "requested": thinking.requested.as_str(),
+                        }),
+                    ),
+                    Err(message) => {
+                        self.respond_failure(command.id.clone(), "set_thinking_level", message)
+                    }
+                },
+                Err(message) => {
+                    self.respond_failure(command.id.clone(), "set_thinking_level", message)
+                }
+            },
+            "cycle_thinking_level" => match model_ops::cycle_thinking(&mut self.base) {
+                Ok(thinking) => success(
+                    &*self.out,
+                    command.id.as_ref(),
+                    "cycle_thinking_level",
+                    json!({
+                        "level": thinking.resolved.as_str(),
+                        "requested": thinking.requested.as_str(),
+                    }),
+                ),
+                Err(message) => {
+                    self.respond_failure(command.id.clone(), "cycle_thinking_level", message)
+                }
+            },
             other => match UNSUPPORTED.iter().find(|(name, _)| *name == other) {
                 Some((name, reason)) => self.respond_failure(command.id.clone(), name, *reason),
                 None => self.respond_failure(
@@ -439,6 +506,57 @@ impl<'a> Host<'a> {
                     format!("Unknown command: {other}"),
                 ),
             },
+        }
+    }
+
+    /// `set_model`: switch by `provider`/`modelId`, or by a pattern.
+    fn set_model(&mut self, id: Option<&Value>, body: &Map<String, Value>) -> Result<(), String> {
+        let pattern = match (body.get("provider"), body.get("modelId")) {
+            (Some(Value::String(provider)), Some(Value::String(model))) => {
+                format!("{provider}/{model}")
+            }
+            (None, Some(Value::String(model))) => model.clone(),
+            (Some(_), _) | (_, Some(_)) => {
+                return Err("`provider` and `modelId` must be strings".to_string());
+            }
+            (None, None) => match body.get("model") {
+                Some(Value::String(pattern)) => pattern.clone(),
+                Some(_) => return Err("`model` must be a string".to_string()),
+                None => return Err("`provider` and `modelId` are required".to_string()),
+            },
+        };
+        let _ = id;
+        let switched = model_ops::switch_model(&mut self.base, &pattern)?;
+        success(
+            &*self.out,
+            id,
+            "set_model",
+            crate::model::to_json(&switched.model),
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    /// `cycle_model`: advance to the next available model.
+    fn cycle_model(&mut self) -> Value {
+        let current = self.base.request.model.qualified_id();
+        let index = self
+            .base
+            .models
+            .iter()
+            .position(|model| model.qualified_id() == current);
+        let next = match (index, self.base.models.len()) {
+            (Some(index), len) if len > 0 => self.base.models[(index + 1) % len].clone(),
+            (None, len) if len > 0 => self.base.models[0].clone(),
+            _ => {
+                return json!({
+                    "success": false,
+                    "error": "no models available",
+                });
+            }
+        };
+        match model_ops::switch_model(&mut self.base, &next.qualified_id()) {
+            Ok(switched) => crate::model::to_json(&switched.model),
+            Err(message) => json!({ "success": false, "error": message }),
         }
     }
 

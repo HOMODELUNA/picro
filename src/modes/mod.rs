@@ -5,6 +5,7 @@ pub mod files;
 pub mod interactive;
 pub mod json;
 pub mod list_models;
+pub mod model_ops;
 pub mod print;
 pub mod records;
 pub mod rpc;

@@ -1,0 +1,14 @@
+[
+  {
+    "name": "plain",
+    "description": "Summarize the current diff in three bullet points.",
+    "argumentHint": null,
+    "content": "Summarize the current diff in three bullet points.\nThen list the riskiest change.\n\nMention the files that need tests.\n"
+  },
+  {
+    "name": "review",
+    "description": "Review staged git changes",
+    "argumentHint": "[focus]",
+    "content": "Review the staged changes. Focus on ${1:-correctness, security, and error handling}."
+  }
+]

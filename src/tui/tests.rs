@@ -958,6 +958,31 @@ fn observer_for(ui: &UiState) -> UiObserver {
     .with_activity(ui.activity.clone())
 }
 
+/// Open one checked-in pi 1.10.0 session fixture through a temporary copy.
+///
+/// Replay reads the same projection an existing `--continue` or `/resume`
+/// session uses, so the fixture is opened with `Session::open_file` instead of
+/// being re-encoded by the test.
+fn open_fixture_session(name: &str) -> (tempfile::TempDir, crate::session::Session) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("pi-1.10.0")
+        .join("sessions")
+        .join(name);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join(name);
+    std::fs::copy(&source, &path).expect("copy fixture");
+    let session = crate::session::Session::open_file(
+        &path,
+        std::path::Path::new("/work/project"),
+        None,
+        &mut crate::config::Diagnostics::new(),
+    )
+    .expect("session opens");
+    (dir, session)
+}
+
 /// Compare one scenario against its checked-in frame. Only the visible frame is
 /// compared; lines an Inline run committed to the terminal scrollback are not
 /// part of the snapshot.
@@ -1030,10 +1055,12 @@ enum FullscreenScenario {
     ToolWriteExpanded,
     ToolWriteError,
     ToolSequence,
+    Replay,
+    Resume,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 25] = [
         Self::Startup,
         Self::Transcript,
         Self::Scrolled,
@@ -1057,6 +1084,8 @@ impl FullscreenScenario {
         Self::ToolWriteExpanded,
         Self::ToolWriteError,
         Self::ToolSequence,
+        Self::Replay,
+        Self::Resume,
     ];
 
     fn name(self) -> &'static str {
@@ -1084,6 +1113,8 @@ impl FullscreenScenario {
             Self::ToolWriteExpanded => "tool-write-expanded",
             Self::ToolWriteError => "tool-write-error",
             Self::ToolSequence => "tool-sequence",
+            Self::Replay => "replay",
+            Self::Resume => "resume",
         }
     }
 
@@ -1287,6 +1318,24 @@ impl FullscreenScenario {
                 if self == Self::ToolWriteExpanded {
                     ui.expand_last_tool();
                 }
+            }
+            Self::Replay | Self::Resume => {
+                let (fixture_dir, session) = if self == Self::Replay {
+                    open_fixture_session("linear.jsonl")
+                } else {
+                    open_fixture_session("compaction.jsonl")
+                };
+                ui.replay_session(&session);
+                ui.footer.session = footer::session_name(session.entries()).map(str::to_string);
+                if self == Self::Resume {
+                    ui.push(
+                        LineKind::Info,
+                        "resumed session: 0194a000-0000-7000-8000-000000000002  fixture  6 messages"
+                            .to_string(),
+                    );
+                }
+                drop(session);
+                drop(fixture_dir);
             }
         }
         ui
@@ -1902,6 +1951,77 @@ fn fullscreen_text(ui: &UiState, width: usize) -> String {
         .map(|line| line.text())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn startup_replay_shows_the_restored_history_of_an_existing_session() {
+    let (dir, session) = open_fixture_session("linear.jsonl");
+    let mut ui = FullscreenScenario::Startup.state();
+    replay_startup_history(&mut ui, &session);
+
+    let text = fullscreen_text(&ui, 80);
+    assert!(text.contains("picro v0.1.0"), "the header is kept\n{text}");
+    assert!(text.contains("List the files."), "{text}");
+    assert!(text.contains("Running ls."), "{text}");
+    assert!(
+        text.contains("Two files: a.txt and b.txt."),
+        "the full history is replayed\n{text}"
+    );
+
+    // A fresh session has no projected history (only its system entry), so
+    // startup replay must not append anything.
+    let mut fresh_ui = FullscreenScenario::Startup.state();
+    let fresh =
+        crate::session::Session::in_memory(std::path::Path::new("/work/project"), Some("fresh"))
+            .unwrap();
+    replay_startup_history(&mut fresh_ui, &fresh);
+    assert!(fresh_ui.transcript.borrow().lines().is_empty());
+    drop(dir);
+}
+
+#[test]
+fn inline_replay_keeps_the_startup_lines_and_shows_the_tail_of_history() {
+    let (dir, session) = open_fixture_session("linear.jsonl");
+    let mut ui = ui(false, false);
+    ui.mode = ViewportMode::Inline;
+    ui.set_startup(
+        &startup_info(),
+        crate::config::settings::QuietStartup::False,
+    );
+
+    // `/resume` and `/new` reset before replaying; Inline re-emits the startup
+    // summary because those lines live in the transcript.
+    ui.reset_transcript();
+    ui.replay_session(&session);
+
+    let lines = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("picro v0.1.0"))
+            .count(),
+        1,
+        "the startup header is emitted once"
+    );
+    assert!(lines.iter().any(|line| line == "> List the files."));
+    assert!(lines.iter().any(|line| line == "  a.txt"));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "Two files: a.txt and b.txt.")
+    );
+
+    // The newest history rows reach the Inline tail instead of only a status
+    // line.
+    let (text, _) = snapshot(&ui, 80, 15);
+    assert!(text.contains("Two files: a.txt and b.txt."), "{text}");
+    drop(dir);
 }
 
 #[test]

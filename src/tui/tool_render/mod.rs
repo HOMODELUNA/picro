@@ -102,6 +102,20 @@ impl ToolExecution {
 
     /// Attach the tool result and the elapsed time.
     pub fn finish(&mut self, output: &ToolOutput, duration: Duration) {
+        self.set_output(output);
+        self.duration = Some(duration);
+    }
+
+    /// Attach a result loaded from a session entry.
+    ///
+    /// Session entries store no elapsed time, so the card keeps `duration:
+    /// None` and its header omits the timing instead of claiming `0ms`.
+    pub fn restore(&mut self, output: &ToolOutput) {
+        self.set_output(output);
+        self.duration = None;
+    }
+
+    fn set_output(&mut self, output: &ToolOutput) {
         self.state = if output.is_error {
             ToolState::Error
         } else {
@@ -109,7 +123,6 @@ impl ToolExecution {
         };
         self.result = output.content.clone();
         self.details = output.details.clone();
-        self.duration = Some(duration);
     }
 
     /// Result lines shown in the collapsed preview.

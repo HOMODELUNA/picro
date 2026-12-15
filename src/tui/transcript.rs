@@ -28,6 +28,10 @@ pub const THINKING_PREFIX: &str = "[thinking] ";
 /// `Warning`, `Aborted`, and `Truncated` are the dedicated status blocks of
 /// spec section 11.6: Inline renders them as colored lines, Fullscreen renders
 /// them through [`super::blocks::status`].
+///
+/// `Compaction` and `BranchSummary` are the summary blocks a replayed session
+/// restores (TUI-08); Fullscreen renders them through
+/// [`super::blocks::summary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
     Startup,
@@ -42,6 +46,8 @@ pub enum LineKind {
     Error,
     Aborted,
     Truncated,
+    Compaction,
+    BranchSummary,
 }
 
 /// One logical transcript line. `text` is already display-ready: user and
@@ -109,6 +115,19 @@ pub struct Transcript {
 impl Transcript {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drop every logical line and tool card.
+    ///
+    /// `/new` and `/resume` replace the conversation, so stale blocks must not
+    /// survive. Physical rows Inline already handed to the terminal scrollback
+    /// cannot be taken back; only the tail and the Fullscreen document are
+    /// cleared. Block and card ids keep increasing so per-block view state can
+    /// never attach to a recycled id.
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.streaming = None;
+        self.tools.clear();
     }
 
     fn allocate_block(&mut self) -> usize {
@@ -300,15 +319,18 @@ impl Transcript {
         id
     }
 
-    /// Attach the result to the card for `call_id`, creating the card if the
-    /// call was never recorded (Inline appends the result lines either way).
-    pub fn finish_tool(
+    /// Attach a result to the card for `call_id`, creating the card if the call
+    /// was never recorded (Inline shows the result lines either way).
+    ///
+    /// `duration` is the measured tool runtime; replay passes `None` because a
+    /// session entry stores no elapsed time.
+    fn attach_tool(
         &mut self,
         call_id: &str,
         name: &str,
         arguments: &Value,
         output: &ToolOutput,
-        duration: Duration,
+        duration: Option<Duration>,
         result_blocks: impl IntoIterator<Item = usize>,
     ) {
         let index = match self.tools.iter().rposition(|tool| tool.call_id == call_id) {
@@ -322,8 +344,47 @@ impl Transcript {
             }
         };
         let tool = &mut self.tools[index];
-        tool.finish(output, duration);
+        match duration {
+            Some(duration) => tool.finish(output, duration),
+            None => tool.restore(output),
+        }
         tool.blocks.extend(result_blocks);
+    }
+
+    /// Record a tool result that came from a session entry.
+    ///
+    /// The elapsed time is unknown, so the card header omits it. Every other
+    /// field matches [`Self::finish_tool`], including the card that is created
+    /// when the result has no recorded call.
+    pub fn restore_tool(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: &Value,
+        output: &ToolOutput,
+        result_blocks: impl IntoIterator<Item = usize>,
+    ) {
+        self.attach_tool(call_id, name, arguments, output, None, result_blocks);
+    }
+
+    /// Record the measured result of a tool that just finished.
+    pub fn finish_tool(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: &Value,
+        output: &ToolOutput,
+        duration: Duration,
+        result_blocks: impl IntoIterator<Item = usize>,
+    ) {
+        self.attach_tool(
+            call_id,
+            name,
+            arguments,
+            output,
+            Some(duration),
+            result_blocks,
+        );
     }
 
     /// Recorded tool cards, oldest first.

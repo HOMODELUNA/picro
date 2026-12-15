@@ -484,7 +484,10 @@ pub fn append_shell_context(
     Ok(())
 }
 
-/// `/new`: start a fresh session in the same cwd while keeping the transcript.
+/// `/new`: start a fresh session in the same cwd and clear the old chat.
+///
+/// The startup summary is preserved: the Fullscreen header state is untouched
+/// and Inline re-emits its startup lines (see [`UiState::reset_transcript`]).
 pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), String> {
     let cwd = base.context.cwd.clone();
     let persisted = base.session.is_persisted();
@@ -523,6 +526,8 @@ pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), Stri
 
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
+    // The previous conversation must not survive into the new session.
+    ui.reset_transcript();
     ui.push(
         LineKind::Info,
         format!("new session: {id}  {}", location(file.as_deref())),
@@ -599,6 +604,11 @@ pub fn resume_session(
     ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
+    // Replace the previous conversation with the selected session's history.
+    // The startup header and resource summary stay: Fullscreen keeps its header
+    // state and Inline re-emits the startup lines.
+    ui.reset_transcript();
+    ui.replay_session(&base.session);
     ui.push(
         LineKind::Info,
         format!(
@@ -839,6 +849,39 @@ mod tests {
             .collect()
     }
 
+    /// Append one assistant message through the production session path.
+    fn append_assistant(
+        session: &mut Session,
+        text: &str,
+        thinking: &str,
+        calls: &[crate::provider::ToolCall],
+        stop_reason: &str,
+    ) {
+        let usage = crate::provider::Usage {
+            input: 10,
+            output: 5,
+            total_tokens: 15,
+            ..crate::provider::Usage::default()
+        };
+        let cost = crate::model::Cost::default();
+        session
+            .append_assistant(&crate::session::AssistantRecord {
+                api: "openai-completions",
+                provider: "openai",
+                model: "gpt-5.1",
+                thinking_level: None,
+                text,
+                thinking,
+                tool_calls: calls,
+                usage: &usage,
+                cost: &cost,
+                stop_reason,
+                response_model: None,
+                error_message: None,
+            })
+            .unwrap();
+    }
+
     #[test]
     fn trust_saves_the_canonical_cwd_and_asks_for_a_restart() {
         let models = vec![model("alpha", "one", true)];
@@ -1012,6 +1055,8 @@ mod tests {
         let old_id = base.session.id().to_string();
         ui.status.input = 99;
         ui.status.output = 5;
+        ui.transcript.borrow_mut().push_user("stale previous chat");
+        ui.push(LineKind::Info, "stale status line");
 
         new_session(&mut base, &mut ui).unwrap();
 
@@ -1028,6 +1073,10 @@ mod tests {
         assert_eq!(ui.status.output, 0);
         let text = texts(&ui).join("\n");
         assert!(text.contains("new session:"));
+        // The previous session's blocks must not survive `/new`.
+        assert!(!text.contains("stale previous chat"), "{text}");
+        assert!(!text.contains("stale status line"), "{text}");
+        assert_eq!(ui.footer.session, None);
     }
 
     #[test]
@@ -1081,7 +1130,89 @@ mod tests {
             matches!(&base.request.messages[1], Message::User { content } if content == "hello history")
         );
         assert_eq!(base.context.session_id.as_deref(), Some("resume-me"));
-        assert!(texts(&ui).join("\n").contains("resumed session: resume-me"));
+        let transcript = texts(&ui).join("\n");
+        assert!(transcript.contains("resumed session: resume-me"));
+        // The restored conversation is replayed, not just reported.
+        assert!(transcript.contains("> hello history"), "{transcript}");
+        assert!(
+            transcript.find("hello history").unwrap()
+                < transcript.find("resumed session:").unwrap()
+        );
+    }
+
+    #[test]
+    fn resuming_a_session_clears_the_old_chat_and_replays_the_history() {
+        let models = vec![model("alpha", "one", true)];
+        let (_root, mut base) = fixture(models.clone(), true);
+        let mut ui = ui(&models[0]);
+
+        let mut selected = Session::create_in(
+            &base.session_dir,
+            &base.context.cwd,
+            Some("history-demo"),
+            &mut Diagnostics::new(),
+        )
+        .unwrap();
+        selected.append_user("hello history").unwrap();
+        let call = crate::provider::ToolCall {
+            id: "call-1".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({ "path": "notes.txt" }),
+        };
+        append_assistant(
+            &mut selected,
+            "reading the notes",
+            "need the file first",
+            std::slice::from_ref(&call),
+            "toolUse",
+        );
+        selected
+            .append_tool_result(&call, "note body", false, None)
+            .unwrap();
+        append_assistant(&mut selected, "finished reading", "", &[], "stop");
+        selected.append_session_info("History demo").unwrap();
+        drop(selected);
+
+        // The previous conversation and the listing output must not survive.
+        ui.transcript
+            .borrow_mut()
+            .push_user("stale previous conversation");
+        ui.push(LineKind::Info, "stale status line");
+
+        let sessions = list_sessions(&base, &ui);
+        let summary = sessions
+            .iter()
+            .find(|session| session.id == "history-demo")
+            .expect("the created session is listed");
+        resume_session(&mut base, &mut ui, summary).unwrap();
+
+        let transcript = texts(&ui).join("\n");
+        assert!(
+            !transcript.contains("stale previous conversation"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("stale status line"), "{transcript}");
+        assert!(
+            !transcript.contains("select a session by number"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("> hello history"), "{transcript}");
+        assert!(
+            transcript.contains("[thinking] need the file first"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("reading the notes"), "{transcript}");
+        assert!(transcript.contains("  note body"), "{transcript}");
+        assert!(transcript.contains("finished reading"), "{transcript}");
+        assert!(transcript.contains("resumed session: history-demo"));
+        assert!(
+            transcript.find("hello history").unwrap()
+                < transcript.find("resumed session:").unwrap()
+        );
+        // The footer session name and usage are refreshed from the session.
+        assert_eq!(ui.footer.session.as_deref(), Some("History demo"));
+        assert_eq!(ui.status.input, 20);
+        assert_eq!(ui.status.output, 10);
     }
 
     fn skill(name: &str, location: std::path::PathBuf) -> skills::Skill {
@@ -1468,6 +1599,34 @@ mod tests {
         let text = texts(&ui).join("\n");
         assert!(text.contains("reloaded:"), "{text}");
         assert!(text.contains("1 prompts,"), "{text}");
+    }
+
+    #[test]
+    fn reload_keeps_the_current_session_and_transcript() {
+        let models = vec![model("alpha", "one", true)];
+        let (root, mut base) = fixture(models.clone(), true);
+        let agent = root.path().join("agent");
+        write_models_json(&agent, "one");
+        base.cli =
+            Cli::try_parse_normalized_from(["picro", "--agent-dir", agent.to_str().unwrap()])
+                .unwrap();
+        let session_id = base.session.id().to_string();
+        let mut ui = ui(&models[0]);
+        ui.transcript
+            .borrow_mut()
+            .push_user("keep this conversation");
+        ui.push(LineKind::Info, "keep this status");
+
+        reload_resources(&mut base, &mut ui).unwrap();
+
+        assert_eq!(base.session.id(), session_id);
+        let transcript = texts(&ui).join("\n");
+        assert!(
+            transcript.contains("> keep this conversation"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("keep this status"), "{transcript}");
+        assert!(transcript.contains("reloaded:"), "{transcript}");
     }
 
     #[test]

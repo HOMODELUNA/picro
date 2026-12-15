@@ -104,6 +104,37 @@ pub fn status_marker(kind: LineKind) -> Option<&'static str> {
     }
 }
 
+/// Title row of a compaction or branch summary block.
+pub fn summary_title(kind: LineKind) -> Option<&'static str> {
+    match kind {
+        LineKind::Compaction => Some("compacted context"),
+        LineKind::BranchSummary => Some("branch summary"),
+        _ => None,
+    }
+}
+
+/// Color of one summary block kind.
+pub fn summary_style(kind: LineKind) -> Style {
+    match kind {
+        LineKind::Compaction => Style::default().fg(Color::Magenta),
+        LineKind::BranchSummary => Style::default().fg(Color::Cyan),
+        _ => Style::default(),
+    }
+}
+
+/// Text of a summary block: the title row followed by the stored summary.
+pub fn summary_text(kind: LineKind, summary: &str) -> String {
+    match summary_title(kind) {
+        Some(title) => format!("▸ {title}\n\n{summary}"),
+        None => summary.to_string(),
+    }
+}
+
+/// Render a replayed compaction or branch summary block.
+pub fn summary(kind: LineKind, text: &str, width: usize) -> Vec<StyledLine> {
+    markdown::render_with_base(text, width.max(1), summary_style(kind))
+}
+
 /// Color of one status block kind.
 pub fn status_style(kind: LineKind) -> Style {
     match kind {

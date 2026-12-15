@@ -365,6 +365,9 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
                 let collapsed = ui.thinking.borrow().is_collapsed(block.id);
                 lines.extend(blocks::thinking(&block.text, width, collapsed));
             }
+            kind @ (LineKind::Compaction | LineKind::BranchSummary) => {
+                lines.extend(blocks::summary(kind, &block.text, width));
+            }
             kind if blocks::is_status(kind) => {
                 lines.extend(blocks::status(kind, &block.text, width));
             }
@@ -403,6 +406,8 @@ fn wants_gap(kind: LineKind) -> bool {
             | LineKind::Error
             | LineKind::Aborted
             | LineKind::Truncated
+            | LineKind::Compaction
+            | LineKind::BranchSummary
     )
 }
 
@@ -649,6 +654,8 @@ fn line_style(kind: LineKind, no_color: bool) -> Style {
         LineKind::Thinking => Style::default().fg(Color::DarkGray),
         LineKind::Tool => Style::default().fg(Color::Yellow),
         LineKind::ToolResult => Style::default(),
+        LineKind::Compaction => Style::default().fg(Color::Magenta),
+        LineKind::BranchSummary => Style::default().fg(Color::Cyan),
         LineKind::ToolError | LineKind::Error | LineKind::Truncated => {
             Style::default().fg(Color::Red)
         }

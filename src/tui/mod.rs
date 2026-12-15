@@ -23,6 +23,7 @@ pub mod golden;
 pub mod keys;
 pub mod markdown;
 pub mod render;
+pub mod replay;
 pub mod shell;
 pub mod startup;
 pub mod status;
@@ -48,6 +49,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, AssistantResult, Observer, ToolReport};
+use crate::config::settings::QuietStartup;
 use crate::error::AppError;
 use crate::exit;
 use crate::model::Model;
@@ -107,6 +109,9 @@ pub struct UiState {
     pub activity: Rc<Cell<activity::Activity>>,
     /// Spinner frame, advanced by [`UiState::tick`].
     pub spinner_frame: usize,
+    /// `quietStartup` for the current run, so a replayed Inline transcript can
+    /// restore the same startup lines `/resume` and `/new` clear.
+    pub startup_quiet: QuietStartup,
 }
 
 impl UiState {
@@ -127,6 +132,7 @@ impl UiState {
             tools_expanded: RefCell::new(tool_render::ToolExpandState::new()),
             activity: Rc::new(Cell::new(activity::Activity::Idle)),
             spinner_frame: 0,
+            startup_quiet: QuietStartup::default(),
         }
     }
 
@@ -187,6 +193,7 @@ impl UiState {
         info: &StartupInfo,
         quiet: crate::config::settings::QuietStartup,
     ) {
+        self.startup_quiet = quiet;
         self.header = HeaderState::from_startup(info, quiet);
         if self.mode.is_fullscreen() {
             return;
@@ -194,6 +201,38 @@ impl UiState {
         for line in startup::lines(info, quiet) {
             self.push(LineKind::Startup, line);
         }
+    }
+
+    /// Replace the transcript with the startup summary and nothing else.
+    ///
+    /// `/resume` and `/new` call this before rendering their new content. The
+    /// Fullscreen header lives outside the transcript and is untouched; Inline
+    /// startup lines are re-emitted because they are ordinary transcript lines.
+    /// Rows Inline already committed to the terminal scrollback cannot be
+    /// erased, so this only clears the tail (spec 11.2).
+    pub fn reset_transcript(&mut self) {
+        self.transcript.borrow_mut().clear();
+        self.scroll = ScrollView::new();
+        *self.thinking.borrow_mut() = blocks::ThinkingState::new();
+        *self.tools_expanded.borrow_mut() = tool_render::ToolExpandState::new();
+        *self.tools.borrow_mut() = None;
+
+        if !self.mode.is_fullscreen() {
+            if let Some(info) = self.header.info.clone() {
+                for line in startup::lines(&info, self.startup_quiet) {
+                    self.push(LineKind::Startup, line);
+                }
+            }
+        }
+    }
+
+    /// Append one session's restored history to the transcript.
+    ///
+    /// `--continue` calls this after the startup summary; `/resume` calls
+    /// [`Self::reset_transcript`] first so the previous conversation is gone.
+    pub fn replay_session(&mut self, session: &Session) {
+        let hide_thinking = self.hide_thinking.get();
+        replay::replay_session(&mut self.transcript.borrow_mut(), session, hide_thinking);
     }
 
     pub fn push(&self, kind: LineKind, text: impl Into<String>) {
@@ -301,6 +340,10 @@ pub async fn run(
         startup::ResourceCounts::new(base.skills.len(), base.prompt_templates.len()),
     );
     ui.set_startup(&info, base.quiet_startup);
+    // Opening an existing session (`--continue` or `--session`) starts with the
+    // restored conversation instead of an empty transcript (TUI-08). A fresh
+    // session has no projected history, so nothing is replayed.
+    replay_startup_history(&mut ui, &base.session);
     ui.completion.set_extras(commands::resource_candidates(
         &base.skills,
         &base.prompt_templates,
@@ -489,6 +532,18 @@ pub async fn run(
         leave_viewport(&mut terminal);
     }
     Ok(exit::OK)
+}
+
+/// Replay the restored history of an already-open session at startup.
+///
+/// The session projection is the source of truth: only a session whose
+/// provider context is non-empty (`--continue`/`--session`) renders history, so
+/// a brand-new session with just its system entry stays empty.
+pub(crate) fn replay_startup_history(ui: &mut UiState, session: &Session) {
+    if session.history().is_empty() {
+        return;
+    }
+    ui.replay_session(session);
 }
 
 /// Resolve `--tui-mode` over `tuiMode`, defaulting to Fullscreen.
@@ -1079,11 +1134,11 @@ async fn run_shell_command(
 }
 
 /// Placeholder result matching `session`'s interrupted-history repair.
-const MISSING_TOOL_RESULT: &str = "No result was recorded for this tool call.";
+pub(crate) const MISSING_TOOL_RESULT: &str = "No result was recorded for this tool call.";
 
 /// Append an error result for every retained assistant tool call that has no
 /// following result before the next non-tool-result message.
-fn repair_missing_tool_results(messages: &mut Vec<Message>) {
+pub(crate) fn repair_missing_tool_results(messages: &mut Vec<Message>) {
     let mut repaired = Vec::with_capacity(messages.len());
     let mut pending: Vec<(String, String)> = Vec::new();
 

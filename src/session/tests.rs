@@ -1115,3 +1115,607 @@ fn tool_result_details_are_persisted_for_the_ui() {
             .contains("@@")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Context projection (compaction, branch summaries, context edits)
+// ---------------------------------------------------------------------------
+
+/// Build session entries from JSON objects, as stored in a session file.
+fn json_entries(values: Value) -> Vec<Entry> {
+    values
+        .as_array()
+        .expect("entry array")
+        .iter()
+        .map(|value| serde_json::from_value(value.clone()).expect("entry"))
+        .collect()
+}
+
+fn project_json(values: Value) -> (Vec<Message>, Diagnostics) {
+    let entries = json_entries(values);
+    let chain = entries.iter().collect::<Vec<_>>();
+    let mut diagnostics = Diagnostics::new();
+    let history = project(&chain, &mut diagnostics);
+    (history, diagnostics)
+}
+
+fn message_entry(id: &str, parent: Option<&str>, message: Value) -> Value {
+    json!({
+        "type": "message",
+        "id": id,
+        "parentId": parent,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "message": message,
+    })
+}
+
+fn user_entry(id: &str, parent: Option<&str>, content: &str) -> Value {
+    message_entry(
+        id,
+        parent,
+        json!({ "role": "user", "content": content, "timestamp": 1 }),
+    )
+}
+
+fn assistant_entry(id: &str, parent: Option<&str>, content: Value, stop_reason: &str) -> Value {
+    message_entry(
+        id,
+        parent,
+        json!({
+            "role": "assistant",
+            "content": content,
+            "api": "openai-completions",
+            "provider": "openai",
+            "model": "gpt-5.1",
+            "usage": {},
+            "stopReason": stop_reason,
+            "timestamp": 1,
+        }),
+    )
+}
+
+fn tool_calls(id: &str, parent: Option<&str>, calls: Value) -> Value {
+    assistant_entry(id, parent, calls, "toolUse")
+}
+
+fn tool_result_entry(
+    id: &str,
+    parent: Option<&str>,
+    call_id: &str,
+    content: &str,
+    is_error: bool,
+) -> Value {
+    message_entry(
+        id,
+        parent,
+        json!({
+            "role": "toolResult",
+            "toolCallId": call_id,
+            "toolName": "bash",
+            "content": [{ "type": "text", "text": content }],
+            "isError": is_error,
+            "timestamp": 1,
+        }),
+    )
+}
+
+fn compaction_entry(
+    id: &str,
+    parent: Option<&str>,
+    summary: &str,
+    first_kept: &str,
+    system_message: Option<Value>,
+) -> Value {
+    let mut entry = json!({
+        "type": "compaction",
+        "id": id,
+        "parentId": parent,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "summary": summary,
+        "firstKeptEntryId": first_kept,
+        "tokensBefore": 1000,
+    });
+    if let Some(system_message) = system_message {
+        entry["systemMessage"] = system_message;
+    }
+    entry
+}
+
+fn edit_entry(id: &str, parent: Option<&str>, target: &str, replacement: Value) -> Value {
+    json!({
+        "type": "context_edit",
+        "id": id,
+        "parentId": parent,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "targetId": target,
+        "replacement": replacement,
+    })
+}
+
+fn compaction_summary(summary: &str) -> Message {
+    Message::User {
+        content: format!("{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"),
+    }
+}
+
+fn branch_summary_message(summary: &str) -> Message {
+    Message::User {
+        content: format!("{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"),
+    }
+}
+
+fn assistant_text(text: &str) -> Message {
+    Message::Assistant {
+        content: Some(text.to_string()),
+        tool_calls: Vec::new(),
+    }
+}
+
+fn user_message(content: &str) -> Message {
+    Message::User {
+        content: content.to_string(),
+    }
+}
+
+#[test]
+fn compaction_keeps_entries_from_the_first_kept_id_onward() {
+    let (history, diagnostics) = project_json(json!([
+        user_entry("u1", None, "one"),
+        assistant_entry(
+            "a1",
+            Some("u1"),
+            json!([{ "type": "text", "text": "reply one" }]),
+            "stop"
+        ),
+        user_entry("u2", Some("a1"), "two"),
+        assistant_entry(
+            "a2",
+            Some("u2"),
+            json!([{ "type": "text", "text": "reply two" }]),
+            "stop"
+        ),
+        compaction_entry("c1", Some("a2"), "the summary", "u2", None),
+        user_entry("u3", Some("c1"), "three"),
+    ]));
+
+    assert_eq!(
+        history,
+        [
+            compaction_summary("the summary"),
+            user_message("two"),
+            assistant_text("reply two"),
+            user_message("three"),
+        ]
+    );
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn the_latest_compaction_on_the_branch_wins() {
+    let (history, _) = project_json(json!([
+        user_entry("u1", None, "first question"),
+        assistant_entry(
+            "a1",
+            Some("u1"),
+            json!([{ "type": "text", "text": "first answer" }]),
+            "stop"
+        ),
+        compaction_entry(
+            "c1",
+            Some("a1"),
+            "summary one",
+            "a1",
+            Some(json!({ "role": "system", "content": "checkpoint one" })),
+        ),
+        user_entry("u2", Some("c1"), "second question"),
+        assistant_entry(
+            "a2",
+            Some("u2"),
+            json!([{ "type": "text", "text": "second answer" }]),
+            "stop"
+        ),
+        // The newer compaction keeps the older compaction entry inside its range.
+        compaction_entry(
+            "c2",
+            Some("a2"),
+            "summary two",
+            "c1",
+            Some(json!({ "role": "system", "content": "checkpoint two" })),
+        ),
+        user_entry("u3", Some("c2"), "third question"),
+    ]));
+
+    assert_eq!(
+        history,
+        [
+            Message::System {
+                content: "checkpoint two".to_string()
+            },
+            compaction_summary("summary two"),
+            user_message("second question"),
+            assistant_text("second answer"),
+            user_message("third question"),
+        ]
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|message| format!("{message:?}").contains("summary one")),
+        "the older compaction summary must disappear"
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|message| format!("{message:?}").contains("checkpoint one")),
+        "an older compaction retained in the kept range contributes nothing"
+    );
+}
+
+#[test]
+fn a_compaction_system_message_accepts_text_blocks() {
+    let (history, _) = project_json(json!([
+        user_entry("u1", None, "hi"),
+        compaction_entry(
+            "c1",
+            Some("u1"),
+            "summary",
+            "u1",
+            Some(json!({
+                "role": "system",
+                "content": [{ "type": "text", "text": "part one. " }, { "type": "text", "text": "part two." }],
+            })),
+        ),
+    ]));
+
+    assert_eq!(
+        history,
+        [
+            Message::System {
+                content: "part one. part two.".to_string()
+            },
+            compaction_summary("summary"),
+            user_message("hi"),
+        ]
+    );
+}
+
+#[test]
+fn system_messages_before_the_first_kept_entry_are_excluded() {
+    let (history, _) = project_json(json!([
+        message_entry(
+            "s1",
+            None,
+            json!({ "role": "system", "content": "", "sections": { "preamble": "p" } }),
+        ),
+        user_entry("u1", Some("s1"), "old"),
+        user_entry("u2", Some("u1"), "kept"),
+        compaction_entry(
+            "c1",
+            Some("u2"),
+            "summary",
+            "u2",
+            Some(json!({ "role": "system", "content": "snapshot" })),
+        ),
+    ]));
+
+    // The old system message is not part of the model context anyway; the
+    // compaction's checkpoint replaces it.
+    assert_eq!(
+        history,
+        [
+            Message::System {
+                content: "snapshot".to_string()
+            },
+            compaction_summary("summary"),
+            user_message("kept"),
+        ]
+    );
+}
+
+#[test]
+fn branch_summaries_and_custom_messages_become_user_messages() {
+    let (history, diagnostics) = project_json(json!([
+        user_entry("u1", None, "hello"),
+        {
+            "type": "branch_summary",
+            "id": "b1",
+            "parentId": "u1",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "fromId": "gone",
+            "summary": "the other branch broke imports",
+        },
+        {
+            "type": "custom_message",
+            "id": "m1",
+            "parentId": "b1",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "customType": "reminder",
+            "content": "remember the docs",
+            "display": true,
+        },
+        {
+            "type": "custom_message",
+            "id": "m2",
+            "parentId": "m1",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "customType": "reminder",
+            "content": [{ "type": "text", "text": "and the tests" }],
+            "display": false,
+        },
+        // A branch summary without text contributes nothing.
+        {
+            "type": "branch_summary",
+            "id": "b2",
+            "parentId": "m2",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "fromId": "gone",
+            "summary": "",
+        },
+    ]));
+
+    assert_eq!(
+        history,
+        [
+            user_message("hello"),
+            branch_summary_message("the other branch broke imports"),
+            user_message("remember the docs"),
+            user_message("and the tests"),
+        ]
+    );
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn context_edits_omit_and_replace_only_model_context() {
+    let entries = json_entries(json!([
+        user_entry("u1", None, "original question"),
+        tool_calls(
+            "a1",
+            Some("u1"),
+            json!([
+                { "type": "text", "text": "calling bash" },
+                { "type": "toolCall", "id": "call_1", "name": "bash", "arguments": { "command": "false" } },
+            ]),
+        ),
+        tool_result_entry("t1", Some("a1"), "call_1", "old output", true),
+        edit_entry("e1", Some("t1"), "u1", Value::Null),
+        edit_entry("e2", Some("e1"), "t1", json!({ "content": "new output" })),
+        edit_entry(
+            "e3",
+            Some("e2"),
+            "t1",
+            json!({ "content": [{ "type": "text", "text": "latest output" }] }),
+        ),
+        user_entry("u2", Some("e3"), "follow-up"),
+    ]));
+    let chain = entries.iter().collect::<Vec<_>>();
+    let mut diagnostics = Diagnostics::new();
+    let history = project(&chain, &mut diagnostics);
+
+    assert_eq!(
+        history,
+        [
+            Message::Assistant {
+                content: Some("calling bash".to_string()),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: json!({ "command": "false" }),
+                }],
+            },
+            Message::ToolResult {
+                tool_call_id: "call_1".to_string(),
+                name: "bash".to_string(),
+                content: "latest output".to_string(),
+                is_error: true,
+            },
+            user_message("follow-up"),
+        ]
+    );
+
+    // The edit changed only the projection; the stored entries are untouched.
+    assert_eq!(entries.len(), 7);
+    assert_eq!(
+        entries[2].message(),
+        Some(SessionMessage::tool_result(
+            "call_1",
+            "bash",
+            "old output",
+            true,
+            None,
+            1
+        ))
+    );
+    assert_eq!(
+        entries[0].message(),
+        Some(SessionMessage::user("original question", 1))
+    );
+}
+
+#[test]
+fn edits_cannot_touch_summaries_or_entries_outside_the_context() {
+    let (history, _) = project_json(json!([
+        user_entry("u1", None, "summarized away"),
+        user_entry("u2", Some("u1"), "kept"),
+        compaction_entry("c1", Some("u2"), "the summary", "u2", None),
+        edit_entry("e1", Some("c1"), "u1", Value::Null),
+        edit_entry(
+            "e2",
+            Some("e1"),
+            "c1",
+            json!({ "content": "rewritten checkpoint" }),
+        ),
+    ]));
+
+    assert_eq!(
+        history,
+        [compaction_summary("the summary"), user_message("kept"),]
+    );
+}
+
+#[test]
+fn replacing_assistant_content_drops_its_tool_calls() {
+    // pi replaces only `content`; an assistant's tool calls live inside it, so a
+    // string replacement leaves a plain text message.
+    let (history, _) = project_json(json!([
+        user_entry("u1", None, "go"),
+        tool_calls(
+            "a1",
+            Some("u1"),
+            json!([
+                { "type": "text", "text": "calling bash" },
+                { "type": "toolCall", "id": "call_1", "name": "bash", "arguments": { "command": "true" } },
+            ]),
+        ),
+        edit_entry(
+            "e1",
+            Some("a1"),
+            "a1",
+            json!({ "content": "edited without the call" }),
+        ),
+        tool_result_entry("t1", Some("e1"), "call_1", "ok", false),
+    ]));
+
+    assert_eq!(
+        history,
+        [
+            user_message("go"),
+            assistant_text("edited without the call"),
+            Message::ToolResult {
+                tool_call_id: "call_1".to_string(),
+                name: "bash".to_string(),
+                content: "ok".to_string(),
+                is_error: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn missing_tool_results_are_not_synthesized_for_omitted_calls() {
+    let call = json!([
+        { "type": "text", "text": "running both" },
+        { "type": "toolCall", "id": "call_a", "name": "bash", "arguments": { "command": "a" } },
+        { "type": "toolCall", "id": "call_b", "name": "read", "arguments": { "path": "b" } },
+    ]);
+
+    // Without an edit the interrupted assistant still gets its missing results.
+    let (repaired, _) = project_json(json!([
+        user_entry("u1", None, "run both"),
+        tool_calls("a1", Some("u1"), call.clone()),
+    ]));
+    assert_eq!(repaired.len(), 4);
+    assert_eq!(
+        repaired[2],
+        Message::ToolResult {
+            tool_call_id: "call_a".to_string(),
+            name: "bash".to_string(),
+            content: MISSING_TOOL_RESULT.to_string(),
+            is_error: true,
+        }
+    );
+    assert_eq!(
+        repaired[3],
+        Message::ToolResult {
+            tool_call_id: "call_b".to_string(),
+            name: "read".to_string(),
+            content: MISSING_TOOL_RESULT.to_string(),
+            is_error: true,
+        }
+    );
+
+    // An omitted assistant contributes no calls, so no results are invented.
+    let (omitted, _) = project_json(json!([
+        user_entry("u1", None, "run both"),
+        tool_calls("a1", Some("u1"), call),
+        edit_entry("e1", Some("a1"), "a1", Value::Null),
+    ]));
+    assert_eq!(omitted, [user_message("run both")]);
+}
+
+#[test]
+fn pending_assistants_and_bookkeeping_entries_do_not_enter_context() {
+    let stamp = "2026-01-01T00:00:00.000Z";
+    let (history, diagnostics) = project_json(json!([
+        {
+            "type": "usage",
+            "id": "x1",
+            "parentId": null,
+            "timestamp": stamp,
+            "kind": "cache_warm",
+            "provider": "openai",
+            "model": "gpt-5.1",
+            "usage": {},
+        },
+        {
+            "type": "custom",
+            "id": "x2",
+            "parentId": "x1",
+            "timestamp": stamp,
+            "customType": "demo.state",
+            "data": { "step": 1 },
+        },
+        {
+            "type": "label",
+            "id": "x3",
+            "parentId": "x2",
+            "timestamp": stamp,
+            "targetId": "x1",
+            "label": "start",
+        },
+        {
+            "type": "model_change",
+            "id": "x4",
+            "parentId": "x3",
+            "timestamp": stamp,
+            "provider": "openai",
+            "modelId": "gpt-5.2",
+        },
+        {
+            "type": "thinking_level_change",
+            "id": "x5",
+            "parentId": "x4",
+            "timestamp": stamp,
+            "thinkingLevel": "high",
+        },
+        {
+            "type": "session_info",
+            "id": "x6",
+            "parentId": "x5",
+            "timestamp": stamp,
+            "name": "demo",
+        },
+        assistant_entry("a1", Some("x6"), json!([{ "type": "text", "text": "partial" }]), "pending"),
+        {
+            "type": "custom_message",
+            "id": "m1",
+            "parentId": "a1",
+            "timestamp": stamp,
+            "customType": "reminder",
+            "content": "remember the tests",
+            "display": true,
+        },
+        user_entry("u1", Some("m1"), "final"),
+    ]));
+
+    assert_eq!(
+        history,
+        [user_message("remember the tests"), user_message("final")]
+    );
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn unknown_context_entry_types_warn_once() {
+    let stamp = "2026-01-01T00:00:00.000Z";
+    let (history, diagnostics) = project_json(json!([
+        user_entry("u1", None, "hi"),
+        { "type": "mystery", "id": "z1", "parentId": "u1", "timestamp": stamp },
+        { "type": "mystery", "id": "z2", "parentId": "z1", "timestamp": stamp },
+    ]));
+
+    assert_eq!(history, [user_message("hi")]);
+    assert_eq!(
+        diagnostics.messages(),
+        ["unknown session entry type 'mystery' is ignored"]
+    );
+}

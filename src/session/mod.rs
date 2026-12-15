@@ -1,11 +1,12 @@
-//! Session persistence and linear restore (spec section 10).
+//! Session persistence and context projection (spec section 10).
 //!
 //! A [`Session`] owns either one append-only JSONL file with an exclusive lock or
-//! an in-memory entry list (`--no-session`). Ticket 08 writes the pi v3 entry
-//! types picro produces today (`message`, `system`, `usage`,
-//! `model_change`, `thinking_level_change`, `session_info`) and restores the
-//! linear parent chain into provider messages. Compaction and `context_edit`
-//! projection arrive with later tickets.
+//! an in-memory entry list (`--no-session`). picro writes the pi v3 entry types it
+//! produces today (`message`, `system`, `usage`, `model_change`,
+//! `thinking_level_change`, `session_info`) and rebuilds the provider context from
+//! the current leaf: the latest `compaction` on the branch decides which earlier
+//! entries survive, `context_edit` entries rewrite or omit contributions, and
+//! `branch_summary`/`custom_message` entries become user-visible messages.
 
 pub mod entry;
 pub mod paths;
@@ -31,21 +32,7 @@ pub use entry::{
 pub use paths::{SESSION_DIR_ENV, default_session_dir, encode_session_cwd, session_file_name};
 pub use store::Store;
 
-use entry::SystemDiff;
-
-const KNOWN_ENTRY_TYPES: [&str; 11] = [
-    "message",
-    "model_change",
-    "thinking_level_change",
-    "usage",
-    "session_info",
-    "compaction",
-    "branch_summary",
-    "custom",
-    "custom_message",
-    "label",
-    "context_edit",
-];
+use entry::{SystemDiff, UserContent};
 
 /// Current UTC time as `2026-01-01T00:00:00.000Z`.
 pub fn now_iso() -> String {
@@ -813,61 +800,325 @@ fn sanitize_name(name: &str) -> String {
 /// Placeholder result for a tool call that has no stored result.
 const MISSING_TOOL_RESULT: &str = "No result was recorded for this tool call.";
 
-/// Convert the linear parent chain into provider messages.
+/// Wrapper pi puts around a compaction summary that reaches the model.
+const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
+
+/// Wrapper pi puts around a branch summary that reaches the model.
+const BRANCH_SUMMARY_PREFIX: &str =
+    "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+const BRANCH_SUMMARY_SUFFIX: &str = "</summary>";
+
+/// One entry's contribution to the model context, before interrupted-history
+/// repair turns it into provider messages.
+#[derive(Debug, Clone, PartialEq)]
+enum ContextItem {
+    /// A user message whose content a `context_edit` may replace.
+    User(String),
+    /// An assistant message; its blocks still carry thinking and tool calls.
+    Assistant { content: Vec<ContentBlock> },
+    /// A tool result; its metadata survives a content replacement.
+    ToolResult {
+        tool_call_id: String,
+        name: String,
+        content: Vec<ContentBlock>,
+        is_error: bool,
+    },
+    /// A compaction or branch summary; no edit can rewrite it.
+    Summary(String),
+    /// A system checkpoint copied from a compaction entry.
+    System(String),
+}
+
+/// A parsed `context_edit` replacement.
+#[derive(Debug, Clone, PartialEq)]
+enum ContextEdit {
+    /// `replacement: null` removes the target from the model context.
+    Omit,
+    /// `replacement.content` replaces the target's content only.
+    Replace(UserContent),
+}
+
+/// The active, compaction-aware entries of the current branch.
+///
+/// With a compaction on the path, the compaction entry comes first, then the
+/// entries from `firstKeptEntryId` up to the compaction (system messages are
+/// excluded there), then every entry after the compaction. Without one the whole
+/// path is active.
+fn build_context_entries<'a>(path: &[&'a Entry]) -> Vec<&'a Entry> {
+    let Some(compaction_index) = path
+        .iter()
+        .rposition(|entry| entry.entry_type == "compaction")
+    else {
+        return path.to_vec();
+    };
+
+    let compaction = path[compaction_index];
+    let first_kept = compaction
+        .data
+        .get("firstKeptEntryId")
+        .and_then(Value::as_str);
+
+    let mut context = vec![compaction];
+    let mut found_first_kept = false;
+    for entry in &path[..compaction_index] {
+        if Some(entry.id.as_str()) == first_kept {
+            found_first_kept = true;
+        }
+        if found_first_kept && !is_system_message(entry) {
+            context.push(entry);
+        }
+    }
+    context.extend_from_slice(&path[compaction_index + 1..]);
+    context
+}
+
+/// Whether a `message` entry carries a system message.
+fn is_system_message(entry: &Entry) -> bool {
+    matches!(entry.message(), Some(SessionMessage::System { .. }))
+}
+
+/// The latest `context_edit` per target inside the active context.
+fn context_edits<'a>(context: &[&'a Entry]) -> BTreeMap<&'a str, ContextEdit> {
+    let mut edits = BTreeMap::new();
+    for entry in context {
+        if entry.entry_type != "context_edit" {
+            continue;
+        }
+        let Some(target) = entry.data.get("targetId").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(edit) = parse_context_edit(entry) {
+            // A later edit of the same target wins.
+            edits.insert(target, edit);
+        }
+    }
+    edits
+}
+
+/// Parse `replacement: null | { content }` into an applicable edit.
+fn parse_context_edit(entry: &Entry) -> Option<ContextEdit> {
+    let replacement = entry.data.get("replacement")?;
+    if replacement.is_null() {
+        return Some(ContextEdit::Omit);
+    }
+    let content = replacement.get("content")?;
+    serde_json::from_value::<UserContent>(content.clone())
+        .ok()
+        .map(ContextEdit::Replace)
+}
+
+/// Convert the current branch into provider messages.
 ///
 /// Two kinds of interrupted history are repaired so the result is acceptable to
 /// a provider: an assistant message with no text, thinking, or tool calls is
 /// skipped, and every tool call without a stored result gets an error result
-/// before the next non-tool-result message.
+/// before the next non-tool-result message. Entries dropped by compaction or by
+/// a `context_edit` never contribute messages, so they never trigger that repair.
 fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
+    let context = build_context_entries(chain);
+    let edits = context_edits(&context);
+    let mut items = Vec::new();
+
+    for (index, entry) in context.iter().enumerate() {
+        match entry.entry_type.as_str() {
+            "message" => {
+                project_message(entry, edits.get(entry.id.as_str()), &mut items, diagnostics)
+            }
+            "custom_message" => {
+                if let Some(item) = project_custom_message(entry, edits.get(entry.id.as_str())) {
+                    items.push(item);
+                }
+            }
+            "compaction" => {
+                // An older compaction can survive inside the kept range; only the
+                // newest one at index zero contributes a checkpoint and summary.
+                if index == 0 {
+                    items.extend(project_compaction(entry));
+                }
+            }
+            "branch_summary" => {
+                let summary = entry
+                    .data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|summary| !summary.is_empty());
+                if let Some(summary) = summary {
+                    items.push(ContextItem::Summary(format!(
+                        "{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"
+                    )));
+                }
+            }
+            "usage"
+            | "custom"
+            | "label"
+            | "model_change"
+            | "thinking_level_change"
+            | "session_info"
+            | "context_edit" => {}
+            other => {
+                diagnostics.warn_once(format!("unknown session entry type '{other}' is ignored"))
+            }
+        }
+    }
+
+    to_messages(items, diagnostics)
+}
+
+/// Project one `message` entry, applying its content edit if any.
+fn project_message(
+    entry: &Entry,
+    edit: Option<&ContextEdit>,
+    items: &mut Vec<ContextItem>,
+    diagnostics: &mut Diagnostics,
+) {
+    let Some(message) = entry.message() else {
+        diagnostics.warn_once(format!(
+            "ignoring an unreadable session message (entry {})",
+            entry.id
+        ));
+        return;
+    };
+
+    if matches!(edit, Some(ContextEdit::Omit)) {
+        return;
+    }
+
+    match message {
+        SessionMessage::User { content, .. } => {
+            items.push(ContextItem::User(
+                replace_user_content(content, edit).text(),
+            ));
+        }
+        SessionMessage::Assistant {
+            content,
+            stop_reason,
+            ..
+        } => {
+            if stop_reason == "pending" {
+                return;
+            }
+            items.push(ContextItem::Assistant {
+                content: replace_blocks(content, edit),
+            });
+        }
+        SessionMessage::ToolResult {
+            tool_call_id,
+            tool_name,
+            content,
+            is_error,
+            ..
+        } => items.push(ContextItem::ToolResult {
+            tool_call_id,
+            name: tool_name,
+            content: replace_blocks(content, edit),
+            is_error,
+        }),
+        SessionMessage::System { .. } | SessionMessage::Unknown => {}
+    }
+}
+
+/// Project one `custom_message` entry; its content reaches the model as a user
+/// message and can be edited like one.
+fn project_custom_message(entry: &Entry, edit: Option<&ContextEdit>) -> Option<ContextItem> {
+    if matches!(edit, Some(ContextEdit::Omit)) {
+        return None;
+    }
+
+    let content = entry
+        .data
+        .get("content")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<UserContent>(value).ok())
+        .unwrap_or_default();
+    Some(ContextItem::User(
+        replace_user_content(content, edit).text(),
+    ))
+}
+
+/// Project the newest `compaction`: an optional system checkpoint followed by the
+/// summary pi shows the model.
+fn project_compaction(entry: &Entry) -> Vec<ContextItem> {
+    let mut items = Vec::new();
+    if let Some(system) = entry.data.get("systemMessage") {
+        items.push(ContextItem::System(system_content(system)));
+    }
+
+    let summary = entry
+        .data
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    items.push(ContextItem::Summary(format!(
+        "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"
+    )));
+    items
+}
+
+/// The text of a stored system message (`content` is a string or text blocks).
+fn system_content(system: &Value) -> String {
+    match system.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(content) => serde_json::from_value::<Vec<ContentBlock>>(content.clone())
+            .map(|blocks| text_of(&blocks))
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+/// Replace a user message's content when an edit applies.
+fn replace_user_content(content: UserContent, edit: Option<&ContextEdit>) -> UserContent {
+    match edit {
+        Some(ContextEdit::Replace(replacement)) => replacement.clone(),
+        _ => content,
+    }
+}
+
+/// Replace a block message's content when an edit applies.
+///
+/// pi normalizes a string replacement for assistant and tool-result content to a
+/// single text block, so a replaced assistant loses its tool calls.
+fn replace_blocks(content: Vec<ContentBlock>, edit: Option<&ContextEdit>) -> Vec<ContentBlock> {
+    match edit {
+        Some(ContextEdit::Replace(replacement)) => replacement.clone().into_blocks(),
+        _ => content,
+    }
+}
+
+/// Concatenated text of the text blocks in `blocks`.
+fn text_of(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Turn projected items into provider messages, repairing interrupted history.
+fn to_messages(items: Vec<ContextItem>, diagnostics: &mut Diagnostics) -> Vec<Message> {
     let mut messages = Vec::new();
     // Tool calls of the last assistant message that still need a result.
     let mut pending: Vec<(String, String)> = Vec::new();
 
-    for entry in chain {
-        if !KNOWN_ENTRY_TYPES.contains(&entry.entry_type.as_str()) {
-            diagnostics.warn_once(format!(
-                "unknown session entry type '{}' is ignored",
-                entry.entry_type
-            ));
-            continue;
-        }
-
-        if entry.entry_type != "message" {
-            continue;
-        }
-
-        let Some(message) = entry.message() else {
-            diagnostics.warn_once(format!(
-                "ignoring an unreadable session message (entry {})",
-                entry.id
-            ));
-            continue;
-        };
-
-        match message {
-            SessionMessage::User { content, .. } => {
+    for item in items {
+        match item {
+            ContextItem::User(content) => {
                 flush_missing_results(&mut messages, &mut pending);
-                messages.push(Message::User {
-                    content: content.text(),
-                });
+                messages.push(Message::User { content });
             }
-            SessionMessage::Assistant {
-                content,
-                stop_reason,
-                ..
-            } => {
+            ContextItem::Summary(content) => {
                 flush_missing_results(&mut messages, &mut pending);
-                if stop_reason == "pending" {
-                    continue;
-                }
-                let text = content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>();
+                messages.push(Message::User { content });
+            }
+            ContextItem::System(content) => {
+                flush_missing_results(&mut messages, &mut pending);
+                messages.push(Message::System { content });
+            }
+            ContextItem::Assistant { content } => {
+                flush_missing_results(&mut messages, &mut pending);
+                let text = text_of(&content);
                 let tool_calls = content
                     .iter()
                     .filter_map(|block| match block {
@@ -902,29 +1153,20 @@ fn project(chain: &[&Entry], diagnostics: &mut Diagnostics) -> Vec<Message> {
                     tool_calls,
                 });
             }
-            SessionMessage::ToolResult {
+            ContextItem::ToolResult {
                 tool_call_id,
-                tool_name,
+                name,
                 content,
                 is_error,
-                ..
             } => {
                 pending.retain(|(id, _)| id != &tool_call_id);
-                let text = content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>();
                 messages.push(Message::ToolResult {
                     tool_call_id,
-                    name: tool_name,
-                    content: text,
+                    name,
+                    content: text_of(&content),
                     is_error,
                 });
             }
-            SessionMessage::System { .. } | SessionMessage::Unknown => {}
         }
     }
 

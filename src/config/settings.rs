@@ -24,6 +24,9 @@ pub struct Settings {
     pub model_thinking_levels: BTreeMap<String, Option<ThinkingLevel>>,
     pub enabled_models: Vec<String>,
     pub default_tools: Option<Vec<String>>,
+    /// `sessionDir`: an explicit session directory, used before the default
+    /// under the agent directory (spec sections 5.3 and 10.7).
+    pub session_dir: Option<PathBuf>,
     /// Shell used by the `bash` tool; falls back to `$SHELL`, `/bin/bash`, then
     /// `/bin/sh` when unset (spec sections 5.3 and 8.3).
     pub shell_path: Option<String>,
@@ -82,6 +85,7 @@ struct RawSettings {
     model_thinking_levels: Option<BTreeMap<String, Option<String>>>,
     enabled_models: Option<Vec<String>>,
     default_tools: Option<Vec<String>>,
+    session_dir: Option<String>,
     shell_path: Option<String>,
     shell_command_prefix: Option<String>,
 }
@@ -259,6 +263,7 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         model_thinking_levels,
         enabled_models: raw.enabled_models.unwrap_or_default(),
         default_tools: raw.default_tools,
+        session_dir: raw.session_dir.map(PathBuf::from),
         shell_path: raw.shell_path,
         shell_command_prefix: raw.shell_command_prefix,
     })
@@ -339,6 +344,22 @@ mod tests {
             Some(vec!["read".to_string(), "+bash".to_string()])
         );
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_the_session_directory() {
+        let (settings, warnings) = parse_json(json!({ "sessionDir": "/tmp/sessions" }));
+        assert_eq!(settings.session_dir, Some(PathBuf::from("/tmp/sessions")));
+        assert!(warnings.is_empty());
+
+        let (settings, _) = parse_json(json!({ "sessionDir": "relative/sessions" }));
+        assert_eq!(
+            settings.session_dir,
+            Some(PathBuf::from("relative/sessions"))
+        );
+
+        let (settings, _) = parse_json(json!({}));
+        assert_eq!(settings.session_dir, None);
     }
 
     #[test]

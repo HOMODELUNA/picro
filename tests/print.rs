@@ -98,6 +98,21 @@ fn cli_with_context_files(agent: &Path, extra: &[&str]) -> Cli {
 }
 
 fn cli_with(agent: &Path, extra: &[&str], no_context_files: bool) -> Cli {
+    cli_args(agent, extra, no_context_files, true)
+}
+
+/// CLI for tests that exercise session persistence.
+fn cli_with_session(agent: &Path, session_dir: &Path, extra: &[&str]) -> Cli {
+    let mut args = vec![
+        "--session-dir".to_string(),
+        session_dir.display().to_string(),
+    ];
+    args.extend(extra.iter().map(|value| value.to_string()));
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    cli_args(agent, &refs, true, false)
+}
+
+fn cli_args(agent: &Path, extra: &[&str], no_context_files: bool, no_session: bool) -> Cli {
     let mut args = vec![
         "picro".to_string(),
         "--agent-dir".to_string(),
@@ -107,6 +122,10 @@ fn cli_with(agent: &Path, extra: &[&str], no_context_files: bool) -> Cli {
     ];
     if no_context_files {
         args.push("--no-context-files".to_string());
+    }
+    if no_session {
+        // Existing tests care about prompts, tools, and output, not the file.
+        args.push("--no-session".to_string());
     }
     args.extend(extra.iter().map(|value| value.to_string()));
     Cli::try_parse_normalized_from(args).expect("arguments should parse")
@@ -712,4 +731,279 @@ fn file_arguments_are_not_implemented_yet() {
     );
     assert_eq!(stdout, "");
     assert!(provider.requests().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Session persistence (spec section 10)
+// ---------------------------------------------------------------------------
+
+fn session_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = std::fs::read_dir(dir)
+        .expect("session directory")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+fn session_lines(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .expect("session file")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid JSON line"))
+        .collect()
+}
+
+fn messages_with_role<'a>(
+    lines: &'a [serde_json::Value],
+    role: &str,
+) -> Vec<&'a serde_json::Value> {
+    lines
+        .iter()
+        .filter(|line| line["type"] == "message" && line["message"]["role"] == role)
+        .collect()
+}
+
+#[test]
+fn a_run_persists_a_pi_v3_session_by_default() {
+    let agent = agent_dir();
+    let sessions = tempfile::tempdir().expect("session dir");
+    let cli = cli_with_session(agent.path(), sessions.path(), &["--name", "my run", "hi"]);
+    let provider = FauxProvider::new(vec![
+        text_end("Hello"),
+        StreamEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: Usage {
+                input: 7,
+                output: 2,
+                total_tokens: 9,
+                ..Usage::default()
+            },
+            response_model: Some("faux-1-2026".to_string()),
+        },
+    ]);
+
+    let (result, stdout) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(stdout, "Hello\n");
+
+    let files = session_files(sessions.path());
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.ends_with(".jsonl"));
+    assert!(!name.trim_end_matches(".jsonl").contains([':', '.']));
+
+    let lines = session_lines(&files[0]);
+    let header = &lines[0];
+    assert_eq!(header["type"], "session");
+    assert_eq!(header["version"], 3);
+    assert_eq!(
+        header["cwd"].as_str().unwrap(),
+        std::env::current_dir().unwrap().display().to_string()
+    );
+    assert!(name.ends_with(&format!("_{}.jsonl", header["id"].as_str().unwrap())));
+
+    // session_info comes right after the header, before the system entry.
+    assert_eq!(lines[1]["type"], "session_info");
+    assert_eq!(lines[1]["name"], "my run");
+
+    // The first system entry carries every section and every tool declaration.
+    let system = &lines[2]["message"];
+    assert_eq!(system["role"], "system");
+    assert_eq!(system["content"], "");
+    let section_keys = system["sections"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in ["preamble", "tools", "rules", "docs", "cwd"] {
+        assert!(section_keys.iter().any(|value| value == key), "{key}");
+    }
+    assert_eq!(system["toolsAdded"].as_array().unwrap().len(), 4);
+    for tool in system["toolsAdded"].as_array().unwrap() {
+        assert!(tool.get("name").is_some());
+        assert!(tool.get("description").is_some());
+        assert!(tool.get("parameters").is_some());
+        assert!(tool.get("summary").is_none());
+    }
+
+    let user = &lines[3]["message"];
+    assert_eq!(user["role"], "user");
+    assert_eq!(user["content"], "hi");
+    assert!(user["timestamp"].is_i64());
+
+    let assistant = &lines[4]["message"];
+    assert_eq!(assistant["role"], "assistant");
+    assert_eq!(assistant["api"], "openai-completions");
+    assert_eq!(assistant["provider"], "faux");
+    assert_eq!(assistant["model"], "faux-1");
+    assert_eq!(assistant["responseModel"], "faux-1-2026");
+    assert_eq!(assistant["stopReason"], "stop");
+    assert_eq!(assistant["content"][0]["type"], "text");
+    assert_eq!(assistant["content"][0]["text"], "Hello");
+    assert_eq!(assistant["usage"]["input"], 7);
+    assert_eq!(assistant["usage"]["totalTokens"], 9);
+    assert_eq!(assistant["usage"]["cost"]["total"], 0.0);
+    assert!(assistant["timestamp"].is_i64());
+
+    assert_eq!(lines[5]["type"], "usage");
+    assert_eq!(lines[5]["usage"]["input"], 7);
+    assert_eq!(lines[5]["usage"]["output"], 2);
+    assert_eq!(lines[5]["usage"]["totalTokens"], 9);
+
+    // Every entry is an 8-character hex ID in one linear parent chain.
+    for (index, line) in lines.iter().enumerate().skip(1) {
+        let id = line["id"].as_str().unwrap();
+        assert_eq!(id.len(), 8);
+        assert!(id.chars().all(|character| character.is_ascii_hexdigit()));
+        let expected_parent = if index == 1 {
+            None
+        } else {
+            Some(lines[index - 1]["id"].as_str().unwrap())
+        };
+        assert_eq!(line["parentId"].as_str(), expected_parent, "line {index}");
+    }
+}
+
+#[test]
+fn continue_sends_the_persisted_history() {
+    let agent = agent_dir();
+    let sessions = tempfile::tempdir().expect("session dir");
+
+    let first = cli_with_session(agent.path(), sessions.path(), &["first"]);
+    let provider = FauxProvider::new(vec![text_end("one"), done(StopReason::Stop)]);
+    let (result, stdout) = run(&first, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(stdout, "one\n");
+
+    let second = cli_with_session(agent.path(), sessions.path(), &["--continue", "second"]);
+    let provider = FauxProvider::new(vec![text_end("two"), done(StopReason::Stop)]);
+    let (result, stdout) = run(&second, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(stdout, "two\n");
+
+    let request = &provider.requests()[0];
+    assert_eq!(user_messages(request), ["first", "second"]);
+    assert_eq!(
+        request
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::System { .. }))
+            .count(),
+        1
+    );
+    match &request.messages[2] {
+        Message::Assistant { content, .. } => assert_eq!(content.as_deref(), Some("one")),
+        other => panic!("expected the previous assistant message, got {other:?}"),
+    }
+
+    // The second run appended to the same file and did not repeat the system
+    // entry, because the prompt did not change.
+    let files = session_files(sessions.path());
+    assert_eq!(files.len(), 1);
+    let lines = session_lines(&files[0]);
+    assert_eq!(messages_with_role(&lines, "system").len(), 1);
+    assert_eq!(messages_with_role(&lines, "user").len(), 2);
+    assert_eq!(messages_with_role(&lines, "assistant").len(), 2);
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "usage").count(),
+        2
+    );
+}
+
+#[test]
+fn the_bash_tool_sees_the_pi_session_variables() {
+    let agent = agent_dir();
+    let sessions = tempfile::tempdir().expect("session dir");
+    let cli = cli_with_session(agent.path(), sessions.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![
+            tool_call(
+                "call-1",
+                "bash",
+                serde_json::json!({
+                    "command": r#"printf '%s|%s' "$PI_SESSION_ID" "${PI_SESSION_FILE:-unset}""#
+                }),
+            ),
+            done(StopReason::ToolUse),
+        ],
+        vec![text_end("ok"), done(StopReason::Stop)],
+    ]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let file = session_files(sessions.path()).pop().expect("session file");
+    let lines = session_lines(&file);
+    let id = lines[0]["id"].as_str().unwrap().to_string();
+    let output = messages_with_role(&lines, "toolResult")[0]["message"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(output, format!("{id}|{}", file.display()));
+}
+
+#[test]
+fn a_memory_session_exports_only_the_session_id() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::scripted(vec![
+        vec![
+            tool_call(
+                "call-1",
+                "bash",
+                serde_json::json!({
+                    "command": r#"printf '%s|%s' "$PI_SESSION_ID" "${PI_SESSION_FILE:-unset}""#
+                }),
+            ),
+            done(StopReason::ToolUse),
+        ],
+        vec![text_end("ok"), done(StopReason::Stop)],
+    ]);
+
+    let (result, _) = run(&cli, None, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    let output = match &provider.requests()[1].messages[3] {
+        Message::ToolResult { content, .. } => content.clone(),
+        other => panic!("expected a tool result, got {other:?}"),
+    };
+    let (id, file) = output.split_once('|').expect("id|file");
+    assert_eq!(id.len(), 36);
+    assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    assert_eq!(file, "unset");
+}
+
+#[test]
+fn a_provider_error_still_persists_the_assistant_message() {
+    let agent = agent_dir();
+    let sessions = tempfile::tempdir().expect("session dir");
+    let cli = cli_with_session(agent.path(), sessions.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![
+        text_end("partial"),
+        StreamEvent::Error {
+            message: "boom".to_string(),
+            retryable: false,
+        },
+    ]);
+
+    let (result, stdout) = run(&cli, None, &provider);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(stdout, "");
+
+    let file = session_files(sessions.path()).pop().expect("session file");
+    let lines = session_lines(&file);
+    let assistant = messages_with_role(&lines, "assistant");
+    assert_eq!(assistant.len(), 1);
+    assert_eq!(assistant[0]["message"]["errorMessage"], "boom");
+    assert_eq!(assistant[0]["message"]["stopReason"], "error");
+    assert_eq!(assistant[0]["message"]["content"][0]["text"], "partial");
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "usage").count(),
+        1
+    );
 }

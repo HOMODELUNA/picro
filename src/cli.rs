@@ -287,6 +287,10 @@ impl Cli {
             ));
         }
 
+        if let Some(id) = &self.session_id {
+            crate::session::validate_id(id)?;
+        }
+
         if let Some(tui_mode) = self.tui_mode.as_deref() {
             if tui_mode == "fullscreen" {
                 return Err(AppError::unsupported("--tui-mode fullscreen"));

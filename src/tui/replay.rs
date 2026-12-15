@@ -490,6 +490,39 @@ mod tests {
         assert_eq!(tools[0].duration, None);
     }
 
+    /// The ticket asks for a replay-order test on the pi session fixture, not
+    /// just on a session this test process built: the fixture is what a real
+    /// `pi` 1.10.0 file looks like.
+    #[test]
+    fn the_pi_linear_fixture_replays_in_entry_order() {
+        let (_dir, session) = open_fixture("linear.jsonl");
+
+        let transcript = replayed(&session.replay_entries(), false);
+
+        assert_eq!(
+            blocks(&transcript),
+            vec![
+                (LineKind::User, "List the files.".to_string()),
+                (LineKind::Assistant, "Running ls.".to_string()),
+                (LineKind::Tool, r#"bash({"command":"ls"})"#.to_string()),
+                (LineKind::ToolResult, "  a.txt".to_string()),
+                (LineKind::ToolResult, "  b.txt".to_string()),
+                (
+                    LineKind::Assistant,
+                    "Two files: a.txt and b.txt.".to_string()
+                ),
+            ]
+        );
+
+        let tools = transcript.tools();
+        assert_eq!(tools.len(), 1, "the call and its result share one card");
+        assert_eq!(tools[0].result, "a.txt\nb.txt");
+        assert_eq!(
+            tools[0].state,
+            super::super::tool_render::ToolState::Success
+        );
+    }
+
     #[test]
     fn thinking_replays_unless_it_is_hidden() {
         let mut session = Session::in_memory(Path::new("/work/project"), Some("thinking")).unwrap();

@@ -205,14 +205,14 @@ impl UiState {
                 self.scroll.wheel_down();
                 true
             }
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.click(mouse.column as usize, mouse.row as usize)
-            }
+            MouseEventKind::Down(MouseButton::Left) => self.click(mouse.row as usize),
             _ => false,
         }
     }
 
-    fn click(&mut self, _column: usize, row: usize) -> bool {
+    /// Hover state and column-wise hit targets do not exist yet, so a click is
+    /// resolved by row alone and never reaches the editor.
+    fn click(&mut self, row: usize) -> bool {
         // The transcript occupies the rows above the dock. `viewport_height`
         // is measured by the last draw, so a click below it belongs to the
         // dock and never to a transcript block.

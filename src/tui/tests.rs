@@ -963,3 +963,200 @@ fn inline_golden_scenarios_cover_the_parity_elements() {
         ["120x40", "80x24", "40x15"]
     );
 }
+
+/// One Fullscreen layout scenario. Only the visible frame is captured, so the
+/// fixtures prove the transcript fills the area above the dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenScenario {
+    Startup,
+    Transcript,
+    Scrolled,
+}
+
+impl FullscreenScenario {
+    const ALL: [Self; 3] = [Self::Startup, Self::Transcript, Self::Scrolled];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Transcript => "transcript",
+            Self::Scrolled => "scrolled",
+        }
+    }
+
+    fn state(self) -> UiState {
+        let mut ui = ui(false, false);
+        ui.mode = ViewportMode::Fullscreen;
+        startup_lines(&ui);
+        match self {
+            Self::Startup => {}
+            Self::Transcript | Self::Scrolled => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("show the fullscreen transcript");
+                for index in 0..60 {
+                    ui.transcript
+                        .borrow_mut()
+                        .push(LineKind::Assistant, format!("assistant line {index}"));
+                }
+            }
+        }
+        ui
+    }
+}
+
+/// Initialize the scroll range for a scenario before the golden draw.
+///
+/// This mirrors the measurement `draw_fullscreen` performs, so the scrolled
+/// fixture is fixed rather than depending on the first frame's defaults.
+fn fullscreen_golden_state(scenario: FullscreenScenario, width: u16, height: u16) -> UiState {
+    let mut ui = scenario.state();
+    if scenario == FullscreenScenario::Scrolled {
+        let layout =
+            viewport::fullscreen_layout(height, ui.editor.line_count(), ui.completion.len());
+        let mut content_width = width as usize;
+        let overflowing =
+            ui.transcript.borrow().physical(content_width).len() > layout.transcript as usize;
+        if overflowing && content_width > 1 {
+            content_width -= 1;
+        }
+        let content = ui.transcript.borrow().physical(content_width).len();
+        ui.scroll.set_layout(content, layout.transcript as usize);
+        ui.scroll.scroll_up(5);
+    }
+    ui
+}
+
+#[test]
+fn fullscreen_golden_frames_match_every_parity_size() {
+    for (size, width, height) in GOLDEN_SIZES {
+        for scenario in FullscreenScenario::ALL {
+            let mut ui = fullscreen_golden_state(scenario, width, height);
+            let text = golden::snapshot_frame(width, height, |frame| {
+                render::draw_fullscreen(frame, &mut ui)
+            });
+            golden::assert_matches(
+                &text,
+                &golden::fixture_path(size, &format!("fullscreen-{}.txt", scenario.name())),
+            );
+        }
+    }
+}
+
+#[test]
+fn fullscreen_is_the_default_and_cli_overrides_the_setting() {
+    assert_eq!(
+        resolve_viewport_mode(None, ViewportMode::Fullscreen),
+        ViewportMode::Fullscreen
+    );
+    assert_eq!(
+        resolve_viewport_mode(None, ViewportMode::Inline),
+        ViewportMode::Inline
+    );
+    assert_eq!(
+        resolve_viewport_mode(Some("inline"), ViewportMode::Fullscreen),
+        ViewportMode::Inline
+    );
+    assert_eq!(
+        resolve_viewport_mode(Some("regular"), ViewportMode::Fullscreen),
+        ViewportMode::Inline
+    );
+    assert_eq!(
+        resolve_viewport_mode(Some("fullscreen"), ViewportMode::Inline),
+        ViewportMode::Fullscreen
+    );
+}
+
+#[test]
+fn fullscreen_transcript_fills_the_rows_above_the_dock() {
+    let mut ui = FullscreenScenario::Transcript.state();
+    let (text, cursor) = {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render::draw_fullscreen(frame, &mut ui))
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        (golden::frame_text(terminal.backend().buffer()), cursor)
+    };
+    let rows = rows(&text);
+    assert_eq!(rows.len(), 24);
+    // The transcript fills rows 0..22 while following the end, and the editor
+    // and status stay in the two-row dock.
+    let content = {
+        let full = ui.transcript.borrow().physical(80).len();
+        let width = if full > 22 { 79 } else { 80 };
+        ui.transcript.borrow().physical(width)
+    };
+    assert!(content.len() > 22);
+    let top = content.len() - 22;
+    let strip_bar = |row: &str| row.trim_end_matches(['│', '█']).trim_end().to_string();
+    assert_eq!(strip_bar(rows[0]), content[top].text);
+    assert_eq!(strip_bar(rows[21]), content[content.len() - 1].text);
+    assert_eq!(rows[22], "");
+    assert!(rows[23].starts_with("[openai/gpt-5.1"));
+    assert_eq!(cursor, ratatui::layout::Position { x: 0, y: 22 });
+}
+
+#[test]
+fn fullscreen_scrolling_is_wired_to_keys_and_the_mouse() {
+    let mut ui = FullscreenScenario::Transcript.state();
+    let content = ui.transcript.borrow().physical(80).len();
+    ui.scroll.set_layout(content, 10);
+    assert!(ui.scroll.follow_end());
+
+    ui.apply_scroll(keys::ScrollAction::LineUp);
+    assert!(!ui.scroll.follow_end());
+    assert_eq!(ui.scroll.offset_from_bottom(), 1);
+
+    ui.apply_scroll(keys::ScrollAction::PageUp);
+    assert_eq!(ui.scroll.offset_from_bottom(), 11);
+
+    ui.apply_scroll(keys::ScrollAction::End);
+    assert!(ui.scroll.follow_end());
+    assert_eq!(ui.scroll.offset_from_bottom(), 0);
+
+    let wheel = |kind| MouseEvent {
+        kind,
+        column: 0,
+        row: 0,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    assert!(ui.apply_mouse(wheel(MouseEventKind::ScrollUp)));
+    assert_eq!(ui.scroll.offset_from_bottom(), 3);
+    assert!(ui.apply_mouse(wheel(MouseEventKind::ScrollDown)));
+    assert!(ui.scroll.follow_end());
+    assert!(!ui.apply_mouse(wheel(MouseEventKind::Moved)));
+
+    // Inline mode ignores wheel events because it has no scroll viewport.
+    ui.mode = ViewportMode::Inline;
+    assert!(!ui.apply_mouse(wheel(MouseEventKind::ScrollUp)));
+    assert_eq!(ui.scroll.offset_from_bottom(), 0);
+}
+
+#[test]
+fn fullscreen_scroll_keys_leave_editor_text_alone() {
+    let mut ui = FullscreenScenario::Transcript.state();
+    ui.scroll.set_layout(100, 10);
+    ui.editor.set_text("draft");
+
+    // With text in the editor, Home/End/g/G keep their v1 editing behavior.
+    let action = handle_ui_key(
+        &mut ui,
+        crossterm::event::KeyEvent::new(KeyCode::Char('g'), crossterm::event::KeyModifiers::NONE),
+        false,
+    );
+    assert_eq!(action, KeyAction::Redraw);
+    assert_eq!(ui.editor.text(), "draftg");
+    assert_eq!(ui.scroll.offset_from_bottom(), 0);
+
+    // PgUp is unused by the editor, so it always scrolls the transcript.
+    let action = handle_ui_key(
+        &mut ui,
+        crossterm::event::KeyEvent::new(KeyCode::PageUp, crossterm::event::KeyModifiers::NONE),
+        false,
+    );
+    assert_eq!(action, KeyAction::Redraw);
+    assert_eq!(ui.editor.text(), "draftg");
+    assert_eq!(ui.scroll.offset_from_bottom(), 10);
+}

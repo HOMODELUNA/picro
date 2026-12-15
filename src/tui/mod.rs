@@ -1,10 +1,11 @@
-//! Inline ratatui chat UI (spec sections 11.1–11.7).
+//! Ratatui chat UI (spec sections 11.1–11.7 and 11.11).
 //!
-//! The viewport is appended below normal terminal scrollback; completed
-//! transcript lines are committed with `Terminal::insert_before` and only the
-//! last [`transcript::TAIL_LINES`] physical rows stay inside the viewport. No
-//! alternate screen is used. [`Transcript`], [`Editor`], and [`keys`] are pure
-//! so a future fullscreen viewport can reuse them with a different renderer.
+//! Two viewports share the transcript, editor, completion, and status state:
+//! Fullscreen (the v0.2 default) renders a transcript that fills the area above
+//! a bottom dock inside the alternate screen, while Inline keeps the v1
+//! behavior below normal terminal scrollback with `Terminal::insert_before`.
+//! [`Transcript`], [`Editor`], [`keys`], [`viewport`], and [`render`] are pure so
+//! both viewports render into `TestBackend` snapshots without a real terminal.
 //!
 //! This module owns only the real-terminal event loop. Rendering lives in
 //! [`render`] and is snapshot-tested with `TestBackend`.
@@ -22,6 +23,7 @@ pub mod status;
 pub mod terminal;
 pub mod tools;
 pub mod transcript;
+pub mod viewport;
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Stdout};
@@ -29,7 +31,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind,
+};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -49,11 +53,13 @@ use commands::{Command, Input};
 use completion::CompletionState;
 use editor::Editor;
 use keys::KeyAction;
+use keys::ScrollAction;
 use startup::StartupInfo;
 use status::Status;
 use terminal::TerminalGuard;
 use tools::ToolDisplay;
 use transcript::{LineKind, Transcript};
+use viewport::{ScrollView, ViewportMode};
 
 /// Mutable UI state shared by the renderer and the agent observer.
 pub struct UiState {
@@ -70,6 +76,10 @@ pub struct UiState {
     pub tools: Rc<RefCell<Option<ToolDisplay>>>,
     pub completion: CompletionState,
     pub no_color: bool,
+    /// Fullscreen transcript scroll state. Inline mode leaves it unused.
+    pub scroll: ScrollView,
+    /// The resolved viewport mode for this run.
+    pub mode: ViewportMode,
 }
 
 impl UiState {
@@ -82,6 +92,39 @@ impl UiState {
             tools: Rc::new(RefCell::new(None)),
             completion: CompletionState::new(),
             no_color,
+            scroll: ScrollView::new(),
+            mode: ViewportMode::Inline,
+        }
+    }
+
+    /// Apply a fullscreen scroll key.
+    pub fn apply_scroll(&mut self, action: ScrollAction) {
+        match action {
+            ScrollAction::LineUp => self.scroll.scroll_up(1),
+            ScrollAction::LineDown => self.scroll.scroll_down(1),
+            ScrollAction::PageUp => self.scroll.page_up(),
+            ScrollAction::PageDown => self.scroll.page_down(),
+            ScrollAction::Home => self.scroll.home(),
+            ScrollAction::End => self.scroll.end(),
+        }
+    }
+
+    /// Apply a mouse event. Only wheel scrolling is handled; returns whether the
+    /// frame needs a redraw.
+    pub fn apply_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if !self.mode.is_fullscreen() {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll.wheel_up();
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll.wheel_down();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -141,18 +184,20 @@ pub fn no_color_from_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
 }
 
-/// Run the inline UI until the user exits or SIGINT arrives.
+/// Run the UI until the user exits or SIGINT arrives.
 pub async fn run(
     provider: &dyn Provider,
     mut base: PreparedBase,
     initial_input: String,
 ) -> Result<i32, AppError> {
     let no_color = no_color_from_env();
+    let mode = resolved_viewport_mode(&base);
     let mut ui = UiState::new(
         Status::new(&base.request.model),
         base.hide_thinking_block,
         no_color,
     );
+    ui.mode = mode;
 
     let info = StartupInfo::new(
         &base.request.model.qualified_id(),
@@ -180,17 +225,20 @@ pub async fn run(
     ui.status.set_usage(&base.session.usage());
 
     terminal::install_panic_hook();
-    let _guard = TerminalGuard::new()?;
+    let _guard = TerminalGuard::new(mode)?;
 
     let size = crossterm::terminal::size()
         .map_err(|err| AppError::runtime(format!("cannot read the terminal size: {err}")))?;
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::with_options(
-        backend,
-        TerminalOptions {
-            viewport: Viewport::Inline(render::viewport_height(size.1)),
-        },
-    )
+    let mut terminal = match mode {
+        ViewportMode::Inline => Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Inline(render::viewport_height(size.1)),
+            },
+        ),
+        ViewportMode::Fullscreen => Terminal::new(backend),
+    }
     .map_err(|err| AppError::runtime(format!("cannot start the TUI: {err}")))?;
 
     let mut events = EventStream::new();
@@ -199,7 +247,7 @@ pub async fn run(
     let mut pending = Pending::None;
 
     loop {
-        redraw(&mut terminal, &ui)?;
+        redraw(&mut terminal, &mut ui)?;
 
         let action = tokio::select! {
             maybe = events.next() => idle_event(maybe, &mut ui, &base.context.cwd)?,
@@ -340,8 +388,21 @@ pub async fn run(
         }
     }
 
-    leave_viewport(&mut terminal);
+    if mode.is_fullscreen() {
+        let _ = terminal.show_cursor();
+    } else {
+        leave_viewport(&mut terminal);
+    }
     Ok(exit::OK)
+}
+
+/// Resolve `--tui-mode` over `tuiMode`, defaulting to Fullscreen.
+fn resolved_viewport_mode(base: &PreparedBase) -> ViewportMode {
+    resolve_viewport_mode(base.cli.tui_mode.as_deref(), base.settings.tui_mode)
+}
+
+fn resolve_viewport_mode(cli: Option<&str>, setting: ViewportMode) -> ViewportMode {
+    cli.and_then(ViewportMode::parse).unwrap_or(setting)
 }
 
 /// A numbered selection awaiting the next input.
@@ -654,7 +715,7 @@ async fn run_turn(
                 maybe = events.next() => {
                     match maybe {
                         Some(Ok(Event::Key(key))) => {
-                            match keys::handle(&mut ui.editor, key, true) {
+                            match handle_ui_key(ui, key, true) {
                                 KeyAction::Abort => {
                                     cancel.cancel();
                                     break TurnOutcome::Aborted;
@@ -663,6 +724,9 @@ async fn run_turn(
                                 KeyAction::ToggleThinking => ui.toggle_thinking(),
                                 _ => {}
                             }
+                        }
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            ui.apply_mouse(mouse);
                         }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
@@ -755,12 +819,15 @@ async fn run_compaction(
                 maybe = events.next() => {
                     match maybe {
                         Some(Ok(Event::Key(key))) => {
-                            match keys::handle(&mut ui.editor, key, true) {
+                            match handle_ui_key(ui, key, true) {
                                 KeyAction::Abort => break CompactionOutcome::Aborted,
                                 KeyAction::ToggleToolExpand => ui.expand_last_tool(),
                                 KeyAction::ToggleThinking => ui.toggle_thinking(),
                                 _ => {}
                             }
+                        }
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            ui.apply_mouse(mouse);
                         }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
@@ -828,12 +895,15 @@ async fn run_shell_command(
                 result = future.as_mut() => break result,
                 maybe = events.next() => {
                     match maybe {
-                        Some(Ok(Event::Key(key))) => match keys::handle(&mut ui.editor, key, true) {
+                        Some(Ok(Event::Key(key))) => match handle_ui_key(ui, key, true) {
                             KeyAction::Abort => cancel.cancel(),
                             KeyAction::ToggleToolExpand => ui.expand_last_tool(),
                             KeyAction::ToggleThinking => ui.toggle_thinking(),
                             _ => {}
                         },
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            ui.apply_mouse(mouse);
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
                             cancel.cancel();
@@ -1149,7 +1219,7 @@ fn idle_event(
                     _ => {}
                 }
             }
-            let action = keys::handle(&mut ui.editor, key, false);
+            let action = handle_ui_key(ui, key, false);
             if !matches!(
                 action,
                 KeyAction::Send | KeyAction::Exit | KeyAction::Ignore
@@ -1163,6 +1233,13 @@ fn idle_event(
             ui.completion.clear();
             Ok(keys::handle_paste(&mut ui.editor, &text))
         }
+        Some(Ok(Event::Mouse(mouse))) => {
+            if ui.apply_mouse(mouse) {
+                Ok(KeyAction::Redraw)
+            } else {
+                Ok(KeyAction::Ignore)
+            }
+        }
         Some(Ok(_)) => Ok(KeyAction::Ignore),
         Some(Err(err)) => Err(AppError::runtime(format!(
             "cannot read terminal input: {err}"
@@ -1171,8 +1248,32 @@ fn idle_event(
     }
 }
 
+/// Apply a key to the fullscreen scroll view or the editor.
+///
+/// Only Fullscreen mode consults [`keys::scroll_action`], so Inline keeps every
+/// v1 editing shortcut exactly as before.
+fn handle_ui_key(ui: &mut UiState, key: KeyEvent, running: bool) -> KeyAction {
+    if ui.mode.is_fullscreen() {
+        if let Some(action) = keys::scroll_action(key, ui.editor.is_empty()) {
+            ui.apply_scroll(action);
+            return KeyAction::Redraw;
+        }
+    }
+    keys::handle(&mut ui.editor, key, running)
+}
+
 /// Commit lines that left the tail, then redraw the viewport.
-fn redraw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, ui: &UiState) -> Result<(), AppError> {
+fn redraw(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    ui: &mut UiState,
+) -> Result<(), AppError> {
+    if ui.mode.is_fullscreen() {
+        terminal
+            .draw(|frame| render::draw_fullscreen(frame, ui))
+            .map_err(|err| AppError::runtime(format!("cannot draw the TUI: {err}")))?;
+        return Ok(());
+    }
+
     let area = terminal.get_frame().area();
     let width = area.width as usize;
     let layout =

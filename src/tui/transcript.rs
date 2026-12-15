@@ -151,8 +151,12 @@ impl Transcript {
         self.committed
     }
 
-    /// Physical lines for the current tail window, newest last.
-    pub fn tail(&self, width: usize, tail: usize) -> Vec<Line> {
+    /// Every physical (wrapped) line, oldest first.
+    ///
+    /// The fullscreen viewport keeps all completed lines instead of committing
+    /// them, so it renders from this list and lets its scroll state choose the
+    /// visible window.
+    pub fn physical(&self, width: usize) -> Vec<Line> {
         let mut physical = Vec::new();
         for line in &self.lines {
             physical.extend(wrap_line(line, width));
@@ -160,6 +164,12 @@ impl Transcript {
         if let Some(line) = &self.streaming {
             physical.extend(wrap_line(line, width));
         }
+        physical
+    }
+
+    /// Physical lines for the current tail window, newest last.
+    pub fn tail(&self, width: usize, tail: usize) -> Vec<Line> {
+        let mut physical = self.physical(width);
         let start = physical.len().saturating_sub(tail);
         physical.split_off(start)
     }

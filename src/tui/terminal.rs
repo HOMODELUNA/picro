@@ -1,23 +1,37 @@
-//! Terminal lifecycle: raw mode, bracketed paste, cursor visibility, and
-//! restoration on drop, panic, and SIGINT (spec section 11.1).
+//! Terminal lifecycle: raw mode, bracketed paste, alternate screen, mouse
+//! capture, cursor visibility, and restoration on drop, panic, and SIGINT
+//! (spec sections 11.1 and 11.11.4).
 //!
-//! `TerminalGuard` owns the process terminal state while the inline UI runs.
-//! The same restoration code is used by the panic hook and by the external
-//! SIGINT path, so no exit route leaves the terminal in raw mode.
+//! `TerminalGuard` owns the process terminal state while the UI runs. The same
+//! restoration code is used by the panic hook and by the external SIGINT path,
+//! so no exit route leaves the terminal in raw mode or on the alternate screen.
+//! Every capability is tracked by an atomic flag so restoration is idempotent
+//! and testable without touching a real terminal.
 
 use std::io::stdout;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::Show;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 
 use crate::error::AppError;
+use crate::tui::viewport::ViewportMode;
 
 /// Whether this process currently owns raw mode. The atomic makes the panic
 /// hook's restoration idempotent and safe to call from any exit path.
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the fullscreen UI switched to the alternate screen.
+static ALTERNATE_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether fullscreen mouse reporting (wheel events) is enabled.
+static MOUSE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// RAII guard for the terminal state.
 #[derive(Debug)]
@@ -26,14 +40,29 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    /// Enter raw mode and enable bracketed paste. The cursor is shown so the
-    /// renderer can place it in the editor.
-    pub fn new() -> Result<Self, AppError> {
+    /// Enter raw mode and enable bracketed paste. Fullscreen also enters the
+    /// alternate screen and enables mouse capture, which supplies wheel events.
+    /// The cursor is shown so the renderer can place it in the editor.
+    pub fn new(mode: ViewportMode) -> Result<Self, AppError> {
         enable_raw_mode()
             .map_err(|err| AppError::runtime(format!("cannot enable raw mode: {err}")))?;
         mark_active();
 
-        if let Err(err) = execute!(stdout(), EnableBracketedPaste, Show) {
+        let configured = if mode.is_fullscreen() {
+            mark_alternate_screen();
+            mark_mouse_capture();
+            execute!(
+                stdout(),
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste,
+                Show
+            )
+        } else {
+            execute!(stdout(), EnableBracketedPaste, Show)
+        };
+
+        if let Err(err) = configured {
             restore_terminal();
             return Err(AppError::runtime(format!(
                 "cannot configure the terminal: {err}"
@@ -69,16 +98,29 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Restore raw mode, bracketed paste, and cursor visibility.
+/// Restore mouse capture, the alternate screen, raw mode, bracketed paste, and
+/// cursor visibility, in that order.
 ///
 /// Errors are ignored: this is also the panic path, where there is nothing
 /// useful left to do with an I/O error.
 pub fn restore_terminal() {
-    if !take_active() {
+    let raw = take_active();
+    let mouse = take_mouse_capture();
+    let alternate = take_alternate_screen();
+    if !raw && !mouse && !alternate {
         return;
     }
-    let _ = disable_raw_mode();
-    let _ = execute!(stdout(), DisableBracketedPaste, Show);
+
+    if mouse {
+        let _ = execute!(stdout(), DisableMouseCapture);
+    }
+    if alternate {
+        let _ = execute!(stdout(), LeaveAlternateScreen);
+    }
+    if raw {
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout(), DisableBracketedPaste, Show);
+    }
 }
 
 fn mark_active() {
@@ -87,6 +129,22 @@ fn mark_active() {
 
 fn take_active() -> bool {
     RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst)
+}
+
+fn mark_alternate_screen() {
+    ALTERNATE_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+fn take_alternate_screen() -> bool {
+    ALTERNATE_SCREEN_ACTIVE.swap(false, Ordering::SeqCst)
+}
+
+fn mark_mouse_capture() {
+    MOUSE_CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+fn take_mouse_capture() -> bool {
+    MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::SeqCst)
 }
 
 #[cfg(test)]
@@ -99,5 +157,18 @@ mod tests {
         mark_active();
         assert!(take_active());
         assert!(!take_active());
+    }
+
+    #[test]
+    fn alternate_screen_and_mouse_capture_flags_are_idempotent() {
+        // The restoration path clears each capability exactly once, including
+        // when panic handling and the guard both run.
+        mark_alternate_screen();
+        assert!(take_alternate_screen());
+        assert!(!take_alternate_screen());
+
+        mark_mouse_capture();
+        assert!(take_mouse_capture());
+        assert!(!take_mouse_capture());
     }
 }

@@ -1,7 +1,10 @@
-//! Pure ratatui rendering for the inline viewport.
+//! Pure ratatui rendering for the inline and fullscreen viewports.
 //!
-//! [`draw`] only reads [`super::UiState`] and the frame area, so the same code
-//! renders into a real crossterm backend and into `TestBackend` snapshots.
+//! [`draw`] renders the inline viewport and [`draw_fullscreen`] renders the
+//! transcript-fill plus dock layout. Both only read [`super::UiState`] (the
+//! fullscreen renderer also updates its scroll range) and the frame area, so the
+//! same code renders into a real crossterm backend and into `TestBackend`
+//! snapshots.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -15,6 +18,7 @@ use super::completion::CompletionState;
 use super::editor::{Editor, MAX_EDITOR_LINES};
 use super::status::Status;
 use super::transcript::{Line as TranscriptLine, LineKind, TAIL_LINES, Transcript};
+use super::viewport::{Scrollbar, fullscreen_layout};
 
 /// Row allocation inside the fixed inline viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +80,122 @@ pub fn draw(frame: &mut Frame, ui: &UiState) {
         &ui.status,
         ui.no_color,
     );
+}
+
+/// Draw the fullscreen viewport: a transcript that fills the area above the
+/// dock, with the current editor and status at the bottom (spec 11.11.1).
+///
+/// The scroll model is updated from the measured frame so a resize, a new
+/// output row, or a scroll key always works against the same range.
+pub fn draw_fullscreen(frame: &mut Frame, ui: &mut UiState) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+
+    let layout = fullscreen_layout(area.height, ui.editor.line_count(), ui.completion.len());
+    let transcript_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: layout.transcript,
+    };
+
+    draw_fullscreen_transcript(frame, transcript_area, ui);
+
+    let dock_y = area.y + layout.transcript;
+    let completion_area = Rect {
+        x: area.x,
+        y: dock_y,
+        width: area.width,
+        height: layout.completion,
+    };
+    draw_completion(
+        frame.buffer_mut(),
+        completion_area,
+        &ui.completion,
+        ui.no_color,
+    );
+
+    let editor_area = Rect {
+        x: area.x,
+        y: dock_y + layout.completion,
+        width: area.width,
+        height: layout.editor,
+    };
+    draw_editor(frame, editor_area, &ui.editor);
+
+    let status_area = Rect {
+        x: area.x,
+        y: editor_area.y + layout.editor,
+        width: area.width,
+        height: layout.status,
+    };
+    draw_status(frame, status_area, &ui.status, ui.no_color);
+}
+
+fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
+    if area.height == 0 || area.width == 0 {
+        ui.scroll.set_layout(0, area.height as usize);
+        return;
+    }
+
+    // The scrollbar takes the rightmost column once the transcript overflows.
+    // Measure with the full width first, then rewrap when the column is needed
+    // so lines never run under the scrollbar.
+    let mut width = area.width as usize;
+    let mut lines = ui.transcript.borrow().physical(width);
+    let scrollbar = lines.len() > area.height as usize;
+    if scrollbar && width > 1 {
+        width -= 1;
+        lines = ui.transcript.borrow().physical(width);
+    }
+
+    ui.scroll.set_layout(lines.len(), area.height as usize);
+    let range = ui.scroll.visible_range();
+    let visible = lines
+        .get(range.clone())
+        .unwrap_or_default()
+        .iter()
+        .map(|line| transcript_line(line, ui.no_color))
+        .collect::<Vec<_>>();
+    let text_area = Rect {
+        width: width as u16,
+        ..area
+    };
+    Paragraph::new(Text::from(visible)).render(text_area, frame.buffer_mut());
+
+    if scrollbar && area.width > 1 {
+        if let Some(bar) = ui.scroll.scrollbar() {
+            draw_scrollbar(frame.buffer_mut(), area, bar, ui.no_color);
+        }
+    }
+}
+
+fn draw_scrollbar(buf: &mut Buffer, area: Rect, bar: Scrollbar, no_color: bool) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let track_style = if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let thumb_style = if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let x = area.right() - 1;
+    for row in 0..area.height as usize {
+        let in_thumb = row >= bar.start && row < bar.start + bar.len;
+        let (symbol, style) = if in_thumb {
+            ("█", thumb_style)
+        } else {
+            ("│", track_style)
+        };
+        let cell = &mut buf[(x, area.y + row as u16)];
+        cell.set_symbol(symbol);
+        cell.set_style(style);
+    }
 }
 
 /// Render lines that left the tail into a buffer for `insert_before`.
@@ -273,13 +393,7 @@ pub fn draw_parts_with_completion(
         width: area.width,
         height: layout.editor,
     };
-    let view = editor.view(width, layout.editor as usize);
-    let lines = view
-        .lines
-        .iter()
-        .map(|text| Line::from(text.clone()))
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(Text::from(lines)), editor_area);
+    draw_editor(frame, editor_area, editor);
 
     let status_area = Rect {
         x: area.x,
@@ -287,13 +401,26 @@ pub fn draw_parts_with_completion(
         width: area.width,
         height: 1,
     };
-    let status_line = Line::from(Span::styled(status.display_line(), status_style(no_color)));
-    frame.render_widget(Paragraph::new(Text::from(vec![status_line])), status_area);
+    draw_status(frame, status_area, status, no_color);
+}
 
+fn draw_editor(frame: &mut Frame, area: Rect, editor: &Editor) {
+    let view = editor.view(area.width as usize, area.height as usize);
+    let lines = view
+        .lines
+        .iter()
+        .map(|text| Line::from(text.clone()))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
     frame.set_cursor_position(Position {
-        x: editor_area.x + view.cursor_col.min(editor_area.width.saturating_sub(1)),
-        y: editor_area.y + view.cursor_row as u16,
+        x: area.x + view.cursor_col.min(area.width.saturating_sub(1)),
+        y: area.y + view.cursor_row as u16,
     });
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, status: &Status, no_color: bool) {
+    let status_line = Line::from(Span::styled(status.display_line(), status_style(no_color)));
+    frame.render_widget(Paragraph::new(Text::from(vec![status_line])), area);
 }
 
 #[cfg(test)]

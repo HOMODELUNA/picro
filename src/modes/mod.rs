@@ -1,6 +1,7 @@
-//! Run modes. v1 implements model listing, print, and JSON modes; interactive
-//! mode arrives with a later ticket.
+//! Run modes. v1 implements model listing, the inline interactive UI, print,
+//! and JSON mode.
 
+pub mod interactive;
 pub mod json;
 pub mod list_models;
 pub mod print;

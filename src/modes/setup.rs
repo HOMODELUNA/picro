@@ -7,9 +7,11 @@
 //! [`super::json::run`] add their own output handling on top of [`Prepared`].
 
 use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
 
 use crate::cli::Cli;
 use crate::config::auth::{self, AuthFile};
+use crate::config::settings::QuietStartup;
 use crate::config::{self, Diagnostics};
 use crate::error::AppError;
 use crate::model::resolve::{self, Selection};
@@ -35,6 +37,23 @@ pub struct Prepared {
     pub user_messages: Vec<UserMessage>,
 }
 
+/// A prepared conversation that is not tied to one user message.
+///
+/// Interactive mode uses this in place of [`Prepared`]: it appends a user
+/// message per turn and keeps the request messages in sync with the session, so
+/// every request carries the whole conversation.
+pub struct PreparedBase {
+    pub request: ChatRequest,
+    pub tools: ToolSet,
+    pub context: ToolContext,
+    pub session: session::Session,
+    /// Project context files loaded for the system prompt, shown by the startup
+    /// summary (spec section 11.7).
+    pub context_files: Vec<PathBuf>,
+    pub hide_thinking_block: bool,
+    pub quiet_startup: QuietStartup,
+}
+
 /// Read stdin when it is redirected, otherwise report no piped input.
 pub fn read_stdin() -> Result<Option<String>, AppError> {
     if std::io::stdin().is_terminal() {
@@ -58,8 +77,39 @@ pub fn prepare(
         return Err(AppError::runtime("@file arguments are not implemented yet"));
     }
 
+    // Collect messages before loading configuration so a missing prompt is
+    // reported as an argument error even when the configuration is broken.
     let messages = collect_messages(stdin.as_deref(), &cli.positionals)?;
 
+    let mut base = prepare_base(cli, diagnostics)?;
+    let mut user_messages = Vec::with_capacity(messages.len());
+    for message in messages {
+        let timestamp = session::now_ms();
+        base.session.append_user_at(&message, timestamp)?;
+        base.request.messages.push(Message::User {
+            content: message.clone(),
+        });
+        user_messages.push(UserMessage {
+            content: message,
+            timestamp,
+        });
+    }
+
+    Ok(Prepared {
+        request: base.request,
+        tools: base.tools,
+        context: base.context,
+        session: base.session,
+        user_messages,
+    })
+}
+
+/// Build the conversation-independent part of a run.
+///
+/// The request messages are the system prompt followed by the session history;
+/// callers append this turn's user message (and, for interactive mode, the
+/// assistant and tool-result messages the agent produced).
+pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<PreparedBase, AppError> {
     let config = config::load(cli.agent_dir.as_deref(), diagnostics)?;
     let selection = Selection {
         provider: cli.provider.as_deref(),
@@ -83,6 +133,11 @@ pub fn prepare(
         cli.no_context_files,
         diagnostics,
     )?;
+    let context_files = prompt_options
+        .project_context
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
     let mut tool_context = ToolContext::new(prompt_options.cwd.clone())
         .with_model(
             selected.model.provider.clone(),
@@ -119,24 +174,11 @@ pub fn prepare(
     session.record_system_prompt(&prompt::sections(&prompt_options), &declarations)?;
 
     let history = session.history().to_vec();
-    let mut user_messages = Vec::with_capacity(messages.len());
-    for message in messages {
-        let timestamp = session::now_ms();
-        session.append_user_at(&message, timestamp)?;
-        user_messages.push(UserMessage {
-            content: message,
-            timestamp,
-        });
-    }
-
-    let mut provider_messages = Vec::with_capacity(history.len() + user_messages.len() + 1);
+    let mut provider_messages = Vec::with_capacity(history.len() + 1);
     provider_messages.push(Message::System {
         content: prompt::build(&prompt_options),
     });
     provider_messages.extend(history);
-    provider_messages.extend(user_messages.iter().map(|message| Message::User {
-        content: message.content.clone(),
-    }));
 
     let request = ChatRequest {
         model: selected.model,
@@ -146,12 +188,14 @@ pub fn prepare(
         thinking: selected.thinking,
     };
 
-    Ok(Prepared {
+    Ok(PreparedBase {
         request,
         tools: tool_set,
         context: tool_context,
         session,
-        user_messages,
+        context_files,
+        hide_thinking_block: config.settings.hide_thinking_block,
+        quiet_startup: config.settings.quiet_startup,
     })
 }
 

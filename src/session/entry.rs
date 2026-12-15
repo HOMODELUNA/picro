@@ -162,6 +162,14 @@ impl Default for UserContent {
 }
 
 impl UserContent {
+    /// The content as blocks: a plain string becomes one text block.
+    pub(crate) fn into_blocks(self) -> Vec<ContentBlock> {
+        match self {
+            Self::Text(text) => vec![ContentBlock::Text { text }],
+            Self::Blocks(blocks) => blocks,
+        }
+    }
+
     /// Concatenated text of all text blocks.
     pub fn text(&self) -> String {
         match self {

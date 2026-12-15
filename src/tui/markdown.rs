@@ -83,6 +83,15 @@ impl StyledLine {
 
 /// Render a Markdown document into physical lines of at most `width` columns.
 pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
+    render_with_base(text, width, Style::default())
+}
+
+/// [`render`] with a base style applied to every run of text.
+///
+/// Fullscreen thinking blocks pass a gray italic base so the Markdown
+/// structure (headings, lists, code, emphasis) is layered on top of the
+/// thinking style instead of replacing it.
+pub fn render_with_base(text: &str, width: usize, base: Style) -> Vec<StyledLine> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
@@ -95,36 +104,36 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
             if is_fence(line) {
                 in_code = false;
             } else {
-                lines.extend(code_line(line, width));
+                lines.extend(code_line(line, width, base));
             }
             continue;
         }
 
         if is_fence(line) {
-            flush_paragraph(&mut paragraph, &mut lines, width);
+            flush_paragraph(&mut paragraph, &mut lines, width, base);
             in_code = true;
             continue;
         }
 
         if line.trim().is_empty() {
-            flush_paragraph(&mut paragraph, &mut lines, width);
+            flush_paragraph(&mut paragraph, &mut lines, width, base);
             push_blank(&mut lines);
             continue;
         }
 
         if let Some((level, content)) = heading(line) {
-            flush_paragraph(&mut paragraph, &mut lines, width);
-            let style = Style::default().add_modifier(heading_modifier(level));
+            flush_paragraph(&mut paragraph, &mut lines, width, base);
+            let style = base.add_modifier(heading_modifier(level));
             let spans = inline_spans(content, style);
             lines.extend(wrap(&spans, width));
             continue;
         }
 
         if let Some(content) = unordered_item(line) {
-            flush_paragraph(&mut paragraph, &mut lines, width);
-            let marker = StyledSpan::styled("• ", marker_style());
-            let indent = StyledSpan::plain("  ");
-            let spans = inline_spans(content, Style::default());
+            flush_paragraph(&mut paragraph, &mut lines, width, base);
+            let marker = StyledSpan::styled("• ", marker_style(base));
+            let indent = StyledSpan::styled("  ", base);
+            let spans = inline_spans(content, base);
             lines.extend(wrap_with_prefix(
                 &spans,
                 width,
@@ -136,11 +145,11 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
         }
 
         if let Some((number, content)) = ordered_item(line) {
-            flush_paragraph(&mut paragraph, &mut lines, width);
+            flush_paragraph(&mut paragraph, &mut lines, width, base);
             let marker_text = format!("{number}. ");
-            let marker = StyledSpan::styled(marker_text.clone(), marker_style());
-            let indent = StyledSpan::plain(" ".repeat(marker_text.len()));
-            let spans = inline_spans(content, Style::default());
+            let marker = StyledSpan::styled(marker_text.clone(), marker_style(base));
+            let indent = StyledSpan::styled(" ".repeat(marker_text.len()), base);
+            let spans = inline_spans(content, base);
             lines.extend(wrap_with_prefix(
                 &spans,
                 width,
@@ -156,7 +165,7 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
         paragraph.push(line.trim().to_string());
     }
 
-    flush_paragraph(&mut paragraph, &mut lines, width);
+    flush_paragraph(&mut paragraph, &mut lines, width, base);
     while lines.last().is_some_and(StyledLine::is_blank) {
         lines.pop();
     }
@@ -216,6 +225,19 @@ pub fn user_message(text: &str, width: usize) -> Vec<StyledLine> {
 /// Wrap spans at `width` display columns without a prefix.
 pub fn wrap(spans: &[StyledSpan], width: usize) -> Vec<StyledLine> {
     wrap_with_prefix(spans, width, &[], &[], true)
+}
+
+/// Wrap spans with a distinct prefix on the first and every continuation row.
+///
+/// Status blocks use this to keep a gutter marker on the first row and an
+/// alignment indent on the rows that continue it.
+pub fn wrap_hanging(
+    spans: &[StyledSpan],
+    width: usize,
+    first_prefix: &[StyledSpan],
+    rest_prefix: &[StyledSpan],
+) -> Vec<StyledLine> {
+    wrap_with_prefix(spans, width, first_prefix, rest_prefix, true)
 }
 
 fn wrap_with_prefix(
@@ -330,13 +352,18 @@ fn break_at_last_space<'a>(
     true
 }
 
-fn flush_paragraph(buffer: &mut Vec<String>, lines: &mut Vec<StyledLine>, width: usize) {
+fn flush_paragraph(
+    buffer: &mut Vec<String>,
+    lines: &mut Vec<StyledLine>,
+    width: usize,
+    base: Style,
+) {
     if buffer.is_empty() {
         return;
     }
     let text = buffer.join(" ");
     buffer.clear();
-    let spans = inline_spans(&text, Style::default());
+    let spans = inline_spans(&text, base);
     lines.extend(wrap(&spans, width));
 }
 
@@ -346,9 +373,9 @@ fn push_blank(lines: &mut Vec<StyledLine>) {
     }
 }
 
-fn code_line(line: &str, width: usize) -> Vec<StyledLine> {
+fn code_line(line: &str, width: usize, base: Style) -> Vec<StyledLine> {
     let padding = if width > 2 { 2 } else { 0 };
-    let style = Style::default().fg(Color::DarkGray);
+    let style = base.fg(Color::DarkGray);
     let spans = vec![StyledSpan::styled(line.to_string(), style)];
     let prefix = vec![StyledSpan::styled(" ".repeat(padding), style)];
     wrap_with_prefix(&spans, width, &prefix, &prefix, false)
@@ -424,8 +451,8 @@ fn ordered_item(line: &str) -> Option<(&str, &str)> {
     Some((&trimmed[..digits], after.trim()))
 }
 
-fn marker_style() -> Style {
-    Style::default().fg(Color::DarkGray)
+fn marker_style(base: Style) -> Style {
+    base.fg(Color::DarkGray)
 }
 
 fn inline_spans(text: &str, base: Style) -> Vec<StyledSpan> {
@@ -794,5 +821,37 @@ mod tests {
             vec!["one", "two two", "two two"]
         );
         assert_fits(&lines, 8);
+    }
+
+    #[test]
+    fn a_base_style_layers_under_the_markdown_structure() {
+        let base = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC);
+        let text = "# Title\n\n- item with **bold**\n```\ncode\n```";
+        let lines = render_with_base(text, 40, base);
+        assert_eq!(
+            lines.iter().map(StyledLine::text).collect::<Vec<_>>(),
+            vec!["Title", "", "• item with bold", "  code"]
+        );
+        for span in lines.iter().flat_map(|line| &line.spans) {
+            assert!(
+                span.style.add_modifier.contains(Modifier::ITALIC),
+                "{span:?} lost the base modifier"
+            );
+            // Code lines and list markers keep the base color; inline code is
+            // the only run that switches to the code color.
+            if span.text != "code" {
+                assert_eq!(span.style.fg, Some(Color::DarkGray), "{span:?}");
+            }
+        }
+        // `render` still uses the plain style.
+        let plain = render("# Title", 40);
+        assert!(
+            !plain[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
     }
 }

@@ -1,0 +1,15 @@
+! warning: kept the previous model     │
+                                       │
+✗ error: provider request failed       │
+                                       │
+■ aborted                              │
+                                       │
+… error: response was truncated        █
+  (stopReason: length)                 █
+                                       █
+context 12%                            █
+────────────────────────────────────────
+
+────────────────────────────────────────
+~/src/picro (feat/tui) • parity run
+↑1.2k ↓300 R5k … openai/gpt-5.1 • medium

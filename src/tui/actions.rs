@@ -408,7 +408,7 @@ pub fn reload_resources(base: &mut PreparedBase, ui: &mut UiState) -> Result<(),
     ));
 
     for warning in warnings.iter().chain(diagnostics.messages()) {
-        ui.push(LineKind::Info, format!("warning: {warning}"));
+        ui.push(LineKind::Warning, format!("warning: {warning}"));
     }
     if previous_model.qualified_id() != base.request.model.qualified_id() {
         ui.push(

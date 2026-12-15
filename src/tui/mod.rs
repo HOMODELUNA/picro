@@ -12,6 +12,7 @@
 
 pub mod actions;
 pub mod activity;
+pub mod blocks;
 pub mod commands;
 pub mod completion;
 pub mod dock;
@@ -94,6 +95,10 @@ pub struct UiState {
     pub footer: FooterState,
     /// Fullscreen startup header and loaded-resources block.
     pub header: HeaderState,
+    /// Fullscreen per-block thinking collapse state. `Ctrl+T` writes here; the
+    /// renderer only reads it, so the state survives streaming updates and
+    /// resizes because it is keyed by transcript block id.
+    pub thinking: RefCell<blocks::ThinkingState>,
     /// Shared with the observer: retry callbacks update the editor border.
     pub activity: Rc<Cell<activity::Activity>>,
     /// Spinner frame, advanced by [`UiState::tick`].
@@ -114,6 +119,7 @@ impl UiState {
             mode: ViewportMode::Inline,
             footer: FooterState::default(),
             header: HeaderState::default(),
+            thinking: RefCell::new(blocks::ThinkingState::new()),
             activity: Rc::new(Cell::new(activity::Activity::Idle)),
             spinner_frame: 0,
         }
@@ -199,10 +205,22 @@ impl UiState {
         self.completion.refresh(&self.editor, cwd);
     }
 
-    /// `Ctrl+T`: affect future thinking deltas only.
+    /// `Ctrl+T`: toggle thinking display.
+    ///
+    /// Inline keeps the v1 behavior: the flag only affects subsequent thinking
+    /// deltas and an info line reports the new state. Fullscreen additionally
+    /// collapses or expands the newest thinking block, so `Ctrl+T` acts on the
+    /// block the user is currently looking at; the per-block state is keyed by
+    /// block id and therefore survives streaming deltas.
     pub fn toggle_thinking(&self) {
         let hidden = !self.hide_thinking.get();
         self.hide_thinking.set(hidden);
+        if self.mode.is_fullscreen() {
+            if let Some(block) = self.transcript.borrow().last_thinking_block() {
+                self.thinking.borrow_mut().toggle(block);
+            }
+            return;
+        }
         self.push(
             LineKind::Info,
             format!(
@@ -571,11 +589,11 @@ async fn submit_prompt(
                 ui.push(LineKind::Error, format!("error: {message}"));
             } else if result.stop_reason == Some(StopReason::Length) {
                 ui.push(
-                    LineKind::Error,
+                    LineKind::Truncated,
                     "error: response was truncated (stopReason: length)",
                 );
             } else if result.stop_reason == Some(StopReason::Aborted) {
-                ui.push(LineKind::Info, "aborted");
+                ui.push(LineKind::Aborted, "aborted");
             } else {
                 turn_completed = true;
             }
@@ -583,7 +601,7 @@ async fn submit_prompt(
         TurnOutcome::Completed(Err(err)) => {
             ui.push(LineKind::Error, format!("error: {err}"));
         }
-        TurnOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
+        TurnOutcome::Aborted => ui.push(LineKind::Aborted, "aborted"),
         TurnOutcome::Sigint => {
             return Err(AppError::interrupted("SIGINT"));
         }
@@ -920,7 +938,7 @@ async fn run_compaction(
         CompactionOutcome::Done(Err(err)) => {
             ui.push(LineKind::Error, format!("error: {err}"));
         }
-        CompactionOutcome::Aborted => ui.push(LineKind::Info, "aborted"),
+        CompactionOutcome::Aborted => ui.push(LineKind::Aborted, "aborted"),
         CompactionOutcome::Sigint => return Err(AppError::interrupted("SIGINT")),
     }
     Ok(())
@@ -1001,7 +1019,7 @@ async fn run_shell_command(
     };
 
     if outcome.cancelled {
-        ui.push(LineKind::Info, "aborted");
+        ui.push(LineKind::Aborted, "aborted");
         return Ok(());
     }
 

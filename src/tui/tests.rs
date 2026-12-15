@@ -1013,16 +1013,22 @@ enum FullscreenScenario {
     Activity,
     Markdown,
     Resources,
+    Thinking,
+    ThinkingCollapsed,
+    Status,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::Startup,
         Self::Transcript,
         Self::Scrolled,
         Self::Activity,
         Self::Markdown,
         Self::Resources,
+        Self::Thinking,
+        Self::ThinkingCollapsed,
+        Self::Status,
     ];
 
     fn name(self) -> &'static str {
@@ -1033,8 +1039,14 @@ impl FullscreenScenario {
             Self::Activity => "activity",
             Self::Markdown => "markdown",
             Self::Resources => "resources",
+            Self::Thinking => "thinking",
+            Self::ThinkingCollapsed => "thinking-collapsed",
+            Self::Status => "status",
         }
     }
+
+    /// Thinking text used by the thinking scenarios.
+    const THINKING: &'static str = "The **spec** keeps the tail at eight rows.\n\n- streamed deltas stay in one block\n- `Ctrl+T` collapses the current block";
 
     fn state(self) -> UiState {
         let mut ui = ui(false, false);
@@ -1080,6 +1092,43 @@ impl FullscreenScenario {
                     LineKind::Assistant,
                     "The project resources are loaded above.",
                 );
+            }
+            Self::Thinking | Self::ThinkingCollapsed => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("show the thinking block");
+                let observer = observer_for(&ui);
+                observer.message_start(0);
+                observer.stream_event(&StreamEvent::ThinkingDelta {
+                    index: 0,
+                    delta: Self::THINKING.to_string(),
+                });
+                observer.message_end(&AssistantResult {
+                    thinking: Self::THINKING.to_string(),
+                    text: "Only the tail stays in the inline viewport.".to_string(),
+                    ..AssistantResult::default()
+                });
+                if self == Self::ThinkingCollapsed {
+                    // Fullscreen `Ctrl+T` collapses the block the user is
+                    // currently looking at.
+                    ui.toggle_thinking();
+                }
+            }
+            Self::Status => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("run the turn and report every status");
+                ui.transcript
+                    .borrow_mut()
+                    .push(LineKind::Assistant, "The turn stopped early.");
+                ui.push(LineKind::Warning, "warning: kept the previous model");
+                ui.push(LineKind::Error, "error: provider request failed");
+                ui.push(LineKind::Aborted, "aborted");
+                ui.push(
+                    LineKind::Truncated,
+                    "error: response was truncated (stopReason: length)",
+                );
+                ui.push(LineKind::Info, "context 12%");
             }
         }
         ui
@@ -1639,4 +1688,361 @@ fn fullscreen_scroll_keys_leave_editor_text_alone() {
     assert_eq!(action, KeyAction::Redraw);
     assert_eq!(ui.editor.text(), "draftg");
     assert_eq!(ui.scroll.offset_from_bottom(), 10);
+}
+
+/// Styles of the rows that contain `needle`, in source order.
+fn span_styles(lines: &[markdown::StyledLine], needle: &str) -> Vec<ratatui::style::Style> {
+    lines
+        .iter()
+        .filter(|line| line.text().contains(needle))
+        .flat_map(|line| line.spans.iter().map(|span| span.style))
+        .filter(|style| style.fg.is_some())
+        .collect()
+}
+
+#[test]
+fn fullscreen_thinking_renders_markdown_in_gray_italics() {
+    let ui = FullscreenScenario::Thinking.state();
+    let lines = render::fullscreen_lines(&ui, 80);
+    let text = lines
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>();
+
+    // Markdown structure is applied, not the raw source.
+    assert!(
+        text.iter()
+            .any(|row| row == "The spec keeps the tail at eight rows.")
+    );
+    assert!(!text.iter().any(|row| row.contains("**")));
+    assert!(
+        text.iter()
+            .any(|row| row == "• streamed deltas stay in one block")
+    );
+    assert!(!text.iter().any(|row| row.contains("[thinking]")));
+
+    // Every thinking run is gray and italic; inline code keeps its own color
+    // but still inherits italics.
+    let styles = span_styles(&lines, "The spec keeps");
+    assert!(!styles.is_empty());
+    for style in styles {
+        assert!(
+            style
+                .add_modifier
+                .contains(ratatui::style::Modifier::ITALIC),
+            "{style:?}"
+        );
+        assert_eq!(style.fg, Some(Color::DarkGray), "{style:?}");
+    }
+    let code = lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .find(|span| span.text == "Ctrl+T")
+        .expect("inline code span");
+    assert_eq!(code.style.fg, Some(Color::Cyan));
+    assert!(
+        code.style
+            .add_modifier
+            .contains(ratatui::style::Modifier::ITALIC)
+    );
+}
+
+#[test]
+fn fullscreen_ctrl_t_collapses_and_expands_the_current_thinking_block() {
+    let ui = FullscreenScenario::Thinking.state();
+    assert!(fullscreen_text(&ui, 80).contains("The spec keeps the tail"));
+    assert!(!fullscreen_text(&ui, 80).contains("▸ thinking"));
+
+    // Fullscreen collapses the block the user is looking at.
+    ui.toggle_thinking();
+    assert!(ui.hide_thinking.get());
+    let collapsed = fullscreen_text(&ui, 80);
+    assert!(collapsed.contains("▸ thinking (3 lines)"), "{collapsed}");
+    assert!(!collapsed.contains("The spec keeps the tail"));
+    // Fullscreen gets its feedback from the block itself, not a status line.
+    assert!(
+        !ui.transcript
+            .borrow()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("thinking display")),
+        "fullscreen must not append an inline toggle line"
+    );
+
+    // The same key restores the block.
+    ui.toggle_thinking();
+    assert!(!ui.hide_thinking.get());
+    assert!(fullscreen_text(&ui, 80).contains("The spec keeps the tail"));
+}
+
+#[test]
+fn fullscreen_thinking_collapse_state_survives_streaming_deltas() {
+    let ui = FullscreenScenario::Startup.state();
+    ui.transcript
+        .borrow_mut()
+        .stream(LineKind::Thinking, "first thought");
+
+    ui.toggle_thinking();
+    let id = ui
+        .transcript
+        .borrow()
+        .last_thinking_block()
+        .expect("a thinking block");
+    assert!(ui.thinking.borrow().is_collapsed(id));
+    assert!(fullscreen_text(&ui, 80).contains("▸ thinking (1 line)"));
+
+    // The block keeps its identity while it streams, so it stays collapsed and
+    // the summary line grows instead of leaking the body.
+    ui.transcript
+        .borrow_mut()
+        .stream(LineKind::Thinking, "\nsecond thought");
+    assert!(ui.thinking.borrow().is_collapsed(id));
+    let collapsed = fullscreen_text(&ui, 80);
+    assert!(collapsed.contains("▸ thinking (2 lines)"), "{collapsed}");
+    assert!(!collapsed.contains("first thought"));
+    assert!(!collapsed.contains("second thought"));
+
+    // Only the view is collapsed: the block still holds the full text.
+    let block = ui
+        .transcript
+        .borrow()
+        .blocks()
+        .pop()
+        .expect("thinking block");
+    assert_eq!(block.text, "first thought\nsecond thought");
+    assert_eq!(block.id, id);
+    assert!(block.streaming);
+}
+
+#[test]
+fn fullscreen_thinking_respects_hide_thinking_block() {
+    let ui = FullscreenScenario::Startup.state();
+    ui.hide_thinking.set(true);
+    let observer = observer_for(&ui);
+    observer.message_start(0);
+    observer.stream_event(&StreamEvent::ThinkingDelta {
+        index: 0,
+        delta: "secret reasoning".to_string(),
+    });
+    observer.message_end(&AssistantResult {
+        thinking: "secret reasoning".to_string(),
+        text: "answer".to_string(),
+        ..AssistantResult::default()
+    });
+    let hidden = fullscreen_text(&ui, 80);
+    assert!(!hidden.contains("secret reasoning"));
+    assert!(hidden.contains("answer"));
+
+    // Ctrl+T shows subsequent thinking blocks.
+    ui.toggle_thinking();
+    let observer = observer_for(&ui);
+    observer.message_start(0);
+    observer.stream_event(&StreamEvent::ThinkingDelta {
+        index: 0,
+        delta: "now visible".to_string(),
+    });
+    observer.message_end(&AssistantResult {
+        thinking: "now visible".to_string(),
+        text: "next answer".to_string(),
+        ..AssistantResult::default()
+    });
+    let shown = fullscreen_text(&ui, 80);
+    assert!(shown.contains("now visible"));
+    assert!(!shown.contains("secret reasoning"));
+}
+
+#[test]
+fn fullscreen_status_blocks_use_dedicated_colors() {
+    let ui = FullscreenScenario::Status.state();
+    let lines = render::fullscreen_lines(&ui, 80);
+    let text = lines
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>();
+
+    assert!(
+        text.iter()
+            .any(|row| row == "! warning: kept the previous model")
+    );
+    assert!(
+        text.iter()
+            .any(|row| row == "✗ error: provider request failed")
+    );
+    assert!(text.iter().any(|row| row == "■ aborted"));
+    assert!(
+        text.iter()
+            .any(|row| row == "… error: response was truncated (stopReason: length)")
+    );
+    assert!(text.iter().any(|row| row == "context 12%"));
+
+    let first_fg = |needle: &str| {
+        span_styles(&lines, needle)
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .fg
+    };
+    assert_eq!(first_fg("warning: kept"), Some(Color::Yellow));
+    assert_eq!(first_fg("provider request failed"), Some(Color::Red));
+    assert_eq!(first_fg("aborted"), Some(Color::Yellow));
+    assert_eq!(first_fg("response was truncated"), Some(Color::Red));
+    assert_eq!(first_fg("context 12%"), Some(Color::Green));
+}
+
+#[test]
+fn fullscreen_block_spacing_keeps_single_blank_rows() {
+    for (size, width, height) in GOLDEN_SIZES {
+        let mut ui = FullscreenScenario::Status.state();
+        let lines = render::fullscreen_lines(&ui, width as usize);
+        // Trailing padding is already trimmed, so no two content rows may be
+        // blank: that is exactly the "one blank line between messages" rule.
+        for pair in lines.windows(2) {
+            assert!(
+                !(pair[0].is_blank() && pair[1].is_blank()),
+                "{size}: double blank row"
+            );
+        }
+
+        let texts = lines
+            .iter()
+            .map(markdown::StyledLine::text)
+            .collect::<Vec<_>>();
+        let answer = texts
+            .iter()
+            .position(|row| row == "The turn stopped early.")
+            .expect("assistant row");
+        assert_eq!(texts[answer + 1], "", "{size}");
+        assert!(texts[answer + 2].starts_with("! warning:"), "{size}");
+
+        // Error blocks keep a readable gap on both sides.
+        let error = texts
+            .iter()
+            .position(|row| row.starts_with("✗ error:"))
+            .expect("error row");
+        assert_eq!(texts[error - 1], "", "{size}");
+        assert_eq!(texts[error + 1], "", "{size}");
+
+        // The frame keeps the same shape at every parity size.
+        let (frame, _) = fullscreen_snapshot(&mut ui, width, height);
+        assert_eq!(frame.split('\n').count(), height as usize, "{size}");
+    }
+}
+
+#[test]
+fn fullscreen_tool_lines_have_no_duplicate_blank_rows() {
+    let ui = FullscreenScenario::Startup.state();
+    {
+        let mut transcript = ui.transcript.borrow_mut();
+        transcript.push(LineKind::Assistant, "checking the file");
+        transcript.push(LineKind::Tool, r#"read({"path":"a.txt"})"#);
+        transcript.push(LineKind::ToolResult, "  first line");
+        transcript.push(LineKind::ToolResult, "  second line");
+    }
+    let texts = render::fullscreen_lines(&ui, 80)
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>();
+
+    let call = texts
+        .iter()
+        .position(|row| row.contains(r#"read({"path":"a.txt"})"#))
+        .expect("tool call row");
+    // One blank row before the call, and the result rows directly follow it.
+    assert_eq!(texts[call - 1], "");
+    assert_eq!(texts[call + 1], "  first line");
+    assert_eq!(texts[call + 2], "  second line");
+}
+
+#[test]
+fn inline_thinking_keeps_the_prefix_and_the_toggle_line() {
+    let ui = ui(false, false);
+    assert!(!ui.mode.is_fullscreen());
+    ui.transcript.borrow_mut().push_thinking("why");
+
+    let (text, _) = snapshot(&ui, 40, 10);
+    assert!(text.contains("[thinking] why"));
+
+    // Inline keeps the v1 dark, non-italic thinking line.
+    let backend = TestBackend::new(40, 10);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| render::draw(frame, &ui)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row = (0..10u16)
+        .find(|y| {
+            let mut text = String::new();
+            for x in 0..40 {
+                text.push_str(buffer[(x, *y)].symbol());
+            }
+            text.contains("[thinking] why")
+        })
+        .expect("inline thinking row");
+    assert_eq!(buffer[(0, row)].fg, Color::DarkGray);
+    assert!(
+        !buffer[(0, row)]
+            .modifier
+            .contains(ratatui::style::Modifier::ITALIC)
+    );
+
+    ui.toggle_thinking();
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("[thinking] why"));
+    assert!(text.contains("thinking display: hidden"));
+    // Inline never records per-block thinking state.
+    assert!(ui.thinking.borrow().is_empty());
+}
+
+#[test]
+fn inline_status_lines_keep_their_text_and_get_status_colors() {
+    let ui = ui(false, false);
+    ui.push(LineKind::Warning, "warning: kept the previous model");
+    ui.push(LineKind::Aborted, "aborted");
+    ui.push(
+        LineKind::Truncated,
+        "error: response was truncated (stopReason: length)",
+    );
+    let text = ui
+        .transcript
+        .borrow()
+        .lines()
+        .iter()
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("warning: kept the previous model"));
+    assert!(text.contains("aborted"));
+    assert!(text.contains("response was truncated (stopReason: length)"));
+
+    let backend = TestBackend::new(40, 10);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| render::draw(frame, &ui)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row_color = |needle: &str| {
+        (0..10u16)
+            .find(|y| {
+                let mut row = String::new();
+                for x in 0..40 {
+                    row.push_str(buffer[(x, *y)].symbol());
+                }
+                row.contains(needle)
+            })
+            .map(|y| buffer[(0, y)].fg)
+    };
+    assert_eq!(
+        row_color("warning: kept"),
+        Some(Color::Yellow),
+        "warning lines are yellow"
+    );
+    assert_eq!(row_color("aborted"), Some(Color::Yellow));
+    assert_eq!(
+        row_color("response was truncated"),
+        Some(Color::Red),
+        "a length/truncated status stays red like the v1 error line"
+    );
 }

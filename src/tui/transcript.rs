@@ -17,10 +17,15 @@ pub const TAIL_LINES: usize = 8;
 pub const THINKING_PREFIX: &str = "[thinking] ";
 
 /// Visual role of one transcript line.
+///
+/// `Warning`, `Aborted`, and `Truncated` are the dedicated status blocks of
+/// spec section 11.6: Inline renders them as colored lines, Fullscreen renders
+/// them through [`super::blocks::status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
     Startup,
     Info,
+    Warning,
     User,
     Assistant,
     Thinking,
@@ -28,6 +33,8 @@ pub enum LineKind {
     ToolResult,
     ToolError,
     Error,
+    Aborted,
+    Truncated,
 }
 
 /// One logical transcript line. `text` is already display-ready: user and
@@ -64,13 +71,19 @@ impl Line {
 ///
 /// Fullscreen block renderers consume these instead of the flat line list.
 /// `text` is the un-prefixed logical text: user messages lose their Inline
-/// `> ` marker so Fullscreen can draw its own background block.
+/// `> ` marker so Fullscreen can draw its own background block, and thinking
+/// lines lose the `[thinking] ` prefix so the block renders as Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub kind: LineKind,
     pub text: String,
     /// True for the block that is still receiving provider deltas.
     pub streaming: bool,
+    /// Stable identity of the message this block belongs to.
+    ///
+    /// Fullscreen keeps per-block view state (for example a collapsed thinking
+    /// block) under this id, so state survives streaming updates and resizes.
+    pub id: usize,
 }
 
 /// Completed and streaming transcript lines.
@@ -227,6 +240,7 @@ impl Transcript {
                     kind: line.kind,
                     text,
                     streaming,
+                    id: line.block,
                 });
                 current = Some((line.block, line.kind));
             }
@@ -238,6 +252,19 @@ impl Transcript {
             append(line, true);
         }
         blocks
+    }
+
+    /// Identifier of the newest thinking block, streaming or completed.
+    ///
+    /// `Ctrl+T` in Fullscreen toggles this block, so "the current thinking"
+    /// means the block the user is looking at rather than the global setting
+    /// only.
+    pub fn last_thinking_block(&self) -> Option<usize> {
+        self.streaming
+            .iter()
+            .chain(self.lines.iter().rev())
+            .find(|line| line.kind == LineKind::Thinking)
+            .map(Line::block)
     }
 
     /// Every physical (wrapped) line, oldest first.
@@ -310,13 +337,20 @@ impl Transcript {
 /// Logical text of one line inside its block.
 ///
 /// Inline user lines carry the `> ` prompt marker (two-space continuation);
-/// Fullscreen draws its own block so the marker is stripped here.
+/// Fullscreen draws its own block so the marker is stripped here. Inline
+/// thinking lines carry `[thinking] ` on every line; Fullscreen renders the
+/// block as Markdown, so that prefix is stripped too.
 fn block_line_text(line: &Line) -> String {
     match line.kind {
         LineKind::User => line
             .text
             .strip_prefix("> ")
             .or_else(|| line.text.strip_prefix("  "))
+            .unwrap_or(&line.text)
+            .to_string(),
+        LineKind::Thinking => line
+            .text
+            .strip_prefix(THINKING_PREFIX)
             .unwrap_or(&line.text)
             .to_string(),
         _ => line.text.clone(),
@@ -379,10 +413,64 @@ mod tests {
                 kind: LineKind::User,
                 text: "hello\nworld".to_string(),
                 streaming: false,
+                id: 0,
             }]
         );
         // Inline still sees the `> ` marker.
         assert_eq!(texts(transcript.lines()), vec!["> hello", "  world"]);
+    }
+
+    #[test]
+    fn fullscreen_blocks_strip_the_thinking_prefix_and_keep_their_id() {
+        let mut transcript = Transcript::new();
+        transcript.push_thinking("why\nbecause");
+        let blocks = transcript.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, LineKind::Thinking);
+        assert_eq!(blocks[0].text, "why\nbecause");
+        // Inline still sees the `[thinking] ` marker on every line.
+        assert_eq!(
+            texts(transcript.lines()),
+            vec!["[thinking] why", "[thinking] because"]
+        );
+    }
+
+    #[test]
+    fn every_block_has_a_distinct_id_and_streaming_keeps_it() {
+        let mut transcript = Transcript::new();
+        transcript.push_user("ask");
+        transcript.stream(LineKind::Thinking, "first");
+        let streaming = transcript.blocks().pop().unwrap();
+        assert!(transcript.blocks()[0].id != streaming.id);
+        assert_eq!(transcript.last_thinking_block(), Some(streaming.id));
+
+        // A delta update must not change the id, so per-block view state (a
+        // collapsed thinking block) survives streaming.
+        transcript.stream(LineKind::Thinking, "\nsecond");
+        let grown = transcript.blocks().pop().unwrap();
+        assert_eq!(grown.id, streaming.id);
+        assert_eq!(grown.text, "first\nsecond");
+        transcript.finish_stream();
+        assert_eq!(transcript.blocks().pop().unwrap().id, streaming.id);
+        assert_eq!(transcript.last_thinking_block(), Some(streaming.id));
+    }
+
+    #[test]
+    fn last_thinking_block_prefers_the_newest_thinking_block() {
+        assert_eq!(Transcript::new().last_thinking_block(), None);
+
+        let mut transcript = Transcript::new();
+        transcript.push_thinking("one");
+        transcript.push(LineKind::Assistant, "answer");
+        let first = transcript.last_thinking_block().unwrap();
+
+        transcript.push_thinking("two");
+        let second = transcript.last_thinking_block().unwrap();
+        assert!(second > first);
+
+        // A newer assistant line does not hide the latest thinking block.
+        transcript.push(LineKind::Assistant, "answer two");
+        assert_eq!(transcript.last_thinking_block(), Some(second));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 
 use super::UiState;
+use super::blocks;
 use super::completion::CompletionState;
 use super::dock;
 use super::editor::{Editor, MAX_EDITOR_LINES};
@@ -294,24 +295,39 @@ fn text_width(text: &str) -> u16 {
 /// followed by the transcript blocks.
 ///
 /// User messages become padded background blocks (no `> ` marker), assistant
-/// blocks go through [`markdown::render`], and every other line keeps its
-/// Inline styling. The result is one physical-line list, so the streaming block
-/// is re-rendered in place every frame while the scroll model keeps the user's
-/// position unless the view follows the end.
+/// blocks go through [`markdown::render`], thinking blocks are gray italic
+/// Markdown with their per-block collapse state, and status blocks use their
+/// dedicated marker and color. The result is one physical-line list, so the
+/// streaming block is re-rendered in place every frame while the scroll model
+/// keeps the user's position unless the view follows the end.
 pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
     let width = width.max(1);
     let mut lines = ui.header.render(width);
     let blocks = ui.transcript.borrow().blocks();
+    let mut previous: Option<LineKind> = None;
 
     for block in blocks {
+        // One blank row between messages, and one row around status and tool
+        // blocks. `separate_block` never doubles an existing blank row, so
+        // consecutive tool lines do not grow an empty row each.
+        if wants_gap(block.kind) || previous.is_some_and(wants_gap) {
+            separate_block(&mut lines);
+        }
+        previous = Some(block.kind);
+
         match block.kind {
             LineKind::User => {
-                separate_block(&mut lines);
                 lines.extend(markdown::user_message(&block.text, width));
             }
             LineKind::Assistant => {
-                separate_block(&mut lines);
                 lines.extend(markdown::render(&block.text, width));
+            }
+            LineKind::Thinking => {
+                let collapsed = ui.thinking.borrow().is_collapsed(block.id);
+                lines.extend(blocks::thinking(&block.text, width, collapsed));
+            }
+            kind if blocks::is_status(kind) => {
+                lines.extend(blocks::status(kind, &block.text, width));
             }
             kind => {
                 let style = line_style(kind, false);
@@ -330,6 +346,23 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
         lines.pop();
     }
     lines
+}
+
+/// Whether a block keeps one blank row before it in the Fullscreen document.
+///
+/// Messages and status blocks get a readable gap on both sides; tool call and
+/// tool result lines stay adjacent so one call never renders two empty rows.
+fn wants_gap(kind: LineKind) -> bool {
+    matches!(
+        kind,
+        LineKind::User
+            | LineKind::Assistant
+            | LineKind::Thinking
+            | LineKind::Warning
+            | LineKind::Error
+            | LineKind::Aborted
+            | LineKind::Truncated
+    )
 }
 
 /// Insert one blank row between two chat blocks.
@@ -567,12 +600,17 @@ fn line_style(kind: LineKind, no_color: bool) -> Style {
     match kind {
         LineKind::Startup => Style::default(),
         LineKind::Info => Style::default().fg(Color::Green),
+        LineKind::Warning | LineKind::Aborted => Style::default().fg(Color::Yellow),
         LineKind::User => Style::default().add_modifier(Modifier::BOLD),
         LineKind::Assistant => Style::default(),
+        // Inline keeps the v1 dark thinking lines; the gray italic block style
+        // belongs to the Fullscreen thinking block (see `blocks::thinking`).
         LineKind::Thinking => Style::default().fg(Color::DarkGray),
         LineKind::Tool => Style::default().fg(Color::Yellow),
         LineKind::ToolResult => Style::default(),
-        LineKind::ToolError | LineKind::Error => Style::default().fg(Color::Red),
+        LineKind::ToolError | LineKind::Error | LineKind::Truncated => {
+            Style::default().fg(Color::Red)
+        }
     }
 }
 

@@ -1,20 +1,21 @@
 //! Built-in tools: declarations, selection, and ordered parallel execution
 //! (spec sections 8.1–8.7).
 //!
-//! v1 registers four built-in tools. [`ReadTool`], [`BashTool`], and
-//! [`EditTool`] execute in this build; `write` is declared and selectable but
-//! returns an `isError` result until its ticket lands. There is no permission
-//! system and no sandbox: tools run with the privileges of the process user,
-//! and relative paths resolve against the session working directory (spec
-//! section 8.7).
+//! v1 registers four built-in tools: [`ReadTool`], [`BashTool`], [`EditTool`],
+//! and [`WriteTool`]. `edit` and `write` share one in-process lock per file, so
+//! mutations of the same path never interleave. There is no permission system
+//! and no sandbox: tools run with the privileges of the process user, and
+//! relative paths resolve against the session working directory (spec section
+//! 8.7).
 
+mod atomic;
 mod bash;
 mod edit;
 mod lock;
 mod path;
 mod read;
-mod stubs;
 pub mod truncate;
+mod write;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -33,8 +34,8 @@ use crate::provider::{ToolCall, ToolDeclaration};
 pub use bash::{BASH_DESCRIPTION, BASH_SUMMARY, BashTool, ShellSettings};
 pub use edit::{EDIT_DESCRIPTION, EDIT_SUMMARY, EditTool, edit_parameters};
 pub use read::{READ_DESCRIPTION, READ_SUMMARY, ReadTool};
-pub use stubs::{WRITE_DESCRIPTION, WRITE_SUMMARY};
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH};
+pub use write::{WRITE_DESCRIPTION, WRITE_SUMMARY, WriteTool, write_parameters};
 
 /// Built-in tool names, in canonical declaration order (spec section 8.1).
 pub const BUILTIN_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
@@ -173,7 +174,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(ReadTool),
         Arc::new(BashTool),
         Arc::new(EditTool),
-        stubs::write(),
+        Arc::new(WriteTool),
     ]
 }
 
@@ -611,6 +612,7 @@ mod tests {
         assert_eq!(declarations[2].parameters, edit_parameters());
         assert_eq!(declarations[3].summary, WRITE_SUMMARY);
         assert_eq!(declarations[3].description, WRITE_DESCRIPTION);
+        assert_eq!(declarations[3].parameters, write_parameters());
     }
 
     #[test]
@@ -668,9 +670,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_unimplemented_write_tool_reports_its_name() {
+    async fn the_selected_write_tool_creates_files() {
+        let dir = tempfile::tempdir().unwrap();
         let set = ToolSet::from_selection(&Selection::default()).unwrap();
-        let context = ToolContext::new("/tmp");
+        let context = ToolContext::new(dir.path());
 
         let output = set
             .execute_one(
@@ -678,14 +681,19 @@ mod tests {
                 &ToolCall {
                     id: "c".to_string(),
                     name: "write".to_string(),
-                    arguments: serde_json::json!({}),
+                    arguments: serde_json::json!({
+                        "path": "sub/notes.txt",
+                        "content": "alpha\n",
+                    }),
                 },
             )
             .await;
-        assert!(output.is_error);
+
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(output.content, "Successfully wrote to sub/notes.txt");
         assert_eq!(
-            output.content,
-            "tool write is not implemented in this build"
+            std::fs::read_to_string(dir.path().join("sub/notes.txt")).unwrap(),
+            "alpha\n"
         );
     }
 

@@ -533,6 +533,8 @@ mod tests {
     #[test]
     fn normalizes_pi_multi_character_short_flags() {
         let cli = parse(&["-ns", "-np", "-nc", "-na", "-nbt", "-nt", "-xt", "read"]);
+        assert!(!cli.approve);
+        assert!(cli.no_approve);
         assert!(cli.no_skills);
         assert!(cli.no_prompt_templates);
         assert!(cli.no_context_files);
@@ -543,6 +545,10 @@ mod tests {
 
         let cli = parse(&["-xt=read,write"]);
         assert_eq!(cli.exclude_tools.as_deref(), Some("read,write"));
+
+        let cli = parse(&["-a"]);
+        assert!(cli.approve);
+        assert!(!cli.no_approve);
     }
 
     #[test]

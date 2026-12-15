@@ -199,6 +199,75 @@ fn json_mode_is_wired_and_reports_config_errors_without_a_not_implemented_messag
 }
 
 #[test]
+fn print_mode_does_not_prompt_and_ignores_untrusted_project_settings() {
+    let (_runtime, server) = start_faux_server(TEXT_FIXTURE);
+    let agent = agent_for(&server);
+    let project = tempfile::tempdir().expect("project dir");
+    std::fs::create_dir_all(project.path().join(".pi")).expect("create .pi");
+    // A non-interactive run treats `ask` as `never`, so this broken file is
+    // ignored instead of making startup fail.
+    std::fs::write(project.path().join(".pi/settings.json"), "{ not json")
+        .expect("write project settings");
+
+    picro()
+        .current_dir(project.path())
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .args(["-p", "--model", "faux-1", "--no-context-files", "hi"])
+        .assert()
+        .success()
+        .stdout("Hello, world\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn approve_loads_project_settings_and_reports_their_errors() {
+    let (_runtime, server) = start_faux_server(TEXT_FIXTURE);
+    let agent = agent_for(&server);
+    let project = tempfile::tempdir().expect("project dir");
+    std::fs::create_dir_all(project.path().join(".pi")).expect("create .pi");
+    std::fs::write(project.path().join(".pi/settings.json"), "{ not json")
+        .expect("write project settings");
+
+    picro()
+        .current_dir(project.path())
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .args(["-p", "--approve", "--model", "faux-1", "hi"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("settings.json"));
+}
+
+#[test]
+fn json_mode_also_never_prompts_for_trust() {
+    let (_runtime, server) = start_faux_server(TEXT_FIXTURE);
+    let agent = agent_for(&server);
+    let project = tempfile::tempdir().expect("project dir");
+    std::fs::create_dir_all(project.path().join(".pi/skills/demo")).expect("create .pi");
+    std::fs::write(
+        project.path().join(".pi/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo.\n---\n\nBody.\n",
+    )
+    .expect("write skill");
+
+    picro()
+        .current_dir(project.path())
+        .env("PI_CODING_AGENT_DIR", agent.path())
+        .args([
+            "--mode",
+            "json",
+            "--model",
+            "faux-1",
+            "--no-context-files",
+            "hi",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Hello, world"))
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
 fn print_mode_without_a_prompt_is_an_argument_error() {
     let agent = tempfile::tempdir().expect("temp dir");
     picro()

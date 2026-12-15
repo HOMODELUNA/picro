@@ -9,6 +9,7 @@ mod models_json;
 pub mod paths;
 pub mod secret;
 pub mod settings;
+pub mod trust;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -65,19 +66,64 @@ pub struct Config {
 
 /// Load settings and models from the resolved agent directory.
 ///
-/// Project-level settings (`.pi/settings.json`) are merged in only once project
-/// trust lands; see spec section 5.2 and ticket 18.
+/// Project-level settings (`.pi/settings.json`) are not loaded here; trusted
+/// runs use [`load_with_project`] or [`load_for_run`].
 pub fn load(
     cli_agent_dir: Option<&Path>,
     diagnostics: &mut Diagnostics,
 ) -> Result<Config, AppError> {
     let agent_dir = paths::resolve_agent_dir(cli_agent_dir)?;
-    let settings = settings::load(&agent_dir, diagnostics)?;
-    let registry = load_registry(&agent_dir, diagnostics)?;
+    load_with_project(&agent_dir, None, diagnostics)
+}
+
+/// Load user settings and models, merging project settings when `project_dir`
+/// is trusted (spec section 5.2).
+pub fn load_with_project(
+    agent_dir: &Path,
+    project_dir: Option<&Path>,
+    diagnostics: &mut Diagnostics,
+) -> Result<Config, AppError> {
+    let settings = settings::load_with_project(agent_dir, project_dir, diagnostics)?;
+    let registry = load_registry(agent_dir, diagnostics)?;
     Ok(Config {
-        agent_dir,
+        agent_dir: agent_dir.to_path_buf(),
         settings,
         registry,
+    })
+}
+
+/// Configuration plus the resolved project trust decision.
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    pub config: Config,
+    pub project_trusted: bool,
+}
+
+/// Resolve project trust, then load configuration accordingly.
+///
+/// Trust is resolved from the user-level `defaultProjectTrust` before any
+/// project settings are merged, so an untrusted project contributes neither its
+/// settings nor its resources.
+pub fn load_for_run(
+    cli_agent_dir: Option<&Path>,
+    cwd: &Path,
+    trust_override: Option<bool>,
+    trust_context: trust::TrustContext,
+    diagnostics: &mut Diagnostics,
+) -> Result<RunConfig, AppError> {
+    let agent_dir = paths::resolve_agent_dir(cli_agent_dir)?;
+    let user_settings = settings::load(&agent_dir, diagnostics)?;
+    let project_trusted = trust::resolve(
+        cwd,
+        &trust::TrustStore::new(&agent_dir),
+        trust_override,
+        user_settings.default_project_trust,
+        trust_context,
+    )?;
+    let config = load_with_project(&agent_dir, project_trusted.then_some(cwd), diagnostics)?;
+    Ok(RunConfig {
+        config,
+        project_trusted,
     })
 }
 

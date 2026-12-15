@@ -54,7 +54,12 @@ pub async fn run(
     diagnostics: &mut Diagnostics,
     out: &mut dyn Write,
 ) -> Result<i32, AppError> {
-    let mut prepared = setup::prepare(cli, stdin, diagnostics)?;
+    let mut prepared = setup::prepare(
+        cli,
+        stdin,
+        crate::config::trust::TrustContext::NON_INTERACTIVE,
+        diagnostics,
+    )?;
 
     let mode = JsonMode::new(out, &prepared.request, prepared.user_messages.clone());
     mode.emit_session(prepared.session.header());

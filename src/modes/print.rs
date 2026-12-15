@@ -43,7 +43,12 @@ pub async fn run(
     diagnostics: &mut Diagnostics,
     out: &mut dyn Write,
 ) -> Result<i32, AppError> {
-    let mut prepared = setup::prepare(cli, stdin, diagnostics)?;
+    let mut prepared = setup::prepare(
+        cli,
+        stdin,
+        crate::config::trust::TrustContext::NON_INTERACTIVE,
+        diagnostics,
+    )?;
 
     let result = agent::run(
         provider,

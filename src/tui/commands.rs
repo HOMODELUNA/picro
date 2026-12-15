@@ -59,6 +59,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "reload settings, skills, prompts, and AGENTS.md",
     },
     CommandSpec {
+        name: "trust",
+        description: "save a trust decision for this project",
+    },
+    CommandSpec {
         name: "quit",
         description: "exit picro",
     },
@@ -84,6 +88,8 @@ pub enum Command {
     Compact(Option<String>),
     /// `/reload`: reload settings, skills, prompt templates, and context files.
     Reload,
+    /// `/trust`: save a trusted decision for the current directory.
+    Trust,
     /// `/skill:<name> [args]`: load a skill file as a user message.
     Skill {
         name: String,
@@ -154,6 +160,7 @@ fn parse_command(rest: &str) -> Command {
         "session" => Command::Session,
         "compact" => Command::Compact(argument),
         "reload" => Command::Reload,
+        "trust" => Command::Trust,
         "quit" | "exit" => Command::Quit,
         name if UNSUPPORTED.contains(&name) => Command::Unsupported(name.to_string()),
         name => Command::Unknown(name.to_string()),
@@ -401,6 +408,7 @@ mod tests {
         assert_eq!(classify("/quit"), Input::Command(Command::Quit));
         assert_eq!(classify("/exit"), Input::Command(Command::Quit));
         assert_eq!(classify("/reload"), Input::Command(Command::Reload));
+        assert_eq!(classify("/trust"), Input::Command(Command::Trust));
     }
 
     #[test]
@@ -481,6 +489,16 @@ mod tests {
         assert!(text.contains("Ctrl+L"));
         assert!(text.contains("Shift+Tab"));
         assert!(text.contains("Tab complete"));
+    }
+
+    #[test]
+    fn trust_is_offered_by_help_and_completion() {
+        assert!(help_lines().join("\n").contains("/trust"));
+        assert!(
+            command_candidates("/tr")
+                .iter()
+                .any(|candidate| candidate.text == "/trust ")
+        );
     }
 
     #[test]

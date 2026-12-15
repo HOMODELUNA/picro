@@ -8,6 +8,7 @@ use picro::error::AppError;
 use picro::exit;
 use picro::model::resolve;
 use picro::modes::{interactive, json, list_models, print};
+use picro::prompt;
 
 fn main() {
     let code = run();
@@ -85,9 +86,19 @@ fn run_json(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
 }
 
 fn run_list_models(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<(), AppError> {
-    let config = config::load(cli.agent_dir.as_deref(), diagnostics)?;
-    let models =
-        resolve::filter_candidates(&config.registry, &config.settings, cli.models.as_deref())?;
+    let cwd = prompt::current_dir()?;
+    let run = config::load_for_run(
+        cli.agent_dir.as_deref(),
+        &cwd,
+        config::trust::cli_override(cli.approve, cli.no_approve),
+        config::trust::TrustContext::NON_INTERACTIVE,
+        diagnostics,
+    )?;
+    let models = resolve::filter_candidates(
+        &run.config.registry,
+        &run.config.settings,
+        cli.models.as_deref(),
+    )?;
 
     let search = cli.list_models.as_deref().unwrap_or("");
     let json = cli.mode.as_deref() == Some("json");

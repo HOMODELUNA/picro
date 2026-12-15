@@ -562,6 +562,11 @@ async fn dispatch_command(
                 ui.push(LineKind::Error, format!("error: {err}"));
             }
         }
+        Command::Trust => {
+            if let Err(err) = actions::save_project_trust(base, ui) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
         // `/skill` messages are expanded and submitted by the event loop before
         // static dispatch (they need to run an agent turn).
         Command::Skill { .. } => {}

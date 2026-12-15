@@ -574,27 +574,35 @@ fn an_unknown_tool_name_is_an_argument_error() {
 }
 
 #[test]
-fn a_tool_loop_that_never_finishes_is_an_error() {
+fn a_long_tool_loop_runs_to_the_end() {
     let file = tempfile::tempdir().expect("file dir");
     let path = file.path().join("notes.txt");
     std::fs::write(&path, "alpha").expect("write notes");
 
     let agent = agent_dir();
     let cli = cli(agent.path(), &["hi"]);
-    let provider = FauxProvider::new(vec![
-        tool_call(
-            "call-1",
-            "read",
-            serde_json::json!({ "path": path.display().to_string() }),
-        ),
-        done(StopReason::ToolUse),
-    ]);
+    // One round more than the old 32-round cap. picro has no round limit, so a
+    // long task keeps going until the provider stops asking for tools.
+    let rounds = 33;
+    let mut scripts = (0..rounds)
+        .map(|index| {
+            vec![
+                tool_call(
+                    &format!("call-{index}"),
+                    "read",
+                    serde_json::json!({ "path": path.display().to_string() }),
+                ),
+                done(StopReason::ToolUse),
+            ]
+        })
+        .collect::<Vec<_>>();
+    scripts.push(vec![text_end("done"), done(StopReason::Stop)]);
+    let provider = FauxProvider::scripted(scripts);
 
     let (result, stdout) = run(&cli, None, &provider);
-    let err = result.unwrap_err();
-    assert_eq!(err.exit_code(), 1);
-    assert!(err.to_string().contains("tool loop did not finish"));
-    assert_eq!(stdout, "");
+    result.expect("the loop finishes when the provider stops asking for tools");
+    assert!(stdout.contains("done"), "{stdout}");
+    assert_eq!(provider.requests().len(), rounds + 1);
 }
 
 #[test]

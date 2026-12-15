@@ -21,12 +21,6 @@ use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, T
 use crate::session::{self, AssistantRecord, Session};
 use crate::tools::{ToolContext, ToolOutput, ToolSet};
 
-/// Maximum number of tool rounds before the loop reports a stuck provider.
-///
-/// The spec requires an explicit error when a provider keeps asking for tools
-/// forever; the value is generous for real work and small enough to bound cost.
-pub const MAX_TOOL_ROUNDS: usize = 32;
-
 /// The assistant message produced by one turn.
 ///
 /// Fields are kept separate (rather than collapsed into one string) so that
@@ -350,6 +344,10 @@ fn aborted_result() -> AssistantResult {
 /// appended in the original call order before the next request. Tool failures
 /// are results, not errors: the model decides what to do next.
 ///
+/// There is no round cap, matching pi: a long task (for example reorganising a
+/// repository's docs) legitimately needs dozens of rounds, and the turn ends
+/// only when the provider stops asking for tools, errors, or the user aborts.
+///
 /// When `session` is present, the complete assistant message is persisted before
 /// the tool results (even for provider errors and aborts), so an interrupted
 /// turn is still recoverable.
@@ -393,8 +391,9 @@ pub async fn run_with_observer_cancel(
 ) -> Result<AssistantResult, AppError> {
     let mut messages = request.messages.clone();
     let mut usage = Usage::default();
+    let mut round = 0;
 
-    for round in 0..=MAX_TOOL_ROUNDS {
+    loop {
         if let Some(observer) = observer {
             observer.turn_start(round);
         }
@@ -427,12 +426,6 @@ pub async fn run_with_observer_cancel(
             ));
         }
 
-        if round == MAX_TOOL_ROUNDS {
-            return Err(AppError::runtime(format!(
-                "tool loop did not finish after {MAX_TOOL_ROUNDS} rounds"
-            )));
-        }
-
         messages.push(Message::Assistant {
             content: (!result.text.is_empty()).then(|| result.text.clone()),
             tool_calls: result.tool_calls.clone(),
@@ -459,9 +452,8 @@ pub async fn run_with_observer_cancel(
         if let Some(observer) = observer {
             observer.turn_end(&reports);
         }
+        round += 1;
     }
-
-    unreachable!("the loop returns on or before the last permitted round")
 }
 
 /// Execute calls in parallel, reporting each start and end as it happens.
@@ -941,14 +933,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_provider_stuck_on_tools_hits_the_round_limit() {
+    async fn a_long_tool_sequence_runs_to_the_end() {
         let tools = ToolSet::new(vec![std::sync::Arc::new(FakeTool)]);
-        let provider = ScriptedProvider::new(vec![vec![
-            tool_call("call-a", "fake", json!({ "value": "again" })),
-            done(StopReason::ToolUse, 0),
-        ]]);
+        // One round more than the old 32-round cap: a hard limit here would
+        // abort a legitimate long task in the middle.
+        let rounds = 33;
+        let mut scripts = (0..rounds)
+            .map(|index| {
+                vec![
+                    tool_call(
+                        &format!("call-{index}"),
+                        "fake",
+                        json!({ "value": "again" }),
+                    ),
+                    done(StopReason::ToolUse, 0),
+                ]
+            })
+            .collect::<Vec<_>>();
+        scripts.push(vec![text("done"), done(StopReason::Stop, 0)]);
+        let provider = ScriptedProvider::new(scripts);
 
-        let err = run(
+        let result = run(
             &provider,
             &request(),
             &tools,
@@ -956,11 +961,10 @@ mod tests {
             None,
         )
         .await
-        .unwrap_err();
+        .expect("the loop finishes when the provider stops asking for tools");
 
-        assert_eq!(err.exit_code(), 1);
-        assert!(err.to_string().contains("tool loop did not finish"));
-        assert_eq!(provider.requests().len(), MAX_TOOL_ROUNDS + 1);
+        assert_eq!(result.text, "done");
+        assert_eq!(provider.requests().len(), rounds + 1);
     }
 
     #[tokio::test]

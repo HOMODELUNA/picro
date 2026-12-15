@@ -149,7 +149,10 @@ fn build(text: &str, origin: &str, diagnostics: &mut Diagnostics) -> Result<Regi
     let mut providers = BTreeMap::new();
     let mut models = Vec::new();
 
-    for (provider_id, provider_value) in providers_map {
+    // Iterate providers in ID order regardless of how the JSON object was
+    // ordered, matching the registry's documented model order.
+    let providers_sorted = providers_map.iter().collect::<BTreeMap<&String, &Value>>();
+    for (provider_id, provider_value) in providers_sorted {
         let raw: RawProvider = serde_json::from_value(provider_value.clone())
             .map_err(|err| config_at(origin, provider_id, err))?;
 

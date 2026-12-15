@@ -3,9 +3,10 @@
 //! [`run_turn`] consumes one provider stream into an extensible
 //! [`AssistantResult`]. [`run`] drives the `toolUse` loop: every round appends
 //! the assistant message and one tool result per call (in call order), then
-//! requests the next round until the provider stops asking for tools. No
-//! session entries are written and usage is accumulated over the main requests
-//! only.
+//! requests the next round until the provider stops asking for tools. When a
+//! session is supplied, every assistant message and tool result is persisted as
+//! session entries (spec sections 7.1 and 10.6); usage totals come from the
+//! assistant messages themselves, matching pi.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,7 @@ use futures::StreamExt;
 
 use crate::error::AppError;
 use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall, Usage};
+use crate::session::{AssistantRecord, Session};
 use crate::tools::{ToolContext, ToolSet};
 
 /// Maximum number of tool rounds before the loop reports a stuck provider.
@@ -36,6 +38,9 @@ pub struct AssistantResult {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub stop_reason: Option<StopReason>,
+    /// Model reported in the provider's `Done` event, when it differs from the
+    /// requested one (spec section 10.4).
+    pub response_model: Option<String>,
     /// Provider-reported failure, kept on the message per spec section 13.1.
     pub error_message: Option<String>,
 }
@@ -71,6 +76,7 @@ pub async fn run_turn(
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut usage = Usage::default();
     let mut stop_reason = None;
+    let mut response_model = None;
     let mut error_message = None;
     let mut finished = false;
 
@@ -108,10 +114,11 @@ pub async fn run_turn(
             StreamEvent::Done {
                 stop_reason: reason,
                 usage: turn_usage,
-                ..
+                response_model: model,
             } => {
                 stop_reason = Some(reason);
                 usage = turn_usage;
+                response_model = model;
                 finished = true;
                 break;
             }
@@ -142,6 +149,7 @@ pub async fn run_turn(
         tool_calls,
         usage,
         stop_reason,
+        response_model,
         error_message,
     })
 }
@@ -154,6 +162,10 @@ pub async fn run_turn(
 /// appended in the original call order before the next request. Tool failures
 /// are results, not errors: the model decides what to do next.
 ///
+/// When `session` is present, the complete assistant message is persisted before
+/// the tool results (even for provider errors and aborts), so an interrupted
+/// turn is still recoverable.
+///
 /// The returned [`AssistantResult`] is the last round's message with `usage`
 /// accumulated over every main request in the turn.
 pub async fn run(
@@ -161,6 +173,7 @@ pub async fn run(
     request: &ChatRequest,
     tools: &ToolSet,
     context: &ToolContext,
+    mut session: Option<&mut Session>,
 ) -> Result<AssistantResult, AppError> {
     let mut messages = request.messages.clone();
     let mut usage = Usage::default();
@@ -171,8 +184,13 @@ pub async fn run(
             ..request.clone()
         };
         let mut result = run_turn(provider, &round_request).await?;
-        usage = add_usage(usage, result.usage);
+        let turn_usage = result.usage;
+        usage = add_usage(usage, turn_usage);
         result.usage = usage;
+
+        if let Some(session) = session.as_deref_mut() {
+            persist_assistant(session, request, &result, &turn_usage)?;
+        }
 
         if result.is_error() || result.stop_reason != Some(StopReason::ToolUse) {
             return Ok(result);
@@ -197,6 +215,9 @@ pub async fn run(
 
         let outputs = tools.execute(context, &result.tool_calls).await;
         for (call, output) in result.tool_calls.iter().zip(outputs) {
+            if let Some(session) = session.as_deref_mut() {
+                session.append_tool_result(call, &output.content, output.is_error)?;
+            }
             messages.push(Message::ToolResult {
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
@@ -207,6 +228,35 @@ pub async fn run(
     }
 
     unreachable!("the loop returns on or before the last permitted round")
+}
+
+/// Write the complete assistant message.
+fn persist_assistant(
+    session: &mut Session,
+    request: &ChatRequest,
+    result: &AssistantResult,
+    turn_usage: &Usage,
+) -> Result<(), AppError> {
+    let stop_reason = result
+        .stop_reason
+        .map(StopReason::as_str)
+        .unwrap_or("error");
+
+    session.append_assistant(&AssistantRecord {
+        api: request.model.api.as_str(),
+        provider: &request.model.provider,
+        model: &request.model.id,
+        thinking_level: Some(request.thinking.as_str()),
+        text: &result.text,
+        thinking: &result.thinking,
+        tool_calls: &result.tool_calls,
+        usage: turn_usage,
+        cost: &request.model.cost,
+        stop_reason,
+        response_model: result.response_model.as_deref(),
+        error_message: result.error_message.as_deref(),
+    })?;
+    Ok(())
 }
 
 /// Sum two usage records.
@@ -233,6 +283,7 @@ mod tests {
     use crate::config::auth::Credentials;
     use crate::model::{Api, Compat, Cost, Model, ThinkingLevel};
     use crate::provider::{EventStream, ToolDeclaration};
+    use crate::session::{ContentBlock, SessionMessage};
     use crate::tools::{Tool, ToolFuture, ToolOutput};
 
     #[derive(Default)]
@@ -519,7 +570,9 @@ mod tests {
 
         let mut request = request();
         request.tools = declarations(&tools);
-        let result = run(&provider, &request, &tools, &context).await.unwrap();
+        let result = run(&provider, &request, &tools, &context, None)
+            .await
+            .unwrap();
 
         assert_eq!(result.text, "done");
         assert_eq!(result.stop_reason, Some(StopReason::Stop));
@@ -580,9 +633,15 @@ mod tests {
             vec![text("done"), done(StopReason::Stop, 0)],
         ]);
 
-        run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
-            .await
-            .unwrap();
+        run(
+            &provider,
+            &request(),
+            &tools,
+            &ToolContext::new("/tmp"),
+            None,
+        )
+        .await
+        .unwrap();
 
         let requests = provider.requests();
         match &requests[1].messages[2] {
@@ -600,9 +659,15 @@ mod tests {
     async fn tool_use_without_calls_is_an_error() {
         let tools = ToolSet::default();
         let provider = ScriptedProvider::new(vec![vec![done(StopReason::ToolUse, 0)]]);
-        let err = run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
-            .await
-            .unwrap_err();
+        let err = run(
+            &provider,
+            &request(),
+            &tools,
+            &ToolContext::new("/tmp"),
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(err.exit_code(), 1);
         assert!(err.to_string().contains("without any tool calls"));
@@ -616,9 +681,15 @@ mod tests {
             done(StopReason::ToolUse, 0),
         ]]);
 
-        let err = run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
-            .await
-            .unwrap_err();
+        let err = run(
+            &provider,
+            &request(),
+            &tools,
+            &ToolContext::new("/tmp"),
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(err.exit_code(), 1);
         assert!(err.to_string().contains("tool loop did not finish"));
@@ -633,12 +704,143 @@ mod tests {
             retryable: false,
         }]]);
 
-        let result = run(&provider, &request(), &tools, &ToolContext::new("/tmp"))
-            .await
-            .unwrap();
+        let result = run(
+            &provider,
+            &request(),
+            &tools,
+            &ToolContext::new("/tmp"),
+            None,
+        )
+        .await
+        .unwrap();
 
         assert!(result.is_error());
         assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_receives_assistant_usage_and_tool_entries_in_order() {
+        use std::path::Path;
+
+        let tools = ToolSet::new(vec![std::sync::Arc::new(FakeTool)]);
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                tool_call("call-a", "fake", json!({ "value": "first" })),
+                done(StopReason::ToolUse, 5),
+            ],
+            vec![text("done"), done(StopReason::Stop, 7)],
+        ]);
+
+        let mut request = request();
+        request.tools = declarations(&tools);
+        let mut session = Session::in_memory(Path::new("/tmp"), Some("sess-1")).unwrap();
+
+        let result = run(
+            &provider,
+            &request,
+            &tools,
+            &ToolContext::new("/tmp"),
+            Some(&mut session),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.usage.input, 12);
+
+        // assistant, toolResult, assistant
+        let entries = session.entries();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.entry_type.as_str())
+                .collect::<Vec<_>>(),
+            ["message", "message", "message"]
+        );
+        for pair in entries.windows(2) {
+            assert_eq!(pair[1].parent_id.as_deref(), Some(pair[0].id.as_str()));
+        }
+
+        match entries[0].message().unwrap() {
+            SessionMessage::Assistant {
+                content,
+                stop_reason,
+                usage,
+                provider,
+                model,
+                ..
+            } => {
+                assert_eq!(stop_reason, "toolUse");
+                assert_eq!(provider, "faux");
+                assert_eq!(model, "faux");
+                assert_eq!(usage.input, 5);
+                assert!(matches!(
+                    content.as_slice(),
+                    [ContentBlock::ToolCall { name, .. }] if name == "fake"
+                ));
+            }
+            other => panic!("expected an assistant message, got {other:?}"),
+        }
+
+        match entries[1].message().unwrap() {
+            SessionMessage::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "call-a");
+                assert!(!is_error);
+                assert_eq!(content, vec![ContentBlock::text("first")]);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+
+        match entries[2].message().unwrap() {
+            SessionMessage::Assistant { usage, .. } => assert_eq!(usage.input, 7),
+            other => panic!("expected an assistant message, got {other:?}"),
+        }
+
+        // Totals come from the assistant messages, not from a separate entry.
+        assert_eq!(session.usage().input, 12);
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_is_persisted_before_the_loop_returns() {
+        use std::path::Path;
+
+        let provider = ScriptedProvider::new(vec![vec![
+            text("partial"),
+            StreamEvent::Error {
+                message: "boom".to_string(),
+                retryable: false,
+            },
+        ]]);
+
+        let mut session = Session::in_memory(Path::new("/tmp"), Some("sess-2")).unwrap();
+        let result = run(
+            &provider,
+            &request(),
+            &ToolSet::default(),
+            &ToolContext::new("/tmp"),
+            Some(&mut session),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.is_error());
+        assert_eq!(session.entries().len(), 1);
+        match session.entries()[0].message().unwrap() {
+            SessionMessage::Assistant {
+                stop_reason,
+                error_message,
+                content,
+                ..
+            } => {
+                assert_eq!(stop_reason, "error");
+                assert_eq!(error_message.as_deref(), Some("boom"));
+                assert_eq!(content, vec![ContentBlock::text("partial")]);
+            }
+            other => panic!("expected an assistant message, got {other:?}"),
+        }
     }
 
     #[tokio::test]

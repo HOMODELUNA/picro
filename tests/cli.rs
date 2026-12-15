@@ -152,6 +152,40 @@ fn validates_provider_and_api_key_combinations() {
 }
 
 #[test]
+fn rejects_conflicting_session_flags() {
+    for (args, message) in [
+        (
+            vec!["--no-session", "--continue"],
+            "--no-session cannot be used with --continue",
+        ),
+        (
+            vec!["--no-session", "--session", "a"],
+            "--no-session cannot be used with --session",
+        ),
+        (
+            vec!["--no-session", "--session-id", "a"],
+            "--no-session cannot be used with --session-id",
+        ),
+        (
+            vec!["--continue", "--session", "a"],
+            "--continue cannot be used with --session",
+        ),
+        (
+            vec!["--continue", "--session-id", "a"],
+            "--continue cannot be used with --session-id",
+        ),
+    ] {
+        picro()
+            .args(&args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "picro: argument: {message}"
+            )));
+    }
+}
+
+#[test]
 fn reports_not_implemented_json_mode_with_a_runtime_error() {
     picro()
         .args(["--mode", "json", "hi"])

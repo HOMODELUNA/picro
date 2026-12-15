@@ -17,6 +17,7 @@ use crate::exit;
 use crate::model::resolve::{self, Selection};
 use crate::prompt;
 use crate::provider::{ChatRequest, HttpProvider, Message, Provider, StopReason};
+use crate::session;
 use crate::tools::{self, ShellSettings, ToolContext, ToolSet};
 
 /// Read stdin when it is redirected, otherwise report no piped input.
@@ -87,7 +88,7 @@ pub async fn run(
         cli.no_context_files,
         diagnostics,
     )?;
-    let tool_context = ToolContext::new(prompt_options.cwd.clone())
+    let mut tool_context = ToolContext::new(prompt_options.cwd.clone())
         .with_model(
             selected.model.provider.clone(),
             selected.model.id.clone(),
@@ -98,10 +99,40 @@ pub async fn run(
             config.settings.shell_command_prefix.clone(),
         ));
 
-    let mut provider_messages = Vec::with_capacity(messages.len() + 1);
+    // Open the session before the first request so its file, lock, and ID are
+    // stable for the whole run (spec sections 10.6 and 10.7).
+    let mut session_options =
+        session::OpenOptions::new(prompt_options.cwd.clone(), &config.agent_dir).with_process_env();
+    session_options.cli_session_dir = cli.session_dir.clone();
+    session_options.settings_session_dir = config.settings.session_dir.clone();
+    session_options.continue_session = cli.continue_session;
+    session_options.session = cli.session.as_deref();
+    session_options.session_id = cli.session_id.as_deref();
+    session_options.no_session = cli.no_session;
+    let mut session = session::open(&session_options, diagnostics)?;
+    tool_context = tool_context.with_session(
+        session.id(),
+        session.file().map(std::path::Path::to_path_buf),
+    );
+
+    if let Some(name) = cli.name.as_deref() {
+        session.append_session_info(name)?;
+    }
+
+    // The system entry precedes this turn's user messages; only changed sections
+    // and tools are written when continuing a session.
+    session.record_system_prompt(&prompt::sections(&prompt_options), &declarations)?;
+
+    let history = session.history().to_vec();
+    for message in &messages {
+        session.append_user(message)?;
+    }
+
+    let mut provider_messages = Vec::with_capacity(history.len() + messages.len() + 1);
     provider_messages.push(Message::System {
         content: prompt::build(&prompt_options),
     });
+    provider_messages.extend(history);
     provider_messages.extend(
         messages
             .into_iter()
@@ -116,7 +147,14 @@ pub async fn run(
         thinking: selected.thinking,
     };
 
-    let result = agent::run(provider, &request, &tool_set, &tool_context).await?;
+    let result = agent::run(
+        provider,
+        &request,
+        &tool_set,
+        &tool_context,
+        Some(&mut session),
+    )
+    .await?;
     finish(&result, out)
 }
 

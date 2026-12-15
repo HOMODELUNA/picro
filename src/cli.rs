@@ -287,6 +287,37 @@ impl Cli {
             ));
         }
 
+        if self.no_session {
+            for (used, flag) in [
+                (self.continue_session, "--continue"),
+                (self.session.is_some(), "--session"),
+                (self.session_id.is_some(), "--session-id"),
+            ] {
+                if used {
+                    return Err(AppError::argument(format!(
+                        "--no-session cannot be used with {flag}"
+                    )));
+                }
+            }
+        }
+
+        if self.continue_session {
+            for (used, flag) in [
+                (self.session.is_some(), "--session"),
+                (self.session_id.is_some(), "--session-id"),
+            ] {
+                if used {
+                    return Err(AppError::argument(format!(
+                        "--continue cannot be used with {flag}"
+                    )));
+                }
+            }
+        }
+
+        if let Some(id) = &self.session_id {
+            crate::session::validate_id(id)?;
+        }
+
         if let Some(tui_mode) = self.tui_mode.as_deref() {
             if tui_mode == "fullscreen" {
                 return Err(AppError::unsupported("--tui-mode fullscreen"));
@@ -619,6 +650,28 @@ mod tests {
                 .is_err()
         );
         assert!(parse(&["--mode", "text", "-p", "hi"]).validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_conflicting_session_flags() {
+        for args in [
+            vec!["--no-session", "--continue"],
+            vec!["--no-session", "--session", "a"],
+            vec!["--no-session", "--session-id", "a"],
+            vec!["--continue", "--session", "a"],
+            vec!["--continue", "--session-id", "a"],
+        ] {
+            let err = parse(&args).validate().unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{args:?}");
+            assert!(
+                err.to_string().contains("cannot be used with"),
+                "{args:?}: {err}"
+            );
+        }
+
+        assert!(parse(&["--no-session", "hi"]).validate().is_ok());
+        assert!(parse(&["--continue"]).validate().is_ok());
+        assert!(parse(&["--session", "a"]).validate().is_ok());
     }
 
     #[test]

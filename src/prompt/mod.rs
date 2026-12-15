@@ -99,16 +99,39 @@ pub fn resolve_text_or_file(value: &str) -> Result<String, AppError> {
 
 /// Render the full system prompt as ordered, newline-separated sections.
 pub fn build(options: &SystemPromptOptions) -> String {
-    let mut sections: Vec<String> = Vec::new();
+    ordered_sections(options)
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Individual sections as `(name, value)` pairs in prompt order, for the
+/// session's system messages.
+///
+/// The values are exactly what [`build`] renders: the preamble without a tag and
+/// every other section wrapped in its tag. Empty sections are omitted, so a
+/// missing key means the section is not part of the prompt.
+pub fn sections(options: &SystemPromptOptions) -> Vec<(String, String)> {
+    ordered_sections(options)
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect()
+}
+
+/// Sections in prompt order: preamble, tools, rules, docs, addendum,
+/// project_context, cwd.
+fn ordered_sections(options: &SystemPromptOptions) -> Vec<(&'static str, String)> {
+    let mut sections: Vec<(&'static str, String)> = Vec::new();
 
     let preamble = options.preamble.as_deref().unwrap_or(DEFAULT_PREAMBLE);
     if !preamble.trim().is_empty() {
-        sections.push(preamble.trim_end().to_string());
+        sections.push(("preamble", preamble.trim_end().to_string()));
     }
 
-    sections.push(tagged("tools", &render_tools(&options.tools)));
-    sections.push(tagged("rules", &render_rules(&options.tools)));
-    sections.push(tagged("docs", &docs::render(&options.docs)));
+    sections.push(("tools", tagged("tools", &render_tools(&options.tools))));
+    sections.push(("rules", tagged("rules", &render_rules(&options.tools))));
+    sections.push(("docs", tagged("docs", &docs::render(&options.docs))));
 
     let addendum = options
         .addendum
@@ -118,22 +141,25 @@ pub fn build(options: &SystemPromptOptions) -> String {
         .collect::<Vec<_>>()
         .join("\n\n");
     if !addendum.is_empty() {
-        sections.push(tagged("addendum", &addendum));
+        sections.push(("addendum", tagged("addendum", &addendum)));
     }
 
     if !options.project_context.is_empty() {
-        sections.push(tagged(
+        sections.push((
             "project_context",
-            &context_files::render(&options.project_context),
+            tagged(
+                "project_context",
+                &context_files::render(&options.project_context),
+            ),
         ));
     }
 
     let cwd = options.cwd.display().to_string();
     if !cwd.is_empty() {
-        sections.push(format!("<cwd>{cwd}</cwd>"));
+        sections.push(("cwd", format!("<cwd>{cwd}</cwd>")));
     }
 
-    sections.join("\n")
+    sections
 }
 
 /// Wrap a section body in its tag.
@@ -362,6 +388,89 @@ mod tests {
              - Be concise in your responses\n\
              - Show file paths clearly when working with files"
         );
+    }
+
+    #[test]
+    fn sections_are_keyed_and_join_back_to_the_same_prompt() {
+        let options = SystemPromptOptions {
+            addendum: vec!["Extra.".to_string()],
+            tools: vec![tool(
+                "read",
+                "Read file contents",
+                "Read the contents of a file.",
+            )],
+            ..options()
+        };
+
+        let sections = sections(&options);
+        assert_eq!(
+            sections
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["preamble", "tools", "rules", "docs", "addendum", "cwd"]
+        );
+        let section = |name: &str| {
+            sections
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(section("preamble").as_deref(), Some(DEFAULT_PREAMBLE));
+        assert!(
+            section("tools")
+                .unwrap()
+                .starts_with("<tools>\n- read: Read file contents")
+        );
+        assert!(section("tools").unwrap().ends_with("</tools>"));
+        assert_eq!(section("cwd").as_deref(), Some("<cwd>/work</cwd>"));
+
+        let rejoined = [
+            "preamble",
+            "tools",
+            "rules",
+            "docs",
+            "addendum",
+            "project_context",
+            "cwd",
+        ]
+        .iter()
+        .filter_map(|key| section(key))
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert_eq!(rejoined, build(&options));
+    }
+
+    #[test]
+    fn an_empty_preamble_is_absent_from_the_sections_list() {
+        let options = SystemPromptOptions {
+            preamble: Some("  \n".to_string()),
+            ..options()
+        };
+        assert!(!sections(&options).iter().any(|(key, _)| key == "preamble"));
+        assert_eq!(build(&options), string_sections(&options));
+    }
+
+    /// Build the prompt from the sections list in prompt order.
+    fn string_sections(options: &SystemPromptOptions) -> String {
+        [
+            "preamble",
+            "tools",
+            "rules",
+            "docs",
+            "addendum",
+            "project_context",
+            "cwd",
+        ]
+        .iter()
+        .filter_map(|key| {
+            sections(options)
+                .into_iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
     }
 
     #[test]

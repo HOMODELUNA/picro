@@ -717,16 +717,50 @@ fn the_completion_overlay_sits_above_the_editor() {
     let mut ui = ui(false, false);
     ui.editor.set_text("/m");
     ui.refresh_completion(std::path::Path::new("/nowhere"));
+    assert_eq!(ui.completion.len(), 4);
     let (text, cursor) = snapshot(&ui, 80, 10);
     let rows = rows(&text);
-    assert!(rows[7].contains("> /model"), "{}", rows[7]);
-    assert!(rows[7].contains("list models"), "{}", rows[7]);
-    assert!(rows[8].starts_with("/m"));
+
+    // `/m` is a prefix of `/model` and a subsequence of `compact`, `name`, and
+    // `resume`, so the overlay is four rows directly above the editor, with the
+    // prefix hit selected on top.
+    let first = rows
+        .iter()
+        .position(|row| row.contains("> /model"))
+        .expect("selected first candidate");
+    assert!(rows[first].contains("list models"), "{}", rows[first]);
+    assert!(rows[first + 1].contains("/compact"), "{}", rows[first + 1]);
+    assert!(rows[first + 2].contains("/name"), "{}", rows[first + 2]);
+    assert!(rows[first + 3].contains("/resume"), "{}", rows[first + 3]);
+    assert!(rows[first + 4].starts_with("/m"));
     assert_eq!(cursor, ratatui::layout::Position { x: 2, y: 8 });
     assert_eq!(
         rows[9],
         "[openai/gpt-5.1 · ctx 12% · 1.2k in / 300 out · $0.004]"
     );
+}
+
+#[test]
+fn the_completion_overlay_completes_skill_commands_from_a_fuzzy_query() {
+    let mut ui = ui(false, false);
+    ui.completion
+        .set_extras(vec![crate::prompt::DynamicCommand {
+            name: "skill:simplified-technical-chinese".to_string(),
+            description: "Write simplified technical Chinese.".to_string(),
+        }]);
+    ui.editor.set_text("/sim");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    assert!(!ui.completion.is_empty());
+
+    let (text, _) = snapshot(&ui, 80, 10);
+    let rows = rows(&text);
+    let overlay = rows
+        .iter()
+        .find(|row| row.contains("skill:simplified"))
+        .expect("fuzzy skill completion row");
+    assert!(overlay.contains("> /skill:simplified"), "{overlay}");
+    // The overlay still sits directly above the editor.
+    assert!(rows[8].starts_with("/sim"));
 }
 
 #[test]
@@ -1785,6 +1819,41 @@ fn fullscreen_completion_renders_below_the_editor() {
     );
     // The completion list owns the dock rows directly under the editor and
     // never overlaps the transcript above it.
+    assert!(completion_top >= editor_top + layout.editor as usize);
+    assert!(cursor.y < editor_top as u16 + layout.editor);
+}
+
+#[test]
+fn fullscreen_fuzzy_completion_renders_the_skill_row_below_the_editor() {
+    let mut ui = FullscreenScenario::Startup.state();
+    ui.completion
+        .set_extras(vec![crate::prompt::DynamicCommand {
+            name: "skill:simplified-technical-chinese".to_string(),
+            description: "Write simplified technical Chinese.".to_string(),
+        }]);
+    ui.editor.set_text("/sim");
+    ui.refresh_completion(std::path::Path::new("/nowhere"));
+    assert!(!ui.completion.is_empty());
+
+    let (text, cursor) = fullscreen_snapshot(&mut ui, 80, 24);
+    let rows = rows(&text);
+    let layout = dock::dock_layout(
+        24,
+        dock::DockRequest::new(
+            ui.editor
+                .wrapped_line_count(dock::editor_content_width(80) as usize),
+            ui.completion.len(),
+        ),
+    );
+    let editor_top = (24 - layout.height()) as usize;
+    let completion_top = editor_top + layout.editor as usize;
+
+    assert!(layout.completion > 0);
+    assert!(
+        rows[completion_top].contains("> /skill:simplified"),
+        "{:?}",
+        rows[completion_top]
+    );
     assert!(completion_top >= editor_top + layout.editor as usize);
     assert!(cursor.y < editor_top as u16 + layout.editor);
 }

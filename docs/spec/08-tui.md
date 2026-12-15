@@ -55,8 +55,8 @@ Inline 不使用 alternate screen。Fullscreen 进入 alternate screen 并启用
 - 支持：左右移动、Home/End、退格/删除、Ctrl+A/E、Ctrl+U/K、Ctrl+W、上下历史。
 - Enter 发送；Ctrl+J 或 Alt+Enter 插入换行；Shift+Enter 在支持 Kitty keyboard protocol 的终端插入换行。
 - bracketed paste 原样插入，不触发补全。
-- `@` 触发文件名补全：v1 仅补全 cwd 下路径的前缀；Tab 接受候选。
-- `/` 在行首触发 slash command 补全；Tab 接受候选。
+- `@` 触发文件名补全：v1 仅对 cwd 下路径做前缀匹配（不做模糊匹配）；Tab 接受候选。
+- `/` 只在行首触发 slash command 补全：命令名做大小写不敏感的前缀匹配，前缀命中按声明顺序优先，其余按模糊（子序列）分数回退，两类合并后受 5 行上限限制；Tab 接受候选（匹配规则见 11.8）。
 - 输入法组合区（IME）由终端处理；picro 只显示最终提交的字符。
 - Fullscreen 的 editor 有上下水平边框、1 列横向 padding，高度上限为 `max(5, 终端行数 * 30%)`；补全列表渲染在 editor 下方。Inline 的 editor 无边框，补全列表在上方（见 11.11.2）。
 
@@ -141,7 +141,7 @@ resources: AGENTS.md, 2 skills, 3 prompts
 
 `/tree`、`/fork`、`/clone`、`/share`、`/export`、`/copy`、`/debug` 在 v1 必须提示 “not supported”。
 
-命令补全候选显示在编辑器上方，最多 5 行；候选包含命令名和一行描述。
+命令补全候选显示在编辑器上方，最多 5 行；候选包含命令名和一行描述。命令名做大小写不敏感的前缀匹配：前缀命中按声明顺序优先，其余按模糊（子序列）分数回退，两类合并后受 5 行上限限制。`@` 路径补全不参与模糊匹配，仍按前缀匹配与文件名排序（见 11.3）。
 
 ### 11.9 `!` 命令
 

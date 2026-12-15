@@ -93,7 +93,7 @@ picro @src/main.rs 解释入口     # @file 内容随首条消息注入
 echo "解释这段错误" | picro     # stdin 作为首条消息
 ```
 
-交互模式常用按键：`Enter` 发送、`Ctrl+J` 换行、`Ctrl+O` 展开工具输出、`Ctrl+T` 折叠 thinking、`Ctrl+L` 选模型、`Shift+Tab` 循环 thinking level、`Esc` 中止、`Ctrl+C`/`Ctrl+D` 退出。完整按键、选择器、窄屏降级说明见 [docs/tui.md](docs/tui.md)。
+交互模式常用按键：`Enter` 发送、`Ctrl+J` 换行、`Ctrl+O` 展开工具输出、`Ctrl+T` 折叠 thinking、`Ctrl+L` 选模型、`Shift+Tab` 循环 thinking level、`Esc` 中止、`Ctrl+C`/`Ctrl+D` 退出。slash 命令补全支持模糊匹配：输入 `/sim` 可以补出 `/skill:simplified-…`，前缀命中仍排在模糊命中之前。完整按键、选择器、窄屏降级说明见 [docs/tui.md](docs/tui.md)。
 
 退出码：`0` 成功、`1` 运行错误、`2` 配置错误、`130` SIGINT 中止。
 

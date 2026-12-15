@@ -391,6 +391,32 @@ mod tests {
     }
 
     #[test]
+    fn prefix_hits_survive_the_five_row_cap_when_fuzzy_hits_follow() {
+        let extras = ["marker", "memo", "micro", "mute", "maze"]
+            .iter()
+            .map(|name| DynamicCommand {
+                name: name.to_string(),
+                description: "prefix hit".to_string(),
+            })
+            .collect::<Vec<_>>();
+
+        // Six prefix hits (`model` plus five extras) outrank the builtin fuzzy
+        // hits for `/m` (`compact`, `name`, `resume`), so the cap cuts the
+        // fuzzy tail rather than a prefix row.
+        let ranked = commands::command_candidates_with("/m", &extras);
+        assert!(ranked.len() > MAX_CANDIDATES);
+        assert_eq!(
+            labels(&ranked[..6]),
+            ["/model", "/marker", "/memo", "/micro", "/mute", "/maze"]
+        );
+        assert!(labels(&ranked[6..]).contains(&"/compact"));
+
+        let candidates = candidates_for_with("/m", 0, Path::new("/nowhere"), &extras);
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        assert_eq!(candidates, ranked[..MAX_CANDIDATES]);
+    }
+
+    #[test]
     fn accepting_a_command_replaces_the_token_and_leaves_a_space() {
         let mut editor = Editor::new();
         editor.set_text("/he");

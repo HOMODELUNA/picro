@@ -15,7 +15,19 @@ use crate::model::ThinkingLevel;
 /// Built-in default tools (spec section 8.1).
 pub const DEFAULT_TOOLS: [&str; 4] = ["read", "bash", "edit", "write"];
 
-/// Settings that influence model selection in v1.
+/// `quietStartup` values (spec section 11.7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuietStartup {
+    /// Show the full startup summary.
+    #[default]
+    False,
+    /// Show only the first startup line.
+    True,
+    /// Show the first line and the shortcut hint.
+    Header,
+}
+
+/// Settings that influence model selection and the interactive UI in v1.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     pub default_provider: Option<String>,
@@ -32,6 +44,11 @@ pub struct Settings {
     pub shell_path: Option<String>,
     /// Prepended to every `bash` command, separated by a newline.
     pub shell_command_prefix: Option<String>,
+    /// `hideThinkingBlock`: do not put thinking blocks into the transcript
+    /// (spec section 11.6).
+    pub hide_thinking_block: bool,
+    /// `quietStartup`: how much of the startup summary to show (spec 11.7).
+    pub quiet_startup: QuietStartup,
 }
 
 /// Top-level keys recognized by v1.
@@ -88,6 +105,8 @@ struct RawSettings {
     session_dir: Option<String>,
     shell_path: Option<String>,
     shell_command_prefix: Option<String>,
+    hide_thinking_block: bool,
+    quiet_startup: Option<Value>,
 }
 
 /// Load `<agent-dir>/settings.json`; a missing file means defaults.
@@ -256,6 +275,18 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         model_thinking_levels.insert(key, level);
     }
 
+    let quiet_startup = match raw.quiet_startup {
+        None => QuietStartup::False,
+        Some(Value::Bool(false)) => QuietStartup::False,
+        Some(Value::Bool(true)) => QuietStartup::True,
+        Some(Value::String(value)) if value == "header" => QuietStartup::Header,
+        Some(other) => {
+            return Err(AppError::config(format!(
+                "invalid quietStartup value {other}; expected false, true, or \"header\""
+            )));
+        }
+    };
+
     Ok(Settings {
         default_provider: raw.default_provider,
         default_model: raw.default_model,
@@ -266,6 +297,8 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         session_dir: raw.session_dir.map(PathBuf::from),
         shell_path: raw.shell_path,
         shell_command_prefix: raw.shell_command_prefix,
+        hide_thinking_block: raw.hide_thinking_block,
+        quiet_startup,
     })
 }
 
@@ -373,6 +406,35 @@ mod tests {
         assert_eq!(settings.shell_path.as_deref(), Some("/bin/zsh"));
         assert_eq!(settings.shell_command_prefix.as_deref(), Some("set -e"));
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_quiet_startup_values() {
+        let (settings, warnings) = parse_json(json!({}));
+        assert!(!settings.hide_thinking_block);
+        assert_eq!(settings.quiet_startup, QuietStartup::False);
+        assert!(warnings.is_empty());
+
+        let (settings, _) = parse_json(json!({ "hideThinkingBlock": true }));
+        assert!(settings.hide_thinking_block);
+
+        for (value, expected) in [
+            (json!(false), QuietStartup::False),
+            (json!(true), QuietStartup::True),
+            (json!("header"), QuietStartup::Header),
+        ] {
+            let (settings, warnings) = parse_json(json!({ "quietStartup": value }));
+            assert_eq!(settings.quiet_startup, expected);
+            assert!(warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_quiet_startup_is_a_config_error() {
+        let mut diagnostics = Diagnostics::new();
+        let err = parse(&json!({ "quietStartup": "loud" }), &mut diagnostics).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("quietStartup"));
     }
 
     #[test]

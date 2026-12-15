@@ -7,9 +7,11 @@ rust-version = "1.85"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
 dirs = "6.0"
 fs2 = "0.4"
 futures = "0.3"
+ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -22,8 +24,11 @@ tokio = { version = "1.40", features = [
     "time",
     "process",
     "io-util",
+    "signal",
 ] }
 tokio-util = "0.7"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
 uuid = { version = "1.11", features = ["v4", "v7"] }
 
 [target.'cfg(unix)'.dependencies]

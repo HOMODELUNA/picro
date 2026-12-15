@@ -292,6 +292,7 @@ pub fn prepare_base_at(
         messages: provider_messages,
         tools: declarations,
         thinking: selected.thinking,
+        retry: config.settings.retry,
     };
 
     let hide_thinking_block = config.settings.hide_thinking_block;

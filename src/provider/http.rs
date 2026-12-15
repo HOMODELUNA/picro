@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::{self, Stream};
@@ -16,6 +17,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::AppError;
 use crate::provider::openai::{self, StreamMapper};
+use crate::provider::retry::{is_retryable_status, parse_retry_after};
 use crate::provider::sse::SseDecoder;
 use crate::provider::{ChatRequest, EventStream, Provider, StreamEvent};
 
@@ -87,18 +89,23 @@ impl HttpProvider {
                     &format!("cannot reach provider '{}': {err}", request.model.provider),
                     &secrets,
                 );
-                return Ok(error_stream(message, true));
+                return Ok(error_stream(message, true, None));
             }
         };
 
         let status = response.status();
         if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_retry_after);
             let body = match response.text().await {
                 Ok(body) => body,
                 Err(err) => format!("<cannot read the error body: {err}>"),
             };
             let message = sanitize(&format!("HTTP {status}: {}", body.trim()), &secrets);
-            return Ok(error_stream(message, retryable_status(status)));
+            return Ok(error_stream(message, retryable_status(status), retry_after));
         }
 
         let source = response.bytes_stream().map(|chunk| {
@@ -167,12 +174,16 @@ fn secrets(request: &ChatRequest) -> Vec<String> {
 
 /// Whether an HTTP status is worth retrying (spec section 6.7).
 pub fn retryable_status(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429) || status.is_server_error()
+    is_retryable_status(status.as_u16())
 }
 
-fn error_stream(message: String, retryable: bool) -> EventStream {
+fn error_stream(message: String, retryable: bool, retry_after: Option<Duration>) -> EventStream {
     Box::pin(stream::once(async move {
-        StreamEvent::Error { message, retryable }
+        StreamEvent::Error {
+            message,
+            retryable,
+            retry_after,
+        }
     }))
 }
 
@@ -244,6 +255,7 @@ fn event_stream(source: ByteStream, secrets: Vec<String>) -> EventStream {
                     state.pending.push_back(StreamEvent::Error {
                         message: sanitize(&format!("stream error: {message}"), &state.secrets),
                         retryable: true,
+                        retry_after: None,
                     });
                 }
                 None => {
@@ -259,9 +271,14 @@ fn event_stream(source: ByteStream, secrets: Vec<String>) -> EventStream {
 
 fn redact(event: StreamEvent, secrets: &[String]) -> StreamEvent {
     match event {
-        StreamEvent::Error { message, retryable } => StreamEvent::Error {
+        StreamEvent::Error {
+            message,
+            retryable,
+            retry_after,
+        } => StreamEvent::Error {
             message: sanitize(&message, secrets),
             retryable,
+            retry_after,
         },
         other => other,
     }

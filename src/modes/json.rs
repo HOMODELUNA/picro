@@ -493,6 +493,33 @@ impl Observer for JsonMode<'_> {
         }));
     }
 
+    fn retry_start(&self, attempt: usize, max_attempts: usize, delay_ms: u64, error_message: &str) {
+        self.emit(json!({
+            "type": "auto_retry_start",
+            "attempt": attempt,
+            "maxAttempts": max_attempts,
+            "delayMs": delay_ms,
+            "errorMessage": error_message,
+        }));
+    }
+
+    fn retry_end(&self, success: bool, attempt: usize, final_error: Option<&str>) {
+        if success {
+            self.emit(json!({
+                "type": "auto_retry_end",
+                "success": true,
+                "attempt": attempt,
+            }));
+        } else {
+            self.emit(json!({
+                "type": "auto_retry_end",
+                "success": false,
+                "attempt": attempt,
+                "finalError": final_error.unwrap_or("Unknown error"),
+            }));
+        }
+    }
+
     fn turn_end(&self, tool_results: &[ToolReport]) {
         // Tool results are messages too: pi announces each one after every tool
         // execution finished, in call order and before `turn_end`.

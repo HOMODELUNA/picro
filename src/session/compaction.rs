@@ -491,6 +491,7 @@ pub fn summary_request(
         ],
         tools: Vec::new(),
         thinking: request.thinking,
+        retry: request.retry,
     }
 }
 
@@ -868,6 +869,7 @@ mod tests {
             }],
             tools: Vec::new(),
             thinking: ThinkingLevel::Off,
+            retry: crate::config::settings::RetrySettings::default(),
         }
     }
 
@@ -1214,6 +1216,7 @@ mod tests {
             vec![StreamEvent::Error {
                 message: "boom".to_string(),
                 retryable: false,
+                retry_after: None,
             }],
             vec![
                 StreamEvent::ToolCallEnd {

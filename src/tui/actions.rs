@@ -784,6 +784,7 @@ mod tests {
             }],
             tools: Vec::new(),
             thinking,
+            retry: crate::config::settings::RetrySettings::default(),
         };
         let context = ToolContext::new(&cwd)
             .with_model(selected.provider.clone(), selected.id.clone(), thinking)

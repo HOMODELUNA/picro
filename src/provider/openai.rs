@@ -292,6 +292,7 @@ impl StreamMapper {
                 events.push(StreamEvent::Error {
                     message: format!("invalid JSON in stream chunk: {err}"),
                     retryable: false,
+                    retry_after: None,
                 });
                 return events;
             }
@@ -306,6 +307,7 @@ impl StreamMapper {
             events.push(StreamEvent::Error {
                 message: message.to_string(),
                 retryable: error_is_retryable(error),
+                retry_after: None,
             });
             return events;
         }
@@ -358,6 +360,7 @@ impl StreamMapper {
         events.push(StreamEvent::Error {
             message: message.to_string(),
             retryable: true,
+            retry_after: None,
         });
         events
     }
@@ -548,6 +551,7 @@ impl StreamMapper {
                                 tool.name
                             ),
                             retryable: false,
+                            retry_after: None,
                         });
                         malformed = true;
                         continue;
@@ -559,6 +563,7 @@ impl StreamMapper {
                                 tool.name
                             ),
                             retryable: false,
+                            retry_after: None,
                         });
                         malformed = true;
                         continue;
@@ -692,6 +697,7 @@ mod tests {
             ],
             tools: Vec::new(),
             thinking: ThinkingLevel::Medium,
+            retry: crate::config::settings::RetrySettings::default(),
         }
     }
 
@@ -1091,7 +1097,9 @@ mod tests {
             "[DONE]",
         ]);
         let error = events.iter().find_map(|event| match event {
-            StreamEvent::Error { message, retryable } => Some((message, retryable)),
+            StreamEvent::Error {
+                message, retryable, ..
+            } => Some((message, retryable)),
             _ => None,
         });
         let (message, retryable) = error.expect("expected an error event");
@@ -1139,7 +1147,11 @@ mod tests {
 
         let tail = mapper.eof();
         match tail.as_slice() {
-            [StreamEvent::Error { message, retryable }] => {
+            [
+                StreamEvent::Error {
+                    message, retryable, ..
+                },
+            ] => {
                 assert!(message.contains("before completion"), "{message}");
                 assert!(retryable);
             }
@@ -1180,7 +1192,8 @@ mod tests {
             events.last().unwrap(),
             &StreamEvent::Error {
                 message: "slow down".to_string(),
-                retryable: true
+                retryable: true,
+                retry_after: None,
             }
         );
 
@@ -1190,7 +1203,8 @@ mod tests {
             events.last().unwrap(),
             &StreamEvent::Error {
                 message: "bad request".to_string(),
-                retryable: false
+                retryable: false,
+                retry_after: None,
             }
         );
     }
@@ -1203,7 +1217,8 @@ mod tests {
             &StreamEvent::Error {
                 message: "invalid JSON in stream chunk: expected ident at line 1 column 2"
                     .to_string(),
-                retryable: false
+                retryable: false,
+                retry_after: None,
             }
         );
     }

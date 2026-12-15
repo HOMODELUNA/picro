@@ -297,6 +297,7 @@ fn a_provider_error_keeps_stdout_empty() {
         StreamEvent::Error {
             message: "boom".to_string(),
             retryable: false,
+            retry_after: None,
         },
     ]);
 
@@ -1036,6 +1037,7 @@ fn a_provider_error_still_persists_the_assistant_message() {
         StreamEvent::Error {
             message: "boom".to_string(),
             retryable: false,
+            retry_after: None,
         },
     ]);
 

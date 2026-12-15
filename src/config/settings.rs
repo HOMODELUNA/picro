@@ -60,6 +60,30 @@ impl Default for CompactionSettings {
     }
 }
 
+/// Transient provider retry policy (spec sections 5.3 and 6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetrySettings {
+    /// Whether transient provider failures are retried at all.
+    pub enabled: bool,
+    /// Number of retries after the initial attempt.
+    pub max_retries: usize,
+    /// Delay before the first retry; later retries double it.
+    pub base_delay_ms: u64,
+    /// Upper bound for every retry delay, including `Retry-After`.
+    pub max_agent_delay_ms: u64,
+}
+
+impl Default for RetrySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: 3,
+            base_delay_ms: 2_000,
+            max_agent_delay_ms: 60_000,
+        }
+    }
+}
+
 /// Settings that influence model selection and the interactive UI in v1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -84,6 +108,8 @@ pub struct Settings {
     pub quiet_startup: QuietStartup,
     /// `compaction`: automatic context compaction thresholds (spec 10.8).
     pub compaction: CompactionSettings,
+    /// `retry`: transient provider retry policy (spec 6.7).
+    pub retry: RetrySettings,
     /// `skills`: additional skill files or directories. User and project lists
     /// are concatenated by [`merge`] (spec sections 5.2 and 9.7).
     pub skills: Vec<String>,
@@ -113,6 +139,7 @@ impl Default for Settings {
             hide_thinking_block: false,
             quiet_startup: QuietStartup::False,
             compaction: CompactionSettings::default(),
+            retry: RetrySettings::default(),
             skills: Vec::new(),
             enable_skill_commands: true,
             prompts: Vec::new(),
@@ -178,6 +205,7 @@ struct RawSettings {
     hide_thinking_block: bool,
     quiet_startup: Option<Value>,
     compaction: Option<RawCompaction>,
+    retry: Option<RawRetry>,
     skills: Option<Vec<String>>,
     enable_skill_commands: Option<bool>,
     prompts: Option<Vec<String>>,
@@ -190,6 +218,15 @@ struct RawCompaction {
     enabled: Option<bool>,
     reserve_tokens: Option<u64>,
     keep_recent_tokens: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawRetry {
+    enabled: Option<bool>,
+    max_retries: Option<usize>,
+    base_delay_ms: Option<u64>,
+    max_agent_delay_ms: Option<u64>,
 }
 
 /// Load `<agent-dir>/settings.json`; a missing file means defaults.
@@ -415,6 +452,22 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         }
     };
 
+    let retry = match raw.retry {
+        None => RetrySettings::default(),
+        Some(raw) => RetrySettings {
+            enabled: raw.enabled.unwrap_or(true),
+            max_retries: raw
+                .max_retries
+                .unwrap_or(RetrySettings::default().max_retries),
+            base_delay_ms: raw
+                .base_delay_ms
+                .unwrap_or(RetrySettings::default().base_delay_ms),
+            max_agent_delay_ms: raw
+                .max_agent_delay_ms
+                .unwrap_or(RetrySettings::default().max_agent_delay_ms),
+        },
+    };
+
     Ok(Settings {
         default_provider: raw.default_provider,
         default_model: raw.default_model,
@@ -428,6 +481,7 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         hide_thinking_block: raw.hide_thinking_block,
         quiet_startup,
         compaction,
+        retry,
         skills: raw.skills.unwrap_or_default(),
         enable_skill_commands: raw.enable_skill_commands.unwrap_or(true),
         prompts: raw.prompts.unwrap_or_default(),
@@ -597,6 +651,80 @@ mod tests {
         assert!(settings.compaction.enabled);
         assert_eq!(settings.compaction.reserve_tokens, 1);
         assert_eq!(settings.compaction.keep_recent_tokens, 20_000);
+    }
+
+    #[test]
+    fn parses_retry_settings_with_pi_defaults() {
+        let (settings, warnings) = parse_json(json!({}));
+        assert_eq!(
+            settings.retry,
+            RetrySettings {
+                enabled: true,
+                max_retries: 3,
+                base_delay_ms: 2_000,
+                max_agent_delay_ms: 60_000,
+            }
+        );
+        assert!(warnings.is_empty());
+
+        let (settings, warnings) = parse_json(json!({
+            "retry": {
+                "enabled": false,
+                "maxRetries": 7,
+                "baseDelayMs": 125,
+                "maxAgentDelayMs": 9000
+            }
+        }));
+        assert_eq!(
+            settings.retry,
+            RetrySettings {
+                enabled: false,
+                max_retries: 7,
+                base_delay_ms: 125,
+                max_agent_delay_ms: 9_000,
+            }
+        );
+        assert!(warnings.is_empty());
+
+        // A partial object keeps the other defaults.
+        let (settings, _) = parse_json(json!({ "retry": { "maxRetries": 1 } }));
+        assert!(settings.retry.enabled);
+        assert_eq!(settings.retry.max_retries, 1);
+        assert_eq!(settings.retry.base_delay_ms, 2_000);
+        assert_eq!(settings.retry.max_agent_delay_ms, 60_000);
+    }
+
+    #[test]
+    fn unknown_retry_keys_warn_but_do_not_break_parsing() {
+        let (settings, warnings) = parse_json(json!({
+            "retry": { "enabled": true, "bogus": 2 }
+        }));
+        assert!(settings.retry.enabled);
+        assert_eq!(warnings, ["unknown settings key 'retry.bogus' is ignored"]);
+    }
+
+    #[test]
+    fn project_retry_settings_override_user_settings() {
+        let agent = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            paths::settings_path(agent.path()),
+            json!({ "retry": { "maxRetries": 5, "baseDelayMs": 100 } }).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join(".pi")).unwrap();
+        fs::write(
+            project.path().join(".pi").join("settings.json"),
+            json!({ "retry": { "maxRetries": 1 } }).to_string(),
+        )
+        .unwrap();
+
+        let mut diagnostics = Diagnostics::new();
+        let settings =
+            load_with_project(agent.path(), Some(project.path()), &mut diagnostics).unwrap();
+        assert_eq!(settings.retry.max_retries, 1);
+        assert_eq!(settings.retry.base_delay_ms, 100);
+        assert!(settings.retry.enabled);
     }
 
     #[test]

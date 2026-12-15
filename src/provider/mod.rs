@@ -20,15 +20,18 @@
 
 pub mod http;
 mod openai;
+pub mod retry;
 pub mod sse;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures::Stream;
 use serde_json::Value;
 
 use crate::config::auth::Credentials;
+use crate::config::settings::RetrySettings;
 use crate::error::AppError;
 use crate::model::{Model, ThinkingLevel};
 
@@ -128,6 +131,8 @@ pub enum StreamEvent {
     Error {
         message: String,
         retryable: bool,
+        /// Provider-requested backoff from a `Retry-After` header, if any.
+        retry_after: Option<Duration>,
     },
 }
 
@@ -190,6 +195,8 @@ pub struct ChatRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDeclaration>,
     pub thinking: ThinkingLevel,
+    /// Transient retry policy for this request (spec section 6.7).
+    pub retry: RetrySettings,
 }
 
 #[cfg(test)]
@@ -225,6 +232,7 @@ mod tests {
             StreamEvent::Error {
                 message: "boom".into(),
                 retryable: false,
+                retry_after: None,
             }
             .is_terminal()
         );

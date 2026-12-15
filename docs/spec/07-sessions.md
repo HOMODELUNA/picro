@@ -11,7 +11,7 @@
 ```
 
 - 默认 `<session-dir>` = `<agent-dir>/sessions/<encoded-cwd>/`。
-- `session-id` 默认 UUIDv7；用户提供的 ID 必须匹配 `^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`。
+- `session-id` 默认 UUIDv7。用户提供的 ID 必须匹配 `^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`。
 - 每个 entry 一行 JSON，LF 结尾。
 
 ### 10.2 Header
@@ -68,10 +68,10 @@ v1 必须读取并容忍、但不生成：
 
 1. 收集路径上的全部条目。
 2. 若路径上有 `compaction`，取最新一条：
-   - 先放该 `compaction` 条目；
-   - 保留 `firstKeptEntryId` 到该 compaction 之间的非 system 条目；
+   - 先放该 `compaction` 条目。
+   - 保留 `firstKeptEntryId` 到该 compaction 之间的非 system 条目。
    - 保留 compaction 之后的条目。
-3. 应用最新的、以目标条目为对象的 `context_edit`；`replacement: null` 表示从上下文移除。
+3. 应用最新的、以目标条目为对象的 `context_edit`。`replacement: null` 表示从上下文移除。
 4. 转换：
    - `message` → 原消息。
    - `compaction` → system checkpoint（若有 `systemMessage`）+ `compactionSummary` user 消息。
@@ -80,24 +80,24 @@ v1 必须读取并容忍、但不生成：
    - `usage`、`custom` → 不进入上下文。
 5. 忽略 `stopReason: "pending"` 的助手消息。
 
-当前叶子 = 文件最后一条带 `id` 的条目。读取 pi 的分支会话时，只走最后叶子的路径；不提供分支 UI。
+当前叶子 = 文件最后一条带 `id` 的条目。读取 pi 的分支会话时，只走最后叶子的路径。picro 不提供分支 UI。
 
 ### 10.6 写入
 
 - 追加写：打开 `O_APPEND`，每条 entry 一次 `write_all`。
-- 启动时写 header；如果文件已存在，只追加。
-- 崩溃恢复：忽略最后一行不完整 JSON；不要重写文件。
-- 并发：对同一会话文件使用独占文件锁（`flock`/`fs2`）；第二个进程必须报错退出，避免交错写。
+- 启动时写 header。如果文件已存在，只追加。
+- 崩溃恢复：忽略最后一行不完整 JSON。不要重写文件。
+- 并发：对同一会话文件使用独占文件锁（`flock`/`fs2`）。第二个进程必须返回错误并退出，避免交错写。
 - `/name` 写 `session_info`。
-- 模型切换写 `model_change`；thinking 变化写 `thinking_level_change`。
+- 模型切换写 `model_change`。thinking 变化写 `thinking_level_change`。
 
 ### 10.7 会话选择
 
 - `--continue`：当前 cwd 的 session 目录中 mtime 最新的 `.jsonl`。
-- `--session <path>`：相对路径按 cwd 解析；不存在则创建。
-- `--session <id>`：在当前 cwd 的目录中按 ID 完整或部分匹配；多处匹配时报错并列出。
-- `--session-id`：直接创建/打开。
-- 交互 `/resume`：列出当前 cwd 的会话，显示时间、名称/首条用户消息、消息数；输入序号选择。
+- `--session <path>`：相对路径按 cwd 解析。不存在则创建。
+- `--session <id>`：在当前 cwd 的目录中按 ID 完整或部分匹配。多处匹配时返回错误，并列出候选。
+- `--session-id`：直接创建或打开。
+- 交互 `/resume`：列出当前 cwd 的会话，显示时间、名称或首条用户消息、消息数。用户输入序号选择。
 
 ### 10.8 压缩（compaction）
 
@@ -111,9 +111,9 @@ estimated_context_tokens > contextWindow - compaction.reserveTokens
 
 流程：
 
-1. 从当前上下文尾部向前累计 token，保留最近 `keepRecentTokens` 的消息；找到 cut point。
+1. 从当前上下文尾部向前累计 token，保留最近 `keepRecentTokens` 的消息。找到 cut point。
 2. 收集需要摘要的消息，从上一个 compaction 的 `firstKeptEntryId`（若有）开始。
-3. 调用当前模型生成结构化摘要；若已有旧摘要，使用“更新摘要”提示。
+3. 调用当前模型生成结构化摘要。如果已有旧摘要，使用“更新摘要”提示。
 4. 追加 `compaction` entry：
 
 ```json
@@ -130,7 +130,7 @@ estimated_context_tokens > contextWindow - compaction.reserveTokens
 }
 ```
 
-5. 重建上下文；摘要生成请求的 usage 计入会话统计。
+5. 重建上下文。摘要生成请求的 usage 计入会话统计。
 
 摘要提示词与 pi 1.10.0 的 `SUMMARIZATION_PROMPT` 保持兼容（`## Goal`、`## Constraints & Preferences`、`## Progress`、`## Key Decisions`、`## Next Steps`、`## Critical Context`）。压缩失败时不写 entry，保留原上下文，向用户显示错误。
 
@@ -138,7 +138,7 @@ estimated_context_tokens > contextWindow - compaction.reserveTokens
 
 - 每次 assistant 响应的 usage 累加到会话总计。
 - `/session` 显示：会话文件、ID、消息数、输入/输出/cache token、总费用。
-- 费用按模型 `cost` 计算；未知模型费用计 0。
+- 费用按模型 `cost` 计算。未知模型的费用计 0。
 
 ---
 

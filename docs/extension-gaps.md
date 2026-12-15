@@ -5,9 +5,9 @@
 **picro 基线：** v0.1，t18-t21 合并后  
 **重点：** 自定义工具、事件 hook、命令
 
-本文说明 pi 1.10.0 如何通过工具、extension、package、MCP 和 codemode 扩展，以及 picro 在不引入 Node.js/通用脚本运行时的前提下会产生哪些差距。
+本文说明 pi 1.10.0 如何通过工具、extension、package、MCP 和 codemode 扩展。本文也说明 picro 在不引入 Node.js 或通用脚本运行时的前提下会产生哪些差距。
 
-相关文档：
+另见：
 
 - 本地计划：`wang/old-plans/tui-pi-parity-plan.md`（已完成并归档，不随仓库提交）
 - `docs/spec/README.md` 附录 C
@@ -30,7 +30,7 @@ pi 的扩展能力不是“一个插件接口”，而是四层：
    分发 extension、skills、prompts、themes 和 npm 依赖
 
 4. MCP / codemode
-   MCP 是外部工具协议；codemode 是 QuickJS 工具脚本
+   MCP 是外部工具协议。codemode 是 QuickJS 工具脚本。
 ```
 
 picro 当前只有：
@@ -55,7 +55,7 @@ picro 当前只有：
 - picro 的声明式 skills/prompts 可以接近 pi。
 - picro **不能直接运行 pi extension**。
 - picro **没有第三方自定义工具、hook、命令 API**。
-- 引入 MCP 可以在不嵌入 Node 的情况下恢复大量外部工具能力。
+- 引入 MCP 后，picro 不嵌入 Node 也能恢复外部工具能力。
 - 要兼容现有 pi extension 生态，最终仍需要 Node/Bun 或等价的 TS/JS 运行时。
 
 ---
@@ -125,7 +125,7 @@ _toolRegistry = new Map()
   ← SDK 工具
 ```
 
-同名 extension 工具会覆盖内置工具。覆盖可以只替换执行逻辑，保留内置渲染器；也可以只替换渲染器，保留执行逻辑。
+同名 extension 工具会覆盖内置工具。覆盖有两种方式。第一种只替换执行逻辑，保留内置渲染器。第二种只替换渲染器，保留执行逻辑。
 
 ## 3.2 pi 自定义工具能力
 
@@ -176,7 +176,7 @@ exposure: "codemode"
 exposure: "hidden"
   → 注册但模型不可见
 exposure: "model-only"
-  → 模型可见，不能被其他工具调用
+  → 模型可见，其他工具不能调用
 ```
 
 ### 执行钩子
@@ -434,7 +434,7 @@ pi.on("session_before_compact", async (event) => {
 
 ## 4.3 picro 当前状态
 
-picro 有一些内部 seam：
+picro 有一组内部 seam：
 
 - `agent::Observer`
   - `turn_start`
@@ -630,14 +630,14 @@ picro 没有：
 - 自定义 editor
 - 命令触发的 session 操作 API
 
-当前 CLI 的 extension 参数被明确拒绝：
+当前 CLI 明确拒绝这些 extension 参数：
 
 ```text
 -e / --extension
 -ne / --no-extensions
 ```
 
-`install`、`remove`、`update`、`config`、`mcp` 等 package/MCP 命令也被明确拒绝。
+`install`、`remove`、`update`、`config`、`mcp` picro 也明确拒绝这些 package/MCP 命令。
 
 ## 5.3 命令差距表
 
@@ -704,7 +704,7 @@ picro 当前：
 - 无 changelog
 - 无 `pi install/list/remove/update/config`
 
-纯 skills/prompts 可以手工放到现有发现目录；带 extension 的 package 不能运行。
+纯 skills/prompts 可以手工放到现有发现目录。带 extension 的 package 不能运行。
 
 ## 6.2 MCP
 
@@ -725,7 +725,7 @@ picro：
 - 无 MCP 配置
 - 无 MCP 工具映射
 
-MCP 本身不要求 picro 嵌入 Node；Rust 可以实现客户端。差距是协议实现和生态接入，不是运行时语言。
+MCP 本身不要求 picro 嵌入 Node，Rust 可以实现客户端。差距在协议实现和生态接入，不在运行时语言。
 
 ## 6.3 Codemode
 
@@ -742,7 +742,7 @@ picro：
 - 无 JS 引擎
 - 无 codemode
 
-如果只为了 codemode，可以嵌入 QuickJS；这仍然是引入 JS 环境。
+如果只为了 codemode，可以嵌入 QuickJS。这仍然引入了 JS 环境。
 
 ## 6.4 Provider
 
@@ -822,7 +822,7 @@ picro：
 - OAuth
 - exposure
 
-可以恢复大量外部工具，不需要 Node。
+picro 不嵌入 Node 也能恢复外部工具能力。
 
 差距：
 
@@ -937,7 +937,7 @@ picro-plugin --stdio
 **建议：**
 
 - 如果目标是保持单 Rust 二进制：做到 L1 + L2，选择性做 L3。
-- 如果目标是兼容 pi 生态：必须规划 L6；不要把 L5 误认为 L6。
+- 如果目标是兼容 pi 生态，必须规划 L6。不要把 L5 误认为 L6。
 - 现有 pi extension 依赖 `node:fs`、npm、`pi-tui`、TypeBox 和宿主模块映射，QuickJS 不能直接替代 Node。
 
 ---

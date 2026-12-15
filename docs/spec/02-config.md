@@ -81,7 +81,7 @@ agent 目录默认 `~/.pi/agent`，项目配置在 `<cwd>/.pi`。
 | `enableSkillCommands` | bool | `true` | 支持 |
 | `skills` | string[] | `[]` | 支持 |
 | `prompts` | string[] | `[]` | 支持 |
-| `tuiMode` | `fullscreen|inline|regular` | `fullscreen` | v0.2 默认 fullscreen（alternate screen）；`inline` 和 `regular` 走 v1 的 inline 视口。非法值报错 |
+| `tuiMode` | `fullscreen|inline|regular` | `fullscreen` | v0.2 默认 fullscreen（alternate screen）。`inline` 和 `regular` 走 v1 的 inline 视口。非法值返回错误 |
 | `theme` | string | `system` | 忽略并警告 |
 | `transport` | enum | `auto` | 忽略；只使用 HTTP |
 | `packages` | array | `[]` | 忽略并警告 |
@@ -115,17 +115,17 @@ agent 目录默认 `~/.pi/agent`，项目配置在 `<cwd>/.pi`。
 Provider 级字段：
 
 - `name`：显示名，可选。
-- `baseUrl`：API 根地址。`provider-id` 为 `openai` 时可省略，默认 `https://api.openai.com/v1`；其他 provider 必须提供。`anthropic` 条目在 v1 被忽略，不参与解析。
-- `api`：v1 只处理 `openai-completions`；provider 或 model 的 `api` 为 `anthropic-messages` 时，该条目被跳过并警告一次（不报错）。可被 model 级覆盖。
+- `baseUrl`：API 根地址。`provider-id` 为 `openai` 时可省略，默认 `https://api.openai.com/v1`。其他 provider 必须提供。picro 在 v1 忽略 `anthropic` 条目，该条目不参与解析。
+- `api`：v1 只处理 `openai-completions`。provider 或 model 的 `api` 为 `anthropic-messages` 时，picro 跳过该条目并警告一次，不返回错误。model 级设置覆盖 provider 级设置。
 - `apiKey`：字面量、`$NAME` 或 `!command`。
-- `headers`：请求头；值支持与 `apiKey` 相同的解析方式。
-- `authHeader`：`true` 时把解析后的 key 作为 `Authorization: Bearer` 发送；v1 的 OpenAI-compatible 默认使用 Bearer。
-- `models[]`：模型定义；至少要有一个模型，否则启动报配置错误。
-- `modelOverrides{}`：按模型 ID 覆盖同文件中的 `models[]` 条目；对象字段逐字段合并，其他字段替换。
+- `headers`：请求头。值支持与 `apiKey` 相同的解析方式。
+- `authHeader`：为 `true` 时，picro 把解析后的 key 作为 `Authorization: Bearer` 发送。v1 的 OpenAI-compatible 默认使用 Bearer。
+- `models[]`：模型定义。至少要有一个模型，否则启动返回配置错误。
+- `modelOverrides{}`：按模型 ID 覆盖同文件中的 `models[]` 条目。对象字段逐字段合并，其他字段替换。
 - `compat`：`supportsDeveloperRole`、`requiresNonNullAssistantContent`、
   `requiresAssistantAfterToolResult`、`requiresToolResultName`、
   `supportsUsageInStreaming`、`supportsFinishReason`、`maxTokensField`、
-  `thinkingFormat`（`openai`/`openrouter`/`deepseek`/`qwen`/`zai`；其他值警告并禁用 thinking）
+  `thinkingFormat`（`openai`/`openrouter`/`deepseek`/`qwen`/`zai`。其他值警告并禁用 thinking）
 
 Model 级字段：
 
@@ -133,9 +133,9 @@ Model 级字段：
 - `name`：显示名，默认等于 `id`。
 - `api`、`baseUrl`：覆盖 provider 级设置。
 - `reasoning`：默认 `false`。
-- `thinkingLevelMap`：各 thinking level 对应的 provider 值；`null` 表示该级别不可用。
-- `input`：默认 `["text"]`；v1 只支持文本。
-- `cost`：`input`、`output`、`cacheRead`、`cacheWrite`，单位 USD / 百万 token；缺失按 0 计。
+- `thinkingLevelMap`：各 thinking level 对应的 provider 值。`null` 表示该级别不可用。
+- `input`：默认 `["text"]`。v1 只支持文本。
+- `cost`：`input`、`output`、`cacheRead`、`cacheWrite`，单位 USD / 百万 token。缺失按 0 计。
 - `contextWindow`：默认 `128000`。
 - `maxTokens`：默认 `16384`。
 - `headers`、`compat`、`samplingParams`、`samplingParamsByThinkingLevel`。
@@ -145,16 +145,16 @@ Model 级字段：
 校验规则：
 
 - `providers` 必须是非空对象。
-- 每个被使用的 provider 必须能解析出 `baseUrl` 和 `api`。`api` 为 `anthropic-messages` 的 provider 或 model 在解析阶段整条跳过，并在 stderr 警告一次。
-- 每个 model 必须有非空 `id`，且同一 provider 内 `id` 不重复；重复时后者覆盖前者并警告。
-- 跳过 Anthropic 条目后，所有剩余 model 的 `api` 必须是 `openai-completions`；其他值报配置错误。
-- 如果没有可用模型（全部被跳过或未声明），退出码 2，并提示模型配置示例的位置。只有 `modelOverrides` 而没有 `models[]` 的文件视为没有模型：picro 没有内置模型可覆盖。
+- 每个实际使用的 provider 必须能解析出 `baseUrl` 和 `api`。picro 在解析阶段整条跳过 `api` 为 `anthropic-messages` 的 provider 或 model，并向 stderr 输出一次警告。
+- 每个 model 必须有非空 `id`，且同一 provider 内 `id` 不重复。重复时后者覆盖前者并警告。
+- 跳过 Anthropic 条目后，所有剩余 model 的 `api` 必须是 `openai-completions`。其他值返回配置错误。
+- 如果没有可用模型（全部跳过或未声明），退出码 2，并提示模型配置示例的位置。只有 `modelOverrides` 而没有 `models[]` 的文件视为没有模型，因为 picro 没有内置模型可覆盖。
 
 `apiKey` 与 `headers` 的值支持：
 
 - 字面量。
 - `$NAME`：读取环境变量。
-- `!command`：执行命令并取 stdout，trim 后使用；进程内缓存；10 秒超时。
+- `!command`：执行命令并取 stdout，trim 后使用。进程内缓存，超时 10 秒。
 
 ### 5.5 `auth.json`
 
@@ -168,7 +168,7 @@ Model 级字段：
 ```
 
 - `type: "api_key"` 支持字面量、`$ENV`、`!command`。
-- `type: "oauth"` 条目在 v1 忽略；如果选中的 provider 只有 OAuth 凭证，报配置错误。
+- `type: "oauth"` 条目在 v1 忽略。如果选中的 provider 只有 OAuth 凭证，picro 返回配置错误。
 - 凭证解析优先级：`--api-key` > `auth.json` > `models.json` 的 `apiKey` > provider 环境变量。
 - `/login <provider>` 可以提示输入 API key 并以 0600 权限写回 `auth.json`。
 
@@ -190,7 +190,7 @@ Model 级字段：
 1. `--approve` / `--no-approve`。
 2. `trust.json` 中当前目录或最近祖先的记录。
 3. `defaultProjectTrust`。
-4. `ask`：交互模式询问“Trust project resources? [y/N]”；print/JSON 模式视为 `never`。
+4. `ask`：交互模式询问“Trust project resources? [y/N]”。print/JSON 模式视为 `never`。
 
 `trust.json` 是 `{ "<canonical-path>": true | false }` 的 JSON 对象。`trust.json` 的读写必须与 pi 兼容。`AGENTS.md`、`CLAUDE.md` 不受信任控制，始终加载（除非 `-nc`）。
 
@@ -204,7 +204,7 @@ Model 级字段：
 | `PI_CODING_AGENT_SESSION_DIR` | 覆盖会话目录 |
 | `PI_OFFLINE` | 兼容参数；v1 不发起模型目录请求，因此无实际效果 |
 | `HTTP_PROXY` / `HTTPS_PROXY` | HTTP 代理 |
-| `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等 | provider 凭证 |
+| `<PROVIDER_ID>_API_KEY` | provider 凭证。provider ID 转大写，非字母数字字符替换为 `_`。例如 `openai` → `OPENAI_API_KEY` |
 | `VISUAL` / `EDITOR` | 外部编辑器（v1 可选） |
 
 向子进程设置：
@@ -219,7 +219,7 @@ Model 级字段：
 | `PI_MODEL` | 当前 model ID |
 | `PI_REASONING_LEVEL` | 当前 thinking level |
 
-`PI_*` 会话变量只注入 `bash` 工具启动的进程，不注入用户 `!` 命令；每次命令启动时重新解析。
+`PI_*` 会话变量只注入 `bash` 工具启动的进程，不注入用户 `!` 命令。每次命令启动时重新解析。
 
 ---
 

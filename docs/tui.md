@@ -65,7 +65,7 @@ picro --tui-mode regular           # regular 是 inline 的别名
 - 助手消息按 Markdown 渲染：标题、列表、代码块、行内 code、粗体、斜体、链接文本。
 - thinking 块是暗色斜体 Markdown，可以折叠。
 - 工具调用是卡片：`read`、`bash`、`edit`、`write` 有专用展示，其他工具用通用卡片。
-- `edit` 显示 diff；`write` 显示新增行预览。
+- `edit` 显示 diff。`write` 显示新增行预览。
 - 运行状态、重试倒计时、压缩状态显示在 editor 上边框。
 - 退出、panic、SIGINT 都会恢复 alternate screen、鼠标捕获、raw mode 和 bracketed paste。
 
@@ -93,7 +93,7 @@ Inline 保持 v1 行为：
 | `Ctrl+J` | 插入换行（多行输入） |
 | `Tab` | 接受补全；命令名支持大小写不敏感的模糊匹配，`@` 路径只做前缀匹配 |
 | `Esc` | 清空 editor；运行中取消当前回合 |
-| `Ctrl+C` | editor 为空时退出；有内容时清空；运行中取消 |
+| `Ctrl+C` | editor 为空时退出。有内容时清空。运行中取消 |
 | `Ctrl+D` | editor 为空时退出 |
 | `Up` / `Down` | 浏览历史输入 |
 | `Ctrl+A` / `Ctrl+E` | 跳到行首 / 行尾 |
@@ -102,7 +102,9 @@ Inline 保持 v1 行为：
 | `Backspace` / `Delete` | 删除字符 |
 | `Left` / `Right` | 移动光标 |
 
-`/` 只在行首触发命令补全。命令名既做前缀匹配也做模糊（子序列）匹配：`/sim` 可以补到 `/skill:simplified-…`；前缀匹配永远排在模糊匹配之前，匹配大小写不敏感，两类合并后最多显示 5 行。`@` 路径补全仍是前缀匹配，不做模糊匹配。
+`/` 只在行首触发命令补全。命令名同时做前缀匹配和模糊（子序列）匹配。例如 `/sim` 可以补到 `/skill:simplified-…`。
+
+匹配不区分大小写。前缀匹配始终排在模糊匹配之前。两类合并后最多显示 5 行。`@` 路径补全只做前缀匹配，不做模糊匹配。
 
 ### 面板
 
@@ -123,7 +125,7 @@ Inline 保持 v1 行为：
 | 鼠标滚轮 | 上滚 / 下滚 3 行 |
 | 鼠标左键 | 点击工具卡片、thinking 块或资源块，展开/折叠 |
 
-新输出默认跟随末尾。向上滚动后位置保持不变；滚回底部或按 `End`/`G` 恢复跟随。
+新输出默认跟随末尾。向上滚动后位置保持不变。滚回底部或按 `End`/`G` 时恢复跟随。
 
 ---
 
@@ -176,11 +178,11 @@ picro 关闭所有前景色和背景色，但保留：
 | 情况 | 行为 |
 |---|---|
 | 40x15 | header、transcript、editor、footer 各占独立行，不重叠 |
-| 宽度不足 | footer 先截断左侧，再省略右侧模型；header 和消息按宽度换行 |
+| 宽度不足 | footer 先截断左侧，再省略右侧模型。header 和消息按宽度换行 |
 | 高度不足 | footer 先降为 1 行，只保留用量/上下文/模型状态 |
 | 更矮 | editor 优先于 footer 保留；transcript 至少保留 1 行 |
 
-40x15 是 parity 快照尺寸之一；120x40 和 80x24 同样有快照覆盖。
+40x15 是 parity 快照尺寸之一。120x40 和 80x24 同样有快照覆盖。
 
 ---
 
@@ -204,7 +206,7 @@ Inline 模式仍然只排版未提交的 tail。
 - Logo、wordmark 动画和 easter egg。
 - 扩展 widget（status/widgets above、widgets below 的扩展内容）。dock 已保留位置，但只渲染 pending 和 editor。
 - 图片输入、图片粘贴、文件拖放和终端图片协议。
-- 完整的鼠标复制选择。鼠标捕获只用于滚轮和点击展开；文本选择使用终端自身的修饰键（通常是 `Shift`）。
+- 完整的鼠标复制选择。鼠标捕获只用于滚轮和点击展开。文本选择使用终端自身的修饰键（通常是 `Shift`）。
 - 全语言代码语法高亮。当前只渲染 Markdown 结构和代码块，不做高亮。
 - pending follow-up/steering 的完整队列语义。pending 区只展示排队消息，回合运行期间的输入仍然禁用。
 - pi extension、package 和 MCP 集成。

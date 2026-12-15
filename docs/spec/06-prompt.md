@@ -84,14 +84,14 @@ picro documentation:
 - picro v1 does not support pi TypeScript extensions, packages, themes, MCP, or RPC
 ```
 
-路径解析顺序：`PICRO_DOCS_DIR` 环境变量 > 可执行文件同级的 `docs/` > 编译期默认路径。文档只读；模型不得尝试修改安装目录。
+路径解析顺序：`PICRO_DOCS_DIR` 环境变量 > 可执行文件同级的 `docs/` > 编译期默认路径。文档只读。模型禁止尝试修改安装目录。
 
 ### 9.6 `project_context`
 
 发现规则（与 pi 一致）：
 
 1. `<agent-dir>` 下按 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 取第一个。
-2. 从 `cwd` 向上到根目录，每个目录取第一个匹配文件；按根→cwd 的顺序排列。
+2. 从 `cwd` 向上到根目录，每个目录取第一个匹配文件。结果按根→cwd 的顺序排列。
 3. 同一文件（按 canonical path）只注入一次。
 4. `-nc` 关闭全部。
 
@@ -123,10 +123,10 @@ settings.skills 指定路径
 
 - 目录形式：递归查找 `SKILL.md`。
 - 解析 YAML frontmatter 的 `name`、`description`、`disable-model-invocation`。
-- `name` 必须匹配 `[a-z0-9]+(-[a-z0-9]+)*`，长度 ≤ 64；`description` ≤ 1024。
+- `name` 必须匹配 `[a-z0-9]+(-[a-z0-9]+)*`，长度不超过 64 字符。`description` 不超过 1024 字符。
 - 无 `description` 的 skill 不加载，并警告。
 - 名称冲突保留第一个，并警告。
-- 不执行 skill 中的脚本；脚本由模型通过 `bash` 调用。
+- picro 不执行 skill 中的脚本。模型通过 `bash` 调用脚本。
 
 系统提示词的 `<skills>` section 使用 pi 的格式：
 
@@ -146,23 +146,23 @@ Resolve relative paths against the skill's directory (parent of SKILL.md). Use a
 
 `disable-model-invocation: true` 的 skill 不出现在 `<skills>` 中，但仍可通过 `/skill:<name>` 调用。
 
-`/skill:<name> [args]`：读取 `SKILL.md` 全文作为一条用户消息；`args` 追加在全文之后，中间空一行。`enableSkillCommands: false` 时只隐藏补全，手动输入仍有效。
+`/skill:<name> [args]`：读取 `SKILL.md` 全文作为一条用户消息。`args` 追加在全文之后，中间空一行。`enableSkillCommands: false` 时只隐藏补全，手动输入仍有效。
 
 ### 9.8 Prompt templates
 
-与 pi 1.10.0 的 prompt template 语义保持一致；唯一差异是不加载 Pi package 提供的模板。
+与 pi 1.10.0 的 prompt template 语义保持一致。唯一差异是 picro 不加载 Pi package 提供的模板。
 
 - 位置：`<agent-dir>/prompts/`、`<project>/.pi/prompts/`、`--prompt-template`、`settings.prompts`。
-- 只加载目录的直接 `.md` 子文件；显式路径可以是嵌套文件。
-- frontmatter：`description`、`argument-hint`；缺失 `description` 时使用第一行非空文本。
+- 目录形式只加载直接 `.md` 子文件。显式路径可以是嵌套文件。
+- frontmatter 字段：`description`、`argument-hint`。缺失 `description` 时使用第一行非空文本。
 - 命令名是文件名去 `.md`。
-- 替换规则与 pi 相同：`$1`、`$@`、`$ARGUMENTS`、`${1:-default}`、`${@:-default}`、`${@:N}`、`${@:N:L}`；参数按 shell-like 引号规则拆分。
+- 替换规则与 pi 相同：`$1`、`$@`、`$ARGUMENTS`、`${1:-default}`、`${@:-default}`、`${@:N}`、`${@:N:L}`。参数按 shell-like 引号规则拆分。
 - 展开结果作为普通用户消息进入 agent。
-- `/reload` 重新加载模板；新增模板立即出现在命令补全中。
+- `/reload` 重新加载模板。新增模板立即出现在命令补全中。
 
 ### 9.9 加载失败
 
-单个 skill/template 解析失败不阻止启动；向 stderr 输出一行警告，并在启动摘要中计入 “skipped”。`SYSTEM.md`/`APPEND_SYSTEM.md` 读取失败必须报错退出。
+单个 skill/template 解析失败不阻止启动。picro 向 stderr 输出一行警告，并在启动摘要中计入 “skipped”。`SYSTEM.md`/`APPEND_SYSTEM.md` 读取失败时，picro 必须返回错误并退出。
 
 ---
 

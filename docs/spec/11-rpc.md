@@ -5,34 +5,34 @@
 
 ## 18. RPC 模式
 
-RPC 模式让宿主进程（IDE、脚本、其他语言的客户端）以子进程方式驱动 picro：**stdin 收 JSONL 命令，stdout 发 JSONL 记录，stderr 放诊断**。不引入 socket、端口或鉴权。
+RPC 模式让宿主进程以子进程方式驱动 picro。宿主进程包括 IDE、脚本和其他语言的客户端。调用约定：**stdin 收 JSONL 命令，stdout 发 JSONL 记录，stderr 放诊断**。不引入 socket、端口或鉴权。
 
 ```bash
 picro --mode rpc [--provider <id> --model <id>] [--no-session] [--session-dir <path>]
 ```
 
-启动参数与交互模式一致（`--agent-dir`、`--session`、`--name`、`--tools` 等）。`--mode rpc` 不接受位置参数与 `--print`（见 4.6）。
+启动参数与交互模式一致，包括 `--agent-dir`、`--session`、`--name`、`--tools`。`--mode rpc` 不接受位置参数与 `--print`（见 4.6）。
 
 ### 18.1 传输与帧
 
-- stdout 的**每一行**必须是一个完整 JSON 对象，以 LF（`\n`）结尾，写完立即 flush；stderr 只放诊断。
-- 读取命令时只按 `\n` 分帧；行尾 `\r` 被忽略。`U+2028`、`U+2029` 属于数据，不是分隔符（它们可以出现在 JSON 字符串内）。
-- 空行被忽略，不产生响应。
-- 单行上限 16 MiB，超限的行被丢弃并返回一条 `parse` 错误响应，进程继续运行。
+- stdout 的**每一行**必须是一个完整 JSON 对象，以 LF（`\n`）结尾，写完立即 flush。stderr 只放诊断。
+- 读取命令时只按 `\n` 分帧。picro 忽略行尾的 `\r`。`U+2028`、`U+2029` 属于数据，不是分隔符，可以出现在 JSON 字符串内。
+- picro 忽略空行，不产生响应。
+- 单行上限 16 MiB。超限时 picro 丢弃该行并返回一条 `parse` 错误响应，进程继续运行。
 - 非 UTF-8 行同样返回 `parse` 错误。
-- stdin 结束（EOF）表示客户端要求退出：取消正在运行的轮次，flush stdout，退出码 0。
+- stdin 结束（EOF）表示客户端要求退出。picro 取消正在运行的轮次，flush stdout，退出码 0。
 
 ### 18.2 响应信封
 
-每条命令最多产生一条响应；agent 事件的记录不带 `id`。
+每条命令最多产生一条响应。agent 事件的记录不带 `id`。
 
 ```json
 {"id":"<回显>","type":"response","command":"<命令>","success":true,"data":{...}}
 {"id":"<回显>","type":"response","command":"<命令>","success":false,"error":"..."}
 ```
 
-- `id` 由客户端提供，原样回显；缺省时响应不含该字段。
-- `command` 是命令的 `type`；解析失败时固定为 `"parse"`。
+- 客户端提供 `id`，picro 原样回显。默认情况下响应不含该字段。
+- `command` 是命令的 `type`。解析失败时固定为 `"parse"`。
 - `success: true` 且命令无返回数据时省略 `data`。
 
 错误分三类，都用 `success: false`：
@@ -49,13 +49,13 @@ picro --mode rpc [--provider <id> --model <id>] [--no-session] [--session-dir <p
 
 | 命令 | 说明 |
 |---|---|
-| `prompt` | `{message, images?, streamingBehavior?}`。空闲时开始一轮并把响应立即发出；运行中必须带 `streamingBehavior` |
+| `prompt` | `{message, images?, streamingBehavior?}`。空闲时开始一轮并立即发出响应。运行中必须带 `streamingBehavior` |
 | `follow_up` | `{message}`。排队，等当前轮结束后自动执行 |
-| `set_follow_up_mode` | `{mode}`：`one-at-a-time`（默认）或 `all`。picro 两种模式都按顺序逐条执行，区别仅是 `get_state.followUpMode` 的回报 |
+| `set_follow_up_mode` | `{mode}`：`one-at-a-time`（默认）或 `all`。picro 两种模式都按顺序逐条执行，区别仅在 `get_state.followUpMode` 的回报值 |
 | `abort` | 取消当前轮。之后仍可继续接受 `prompt` |
 | `new_session` | 在当前工作目录新建会话 |
 
-`prompt` 的响应语义：`success: true` 只表示**已接受/入队**，随后的事件流才是执行结果；执行中的失败不产生第二条响应。
+`prompt` 的响应语义：`success: true` 只表示**已接受或已入队**。随后的事件流才是执行结果。执行中的失败不产生第二条响应。
 
 `streamingBehavior`：
 
@@ -84,11 +84,11 @@ picro --mode rpc [--provider <id> --model <id>] [--no-session] [--session-dir <p
 | `set_model` | `{provider, modelId}`；响应是本轮生效的 model 对象。未知模型返回 `success: false` 且状态不变 |
 | `cycle_model` | 在 `--models`/`enabledModels` 过滤后的列表里前进一个，环绕 |
 | `get_available_models` | `{models}`，元素与 `--list-models --mode json` 相同 |
-| `set_thinking_level` | `{level}`；返回 `{level, requested}`，被模型能力裁剪时两者不同 |
+| `set_thinking_level` | `{level}`：返回 `{level, requested}`。模型能力裁剪时两者不同 |
 | `cycle_thinking_level` | 前进一个模型实际支持的级别 |
 | `get_available_thinking_levels` | `{levels, current}` |
 
-切模型会写入会话的 `model_change` 条目，改 thinking 会写入 `thinking_level_change`；两者都同步 `PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` 的注入值。
+切换模型写入会话的 `model_change` 条目。修改 thinking 写入 `thinking_level_change`。两种操作都同步 `PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` 的注入值。
 
 #### 18.3.4 会话
 
@@ -96,7 +96,7 @@ picro --mode rpc [--provider <id> --model <id>] [--no-session] [--session-dir <p
 |---|---|
 | `switch_session` | `{sessionPath}`：绝对路径，或当前工作目录下的会话 id/路径后缀。成功后发 `session` 头记录，并按顺序重放历史 `message_start`/`message_end` |
 | `get_session_stats` | `{sessionId, sessionFile?, sessionName?, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens{...}, cost, contextUsage{tokens, contextWindow, percent}}` |
-| `set_session_name` | `{name}`；`name` 会 trim，空名报错。名字写入 `session_info` 条目 |
+| `set_session_name` | `{name}`：`name` 会 trim，空名返回错误。名字写入 `session_info` 条目 |
 
 会话切换失败（不存在、不可读、已经在用）不会破坏当前会话。
 
@@ -104,10 +104,10 @@ picro --mode rpc [--provider <id> --model <id>] [--no-session] [--session-dir <p
 
 | 命令 | 说明 |
 |---|---|
-| `compact` | `{customInstructions?}`：手动压缩。返回 `{summary, firstKeptEntryId, tokensBefore, estimatedTokensAfter, usage}`；没有可压缩内容时返回 `success: false, error: "nothing to compact"` |
+| `compact` | `{customInstructions?}`：手动压缩。返回 `{summary, firstKeptEntryId, tokensBefore, estimatedTokensAfter, usage}`。没有可压缩内容时返回 `success: false, error: "nothing to compact"` |
 | `set_auto_compaction` | `{enabled}`：每轮结束后是否按阈值自动压缩 |
 | `set_auto_retry` | `{enabled}`：是否对瞬时错误自动重试 |
-| `abort_retry` | 取消当前轮的退避等待。没有退避在进行时等价于 `abort` |
+| `abort_retry` | 取消当前轮的退避等待。当前没有退避等待时，等价于 `abort` |
 
 自动压缩在轮次结束、队列为空时检查一次，理由为 `"threshold"`，并发出同一组 `compaction_*` 事件。
 
@@ -118,10 +118,10 @@ picro --mode rpc [--provider <id> --model <id>] [--no-session] [--session-dir <p
 `{command, excludeFromContext?}` 在会话工作目录执行 shell 命令：
 
 - 与 `!command` 同一实现：不注入 `PI_*`，保留完整未截断输出。
-- 先发一条 `bash_execution_update {id, delta}`，其中 `delta` 是**完整输出**（picro 不做增量分块）。
-- 响应为 `{output, exitCode, cancelled, truncated: false}`；`exitCode` 在被取消时为 `null`。
+- 先发一条 `bash_execution_update {id, delta}`。`delta` 是**完整输出**，picro 不做增量分块。
+- 响应为 `{output, exitCode, cancelled, truncated: false}`。取消时 `exitCode` 为 `null`。
 - 未设置 `excludeFromContext` 时，输出以 `!command` 的格式写入会话，并在**下一次** `prompt` 时进入模型上下文。
-- 执行期间唯一接受的命令是 `abort_bash`；其他命令返回 `success: false`（`... cannot run while a bash command is running`）。
+- 执行期间唯一接受的命令是 `abort_bash`。其他命令返回 `success: false`（`... cannot run while a bash command is running`）。
 
 #### 18.3.7 明确不支持
 
@@ -161,15 +161,15 @@ agent_end
 agent_settled
 ```
 
-- `agent_end` 每轮一条；`agent_settled` 在该轮及其排队的 follow-up 全部结束后才发。
+- `agent_end` 每轮一条。`agent_settled` 在该轮及其排队的 follow-up 全部结束后才发。
 - `abort` 之后仍会发一条终止的助手消息（`stopReason: "aborted"`）和 `agent_settled`，`aborted` 为 `true`。
 - 自动重试沿用 `auto_retry_start`/`auto_retry_end`。
 
 ### 18.5 并发与背压
 
 - 命令串行处理：上一轮结束前，只有 18.3.1 的 `abort`/`follow_up`/`prompt`(followUp)、`get_state` 与 `abort_bash` 可用，其余命令返回 `success: false`。
-- 每条记录写完立即 flush。客户端必须持续读取 stdout：读得慢会阻塞宿主进程（picro 不做写队列重试）。
-- 单进程、单客户端；不支持多连接或重连。
+- 每条记录写完立即 flush。客户端必须持续读取 stdout。读得慢会阻塞宿主进程，picro 不做写队列重试。
+- 单进程、单客户端。picro 不支持多连接或重连。
 
 ### 18.6 关闭
 

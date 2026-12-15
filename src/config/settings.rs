@@ -49,7 +49,7 @@ impl Default for CompactionSettings {
 }
 
 /// Settings that influence model selection and the interactive UI in v1.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
@@ -72,6 +72,37 @@ pub struct Settings {
     pub quiet_startup: QuietStartup,
     /// `compaction`: automatic context compaction thresholds (spec 10.8).
     pub compaction: CompactionSettings,
+    /// `skills`: additional skill files or directories. User and project lists
+    /// are concatenated by [`merge`] (spec sections 5.2 and 9.7).
+    pub skills: Vec<String>,
+    /// `enableSkillCommands`: show `/skill:<name>` in command completion.
+    /// Manually typed skill commands work either way (spec section 9.7).
+    pub enable_skill_commands: bool,
+    /// `prompts`: additional prompt template files or directories. User and
+    /// project lists are concatenated by [`merge`] (spec sections 5.2 and 9.8).
+    pub prompts: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            default_provider: None,
+            default_model: None,
+            default_thinking_level: None,
+            model_thinking_levels: BTreeMap::new(),
+            enabled_models: Vec::new(),
+            default_tools: None,
+            session_dir: None,
+            shell_path: None,
+            shell_command_prefix: None,
+            hide_thinking_block: false,
+            quiet_startup: QuietStartup::False,
+            compaction: CompactionSettings::default(),
+            skills: Vec::new(),
+            enable_skill_commands: true,
+            prompts: Vec::new(),
+        }
+    }
 }
 
 /// Top-level keys recognized by v1.
@@ -131,6 +162,9 @@ struct RawSettings {
     hide_thinking_block: bool,
     quiet_startup: Option<Value>,
     compaction: Option<RawCompaction>,
+    skills: Option<Vec<String>>,
+    enable_skill_commands: Option<bool>,
+    prompts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -345,6 +379,9 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         hide_thinking_block: raw.hide_thinking_block,
         quiet_startup,
         compaction,
+        skills: raw.skills.unwrap_or_default(),
+        enable_skill_commands: raw.enable_skill_commands.unwrap_or(true),
+        prompts: raw.prompts.unwrap_or_default(),
     })
 }
 
@@ -522,6 +559,25 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("settings.json"));
+    }
+
+    #[test]
+    fn parses_skill_and_prompt_settings_with_command_completion_enabled_by_default() {
+        let (settings, warnings) = parse_json(json!({}));
+        assert!(settings.skills.is_empty());
+        assert!(settings.prompts.is_empty());
+        assert!(settings.enable_skill_commands);
+        assert!(warnings.is_empty());
+
+        let (settings, warnings) = parse_json(json!({
+            "skills": ["skills/extra", "/abs/skill/SKILL.md"],
+            "prompts": ["prompts/extra", "/abs/prompt.md"],
+            "enableSkillCommands": false
+        }));
+        assert_eq!(settings.skills, ["skills/extra", "/abs/skill/SKILL.md"]);
+        assert_eq!(settings.prompts, ["prompts/extra", "/abs/prompt.md"]);
+        assert!(!settings.enable_skill_commands);
+        assert!(warnings.is_empty());
     }
 
     #[test]

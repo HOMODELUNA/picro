@@ -65,8 +65,18 @@ pub struct PreparedBase {
     /// Project context files loaded for the system prompt, shown by the startup
     /// summary (spec section 11.7).
     pub context_files: Vec<PathBuf>,
+    /// Skills loaded for the system prompt and `/skill:<name>` commands.
+    pub skills: Vec<prompt::skills::Skill>,
+    /// Prompt templates loaded for `/<name>` expansion and completion.
+    pub prompt_templates: Vec<prompt::templates::PromptTemplate>,
+    /// `enableSkillCommands`: whether `/skill:<name>` commands appear in
+    /// completion. Manually typed skill commands work either way.
+    pub enable_skill_commands: bool,
     pub hide_thinking_block: bool,
     pub quiet_startup: QuietStartup,
+    /// The parsed command line, kept so `/reload` can rerun discovery with the
+    /// same flags without reopening the session.
+    pub cli: Cli,
 }
 
 /// Read stdin when it is redirected, otherwise report no piped input.
@@ -97,6 +107,14 @@ pub fn prepare(
     let messages = collect_messages(stdin.as_deref(), &cli.positionals)?;
 
     let mut base = prepare_base(cli, diagnostics)?;
+    // Prompt templates expand in print/JSON mode too, so a `/<name> args`
+    // message is the same normal user message as in the TUI (spec 9.8).
+    let messages = messages
+        .into_iter()
+        .map(|message| {
+            prompt::templates::expand(&message, &base.prompt_templates).unwrap_or(message)
+        })
+        .collect::<Vec<_>>();
     let mut user_messages = Vec::with_capacity(messages.len());
     for message in messages {
         let timestamp = session::now_ms();
@@ -146,11 +164,29 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
     let tool_selection = tools::Selection::from_cli(cli, config.settings.default_tools.as_deref());
     let tool_set = ToolSet::from_selection(&tool_selection)?;
     let declarations = tool_set.declarations();
+    let cwd = prompt::current_dir()?;
+    let skills = prompt::skills::load(
+        &config.agent_dir,
+        &cwd,
+        &cli.skill,
+        &config.settings.skills,
+        !cli.no_skills,
+        diagnostics,
+    );
+    let prompt_templates = prompt::templates::load(
+        &config.agent_dir,
+        &cwd,
+        &cli.prompt_template,
+        &config.settings.prompts,
+        !cli.no_prompt_templates,
+        diagnostics,
+    );
     let prompt_options = prompt::options_from_cli(
         cli,
         declarations.clone(),
         &config.agent_dir,
         cli.no_context_files,
+        skills.clone(),
         diagnostics,
     )?;
     let context_files = prompt_options
@@ -215,6 +251,7 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
 
     let hide_thinking_block = config.settings.hide_thinking_block;
     let quiet_startup = config.settings.quiet_startup;
+    let enable_skill_commands = config.settings.enable_skill_commands;
 
     Ok(PreparedBase {
         request,
@@ -228,8 +265,12 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         system_sections,
         session_dir,
         context_files,
+        skills,
+        prompt_templates,
+        enable_skill_commands,
         hide_thinking_block,
         quiet_startup,
+        cli: cli.clone(),
     })
 }
 
@@ -240,16 +281,23 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
 /// prompt is only prepended when the projection does not already start with a
 /// system checkpoint. This keeps exactly one leading system message after
 /// compaction and on resume.
-pub fn conversation_messages(system_prompt: &str, history: Vec<Message>) -> Vec<Message> {
-    let has_checkpoint = matches!(history.first(), Some(Message::System { .. }));
-    let mut messages = Vec::with_capacity(history.len() + usize::from(!has_checkpoint));
-    if !has_checkpoint {
+pub fn conversation_messages(system_prompt: &str, mut history: Vec<Message>) -> Vec<Message> {
+    if let Some(Message::System { content }) = history.first_mut() {
+        // A restored compaction carries a system checkpoint from the time it
+        // was created. The current prompt may have changed since then (for
+        // example after /reload or a resource edit), so replace its content
+        // instead of keeping a stale checkpoint or adding a second system
+        // message.
+        *content = system_prompt.to_string();
+        history
+    } else {
+        let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(Message::System {
             content: system_prompt.to_string(),
         });
+        messages.extend(history);
+        messages
     }
-    messages.extend(history);
-    messages
 }
 
 /// Merge piped stdin, the first positional, and the remaining positionals per
@@ -350,13 +398,13 @@ mod tests {
             Message::System { content } if content == "current prompt"
         ));
 
-        // A compaction checkpoint already carries the system prompt, so it is
-        // not prepended a second time.
+        // A compaction checkpoint is replaced with the current prompt, not
+        // duplicated.
         let compacted = conversation_messages(
             "current prompt",
             vec![
                 Message::System {
-                    content: "checkpoint".to_string(),
+                    content: "stale checkpoint".to_string(),
                 },
                 Message::User {
                     content: "summary".to_string(),
@@ -366,7 +414,7 @@ mod tests {
         assert_eq!(compacted.len(), 2);
         assert!(matches!(
             &compacted[0],
-            Message::System { content } if content == "checkpoint"
+            Message::System { content } if content == "current prompt"
         ));
 
         // An empty history starts with exactly one system message.

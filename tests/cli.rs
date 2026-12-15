@@ -45,12 +45,15 @@ fn agent_for(server: &wiremock::MockServer) -> TempDir {
 
 #[test]
 fn version_prints_binary_name_and_semver() {
+    // Read the version from the crate so a release bump cannot leave this
+    // assertion behind.
+    let expected = format!("picro {}", env!("CARGO_PKG_VERSION"));
     for flag in ["--version", "-v"] {
         picro()
             .arg(flag)
             .assert()
             .success()
-            .stdout(predicate::str::starts_with("picro 0.1.0"));
+            .stdout(predicate::str::starts_with(expected.clone()));
     }
 }
 

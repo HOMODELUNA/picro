@@ -26,6 +26,9 @@ const TOOL_FIXTURE: &str = include_str!("fixtures/sse/openai-thinking-tools.sse"
 /// How long one startup or interaction step may take.
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The header row every scenario waits for; the version comes from the crate.
+const STARTUP_MARKER: &str = concat!("picro v", env!("CARGO_PKG_VERSION"));
+
 /// Alternate screen and mouse capture escape sequences (crossterm).
 const ENTER_ALTERNATE_SCREEN: &str = "\x1b[?1049h";
 const LEAVE_ALTERNATE_SCREEN: &str = "\x1b[?1049l";
@@ -505,7 +508,7 @@ fn pty_defaults_to_fullscreen_without_the_flag() {
     let fixture = Fixture::offline();
     let mut pty = Pty::spawn_default(&fixture, 80, 24);
 
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     // No `--tui-mode` and no `tuiMode` setting: Fullscreen is the default, so
     // the alternate screen and mouse capture must be entered anyway.
     pty.wait_for_raw(ENTER_ALTERNATE_SCREEN, STEP_TIMEOUT);
@@ -523,7 +526,7 @@ fn pty_startup_and_quit_restore_alternate_screen_and_mouse() {
     let fixture = Fixture::offline();
     let mut pty = Pty::spawn(&fixture, 80, 24);
 
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.wait_for_raw(ENTER_ALTERNATE_SCREEN, STEP_TIMEOUT);
     pty.wait_for_raw(ENABLE_MOUSE_CAPTURE, STEP_TIMEOUT);
     pty.wait_for_raw(ENABLE_BRACKETED_PASTE, STEP_TIMEOUT);
@@ -561,7 +564,7 @@ fn pty_streams_text_and_starts_a_new_session() {
     let fixture = Fixture::with_text(TEXT_FIXTURE);
     let mut pty = Pty::spawn(&fixture, 80, 24);
 
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.write("hi\r");
     pty.wait_for("Hello, world", STEP_TIMEOUT);
 
@@ -580,7 +583,7 @@ fn pty_runs_a_tool_call_and_accepts_ctrl_o_and_ctrl_t() {
     let fixture = Fixture::with_tool_then_text();
     let mut pty = Pty::spawn(&fixture, 80, 24);
 
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.write("hi\r");
     // The fixture streams reasoning, text, and two tool calls, then a text
     // answer. Only rows inside the viewport are written to the terminal, so
@@ -612,7 +615,7 @@ fn pty_lists_sessions_and_starts_a_new_one() {
     let fixture = Fixture::offline();
     let mut pty = Pty::spawn(&fixture, 80, 24);
 
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.write("/resume\r");
     let listed = pty.wait_for_any(
         &["select a session by number", "no sessions in"],
@@ -636,7 +639,7 @@ fn pty_lists_sessions_and_starts_a_new_one() {
 fn pty_resize_redraws_without_losing_the_ui() {
     let fixture = Fixture::offline();
     let mut pty = Pty::spawn(&fixture, 80, 24);
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     // The cursor sits in the editor content row; its absolute row proves the
     // frame was laid out for the current terminal size.
     pty.wait_for_raw("\x1b[21;2H", STEP_TIMEOUT);
@@ -685,7 +688,7 @@ fn session_ids(agent: &Path) -> Vec<String> {
 fn pty_prints_a_resume_hint_after_a_normal_quit() {
     let fixture = Fixture::offline();
     let mut pty = Pty::spawn(&fixture, 80, 24);
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
 
     pty.write("/quit\r");
     let status = pty.wait_exit(STEP_TIMEOUT);
@@ -714,7 +717,7 @@ fn pty_prints_a_resume_hint_after_a_normal_quit() {
 fn pty_resume_hint_reopens_the_session() {
     let fixture = Fixture::with_text(TEXT_FIXTURE);
     let mut pty = Pty::spawn(&fixture, 80, 24);
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.write("hi\r");
     pty.wait_for("Hello, world", STEP_TIMEOUT);
     pty.write("/quit\r");
@@ -740,7 +743,7 @@ fn pty_resume_hint_includes_a_custom_session_dir() {
     let dir = dir.to_str().expect("utf-8 path").to_string();
 
     let mut pty = Pty::spawn_with(&fixture, 80, 24, &["--session-dir", &dir]);
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.write("/quit\r");
     let status = pty.wait_exit(STEP_TIMEOUT);
     assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
@@ -761,7 +764,7 @@ fn pty_resume_hint_includes_a_custom_session_dir() {
 fn pty_no_session_run_prints_no_hint() {
     let fixture = Fixture::offline();
     let mut pty = Pty::spawn_with(&fixture, 80, 24, &["--no-session"]);
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.write("/quit\r");
     let status = pty.wait_exit(STEP_TIMEOUT);
     assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
@@ -778,7 +781,7 @@ fn pty_no_session_run_prints_no_hint() {
 fn pty_sigint_restores_the_terminal_and_exits_130() {
     let fixture = Fixture::offline();
     let mut pty = Pty::spawn(&fixture, 80, 24);
-    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
 
     pty.interrupt();
     let status = pty.wait_exit(STEP_TIMEOUT);

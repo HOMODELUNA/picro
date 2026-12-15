@@ -7,8 +7,15 @@
 //! never rewritten. [`Transcript::commit`] returns the physical lines that have
 //! left the tail, in order, ready for `Terminal::insert_before`.
 
+use std::time::Duration;
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use serde_json::Value;
+
+use super::tool_render::ToolExecution;
+use crate::tools::ToolOutput;
 
 /// Number of physical transcript lines kept in the inline viewport (spec 11.2).
 pub const TAIL_LINES: usize = 8;
@@ -93,6 +100,10 @@ pub struct Transcript {
     streaming: Option<Line>,
     committed: usize,
     next_block: usize,
+    /// Fullscreen tool cards, oldest first. Inline keeps rendering the flat
+    /// `Tool`/`ToolResult` lines those cards replace.
+    tools: Vec<ToolExecution>,
+    next_tool: usize,
 }
 
 impl Transcript {
@@ -106,10 +117,12 @@ impl Transcript {
         block
     }
 
-    /// Append one completed logical line as its own block.
-    pub fn push(&mut self, kind: LineKind, text: impl Into<String>) {
+    /// Append one completed logical line as its own block and return its block
+    /// id. Fullscreen tool cards use the id to claim the lines they replace.
+    pub fn push(&mut self, kind: LineKind, text: impl Into<String>) -> usize {
         let block = self.allocate_block();
         self.lines.push(Line::in_block(kind, text, block));
+        block
     }
 
     /// Append one completed line per newline-separated part of `text`.
@@ -265,6 +278,64 @@ impl Transcript {
             .chain(self.lines.iter().rev())
             .find(|line| line.kind == LineKind::Thinking)
             .map(Line::block)
+    }
+
+    /// Record a tool call that has not produced a result yet.
+    ///
+    /// `call_block` is the block id of the Inline call line; Fullscreen replaces
+    /// that line with the card. The returned id is the stable card identity used
+    /// by [`super::tool_render::ToolExpandState`].
+    pub fn start_tool(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        call_block: usize,
+    ) -> usize {
+        let id = self.next_tool;
+        self.next_tool += 1;
+        let mut tool = ToolExecution::pending(id, call_id, name, arguments);
+        tool.blocks.push(call_block);
+        self.tools.push(tool);
+        id
+    }
+
+    /// Attach the result to the card for `call_id`, creating the card if the
+    /// call was never recorded (Inline appends the result lines either way).
+    pub fn finish_tool(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: &Value,
+        output: &ToolOutput,
+        duration: Duration,
+        result_blocks: impl IntoIterator<Item = usize>,
+    ) {
+        let index = match self.tools.iter().rposition(|tool| tool.call_id == call_id) {
+            Some(index) => index,
+            None => {
+                let id = self.next_tool;
+                self.next_tool += 1;
+                self.tools
+                    .push(ToolExecution::pending(id, call_id, name, arguments.clone()));
+                self.tools.len() - 1
+            }
+        };
+        let tool = &mut self.tools[index];
+        tool.finish(output, duration);
+        tool.blocks.extend(result_blocks);
+    }
+
+    /// Recorded tool cards, oldest first.
+    pub fn tools(&self) -> &[ToolExecution] {
+        &self.tools
+    }
+
+    /// The newest tool card, pending or finished.
+    ///
+    /// Fullscreen `Ctrl+O` toggles this card's expansion state.
+    pub fn last_tool(&self) -> Option<&ToolExecution> {
+        self.tools.last()
     }
 
     /// Every physical (wrapped) line, oldest first.
@@ -617,5 +688,81 @@ mod tests {
         assert_eq!(wrap_text("abc", 10), vec!["abc"]);
         assert_eq!(wrap_text("", 10), vec![""]);
         assert_eq!(wrap_text("a\tb", 2), vec!["a ", "  ", " b"]);
+    }
+
+    #[test]
+    fn tool_calls_are_recorded_in_order_and_own_their_inline_lines() {
+        assert_eq!(Transcript::new().last_tool(), None);
+
+        let mut transcript = Transcript::new();
+        let first = transcript.push(LineKind::Tool, r#"read({"path":"a.txt"})"#);
+        let first_id = transcript.start_tool(
+            "call-1",
+            "read",
+            serde_json::json!({ "path": "a.txt" }),
+            first,
+        );
+        let result = transcript.push(LineKind::ToolResult, "  one");
+        transcript.finish_tool(
+            "call-1",
+            "read",
+            &serde_json::json!({ "path": "a.txt" }),
+            &ToolOutput::success("one"),
+            Duration::from_millis(4),
+            [result],
+        );
+
+        let second = transcript.push(LineKind::Tool, r#"bash({"command":"true"})"#);
+        let second_id = transcript.start_tool(
+            "call-2",
+            "bash",
+            serde_json::json!({ "command": "true" }),
+            second,
+        );
+
+        let tools = transcript.tools();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].id, first_id);
+        assert_eq!(tools[0].blocks, vec![first, result]);
+        assert_eq!(
+            tools[0].state,
+            super::super::tool_render::ToolState::Success
+        );
+        assert_eq!(tools[1].id, second_id);
+        assert_eq!(tools[1].name, "bash");
+        assert_eq!(tools[1].blocks, vec![second]);
+        assert_eq!(transcript.last_tool().map(|tool| tool.id), Some(second_id));
+
+        // A later result keeps the stable card id instead of creating a copy.
+        transcript.finish_tool(
+            "call-2",
+            "bash",
+            &serde_json::json!({ "command": "true" }),
+            &ToolOutput::error("Command exited with code 1"),
+            Duration::from_millis(9),
+            std::iter::empty(),
+        );
+        let tools = transcript.tools();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[1].id, second_id);
+        assert_eq!(tools[1].state, super::super::tool_render::ToolState::Error);
+    }
+
+    #[test]
+    fn a_result_without_a_recorded_call_still_gets_a_card() {
+        let mut transcript = Transcript::new();
+        let block = transcript.push(LineKind::ToolResult, "  short");
+        transcript.finish_tool(
+            "call-9",
+            "read",
+            &serde_json::json!({ "path": "a.txt" }),
+            &ToolOutput::success("short"),
+            Duration::from_millis(1),
+            [block],
+        );
+        let tool = transcript.last_tool().expect("a card");
+        assert_eq!(tool.name, "read");
+        assert_eq!(tool.blocks, vec![block]);
+        assert_eq!(tool.result, "short");
     }
 }

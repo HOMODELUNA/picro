@@ -27,6 +27,7 @@ pub mod shell;
 pub mod startup;
 pub mod status;
 pub mod terminal;
+pub mod tool_render;
 pub mod tools;
 pub mod transcript;
 pub mod viewport;
@@ -99,6 +100,9 @@ pub struct UiState {
     /// renderer only reads it, so the state survives streaming updates and
     /// resizes because it is keyed by transcript block id.
     pub thinking: RefCell<blocks::ThinkingState>,
+    /// Fullscreen per-card tool expansion state, keyed by tool card id.
+    /// `Ctrl+O` toggles it so tool height changes never move a scrolled view.
+    pub tools_expanded: RefCell<tool_render::ToolExpandState>,
     /// Shared with the observer: retry callbacks update the editor border.
     pub activity: Rc<Cell<activity::Activity>>,
     /// Spinner frame, advanced by [`UiState::tick`].
@@ -120,6 +124,7 @@ impl UiState {
             footer: FooterState::default(),
             header: HeaderState::default(),
             thinking: RefCell::new(blocks::ThinkingState::new()),
+            tools_expanded: RefCell::new(tool_render::ToolExpandState::new()),
             activity: Rc::new(Cell::new(activity::Activity::Idle)),
             spinner_frame: 0,
         }
@@ -230,8 +235,20 @@ impl UiState {
         );
     }
 
-    /// `Ctrl+O`: append the full most-recent tool result as a new block.
+    /// `Ctrl+O`: expand the most-recent tool output.
+    ///
+    /// Inline keeps the v1 behavior of appending the complete result as a new
+    /// block. Fullscreen toggles the newest tool card instead, so a second press
+    /// collapses it again and the scroll position stays where the user left it.
     pub fn expand_last_tool(&self) {
+        if self.mode.is_fullscreen() {
+            let id = self.transcript.borrow().last_tool().map(|tool| tool.id);
+            if let Some(id) = id {
+                self.tools_expanded.borrow_mut().toggle(id);
+            }
+            return;
+        }
+
         let tools = self.tools.borrow();
         let Some(display) = tools.as_ref() else {
             self.push(LineKind::Info, "no tool output to expand");
@@ -1211,12 +1228,12 @@ impl Observer for UiObserver {
     }
 
     fn tool_start(&self, call: &ToolCall) {
-        self.transcript
-            .borrow_mut()
-            .push(LineKind::Tool, tools::call_line(call));
+        let mut transcript = self.transcript.borrow_mut();
+        let block = transcript.push(LineKind::Tool, tools::call_line(call));
+        transcript.start_tool(&call.id, &call.name, call.arguments.clone(), block);
     }
 
-    fn tool_end(&self, call: &ToolCall, output: &crate::tools::ToolOutput, _duration: Duration) {
+    fn tool_end(&self, call: &ToolCall, output: &crate::tools::ToolOutput, duration: Duration) {
         let display = ToolDisplay::new(call, output);
         let kind = if display.is_error {
             LineKind::ToolError
@@ -1226,16 +1243,25 @@ impl Observer for UiObserver {
         let (preview, hidden) = display.preview();
 
         let mut transcript = self.transcript.borrow_mut();
+        let mut blocks = Vec::new();
         if preview.is_empty() {
-            transcript.push(kind, "  (no output)");
+            blocks.push(transcript.push(kind, "  (no output)"));
         } else {
             for line in preview {
-                transcript.push(kind, format!("  {line}"));
+                blocks.push(transcript.push(kind, format!("  {line}")));
             }
         }
         if hidden > 0 {
-            transcript.push(kind, format!("  {}", tools::truncation_hint(hidden)));
+            blocks.push(transcript.push(kind, format!("  {}", tools::truncation_hint(hidden))));
         }
+        transcript.finish_tool(
+            &call.id,
+            &call.name,
+            &call.arguments,
+            output,
+            duration,
+            blocks,
+        );
         drop(transcript);
 
         *self.tools.borrow_mut() = Some(display);

@@ -6,6 +6,8 @@
 //! same code renders into a real crossterm backend and into `TestBackend`
 //! snapshots.
 
+use std::collections::BTreeMap;
+
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -21,6 +23,7 @@ use super::editor::{Editor, MAX_EDITOR_LINES};
 use super::footer;
 use super::markdown::{self, StyledLine, StyledSpan};
 use super::status::Status;
+use super::tool_render;
 use super::transcript::{Line as TranscriptLine, LineKind, TAIL_LINES, Transcript};
 use super::viewport::Scrollbar;
 
@@ -296,17 +299,53 @@ fn text_width(text: &str) -> u16 {
 ///
 /// User messages become padded background blocks (no `> ` marker), assistant
 /// blocks go through [`markdown::render`], thinking blocks are gray italic
-/// Markdown with their per-block collapse state, and status blocks use their
-/// dedicated marker and color. The result is one physical-line list, so the
-/// streaming block is re-rendered in place every frame while the scroll model
-/// keeps the user's position unless the view follows the end.
+/// Markdown with their per-block collapse state, status blocks use their
+/// dedicated marker and color, and tool calls become their own cards. The
+/// result is one physical-line list, so the streaming block is re-rendered in
+/// place every frame while the scroll model keeps the user's position unless
+/// the view follows the end.
 pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
     let width = width.max(1);
     let mut lines = ui.header.render(width);
-    let blocks = ui.transcript.borrow().blocks();
+    let transcript = ui.transcript.borrow();
+    let blocks = transcript.blocks();
+    let tools = transcript.tools();
+
+    // Tool cards claim the block ids of their Inline call/result lines. The
+    // card is drawn once, at the first claimed block, and the remaining lines
+    // are skipped so a call is never rendered twice.
+    let mut owners: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut anchors: BTreeMap<usize, usize> = BTreeMap::new();
+    for (index, tool) in tools.iter().enumerate() {
+        for block in &tool.blocks {
+            owners.insert(*block, index);
+        }
+        if let Some(first) = tool.blocks.iter().min() {
+            anchors.insert(*first, index);
+        }
+    }
+
+    let expanded = ui.tools_expanded.borrow();
     let mut previous: Option<LineKind> = None;
 
     for block in blocks {
+        if let Some(&index) = owners.get(&block.id) {
+            previous = Some(block.kind);
+            if anchors.get(&block.id) != Some(&index) {
+                continue;
+            }
+            separate_block(&mut lines);
+            lines.extend(tool_render::render(
+                &tools[index],
+                width,
+                expanded.is_expanded(tools[index].id),
+            ));
+            // Cards are separated from the next block by one blank row; the
+            // trailing trim at the end removes it after the last card.
+            lines.push(StyledLine::blank());
+            continue;
+        }
+
         // One blank row between messages, and one row around status and tool
         // blocks. `separate_block` never doubles an existing blank row, so
         // consecutive tool lines do not grow an empty row each.
@@ -342,6 +381,8 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
         }
     }
 
+    drop(expanded);
+    drop(transcript);
     while lines.last().is_some_and(StyledLine::is_blank) {
         lines.pop();
     }

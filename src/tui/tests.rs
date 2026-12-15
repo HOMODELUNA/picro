@@ -1016,10 +1016,18 @@ enum FullscreenScenario {
     Thinking,
     ThinkingCollapsed,
     Status,
+    ToolReadPending,
+    ToolRead,
+    ToolReadExpanded,
+    ToolReadError,
+    ToolBash,
+    ToolBashTruncated,
+    ToolBashError,
+    ToolSequence,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 17] = [
         Self::Startup,
         Self::Transcript,
         Self::Scrolled,
@@ -1029,6 +1037,14 @@ impl FullscreenScenario {
         Self::Thinking,
         Self::ThinkingCollapsed,
         Self::Status,
+        Self::ToolReadPending,
+        Self::ToolRead,
+        Self::ToolReadExpanded,
+        Self::ToolReadError,
+        Self::ToolBash,
+        Self::ToolBashTruncated,
+        Self::ToolBashError,
+        Self::ToolSequence,
     ];
 
     fn name(self) -> &'static str {
@@ -1042,6 +1058,14 @@ impl FullscreenScenario {
             Self::Thinking => "thinking",
             Self::ThinkingCollapsed => "thinking-collapsed",
             Self::Status => "status",
+            Self::ToolReadPending => "tool-read-pending",
+            Self::ToolRead => "tool-read",
+            Self::ToolReadExpanded => "tool-read-expanded",
+            Self::ToolReadError => "tool-read-error",
+            Self::ToolBash => "tool-bash",
+            Self::ToolBashTruncated => "tool-bash-truncated",
+            Self::ToolBashError => "tool-bash-error",
+            Self::ToolSequence => "tool-sequence",
         }
     }
 
@@ -1130,9 +1154,130 @@ impl FullscreenScenario {
                 );
                 ui.push(LineKind::Info, "context 12%");
             }
+            Self::ToolReadPending => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("read the transcript source");
+                let call = read_call("src/tui/transcript.rs", Some(1), Some(40));
+                observer_for(&ui).tool_start(&call);
+            }
+            Self::ToolRead | Self::ToolReadExpanded | Self::ToolSequence => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("read the transcript source");
+                let call = read_call("src/tui/transcript.rs", Some(1), Some(40));
+                finish_tool(&ui, &call, &read_content(), false, 12);
+                if self == Self::ToolReadExpanded {
+                    ui.expand_last_tool();
+                }
+                if self == Self::ToolSequence {
+                    ui.transcript.borrow_mut().push_user("now run the tests");
+                    let call = bash_call("cargo test tui");
+                    finish_tool(&ui, &call, &bash_content(), false, 1_500);
+                }
+            }
+            Self::ToolReadError => {
+                ui.transcript.borrow_mut().push_user("read a missing file");
+                let call = read_call("src/tui/missing.rs", None, None);
+                finish_tool(
+                    &ui,
+                    &call,
+                    "File not found: /work/src/tui/missing.rs",
+                    true,
+                    3,
+                );
+            }
+            Self::ToolBash => {
+                ui.transcript.borrow_mut().push_user("run the tui tests");
+                let call = bash_call("cargo test tui");
+                finish_tool(
+                    &ui,
+                    &call,
+                    "running 164 tests\ntest result: ok",
+                    false,
+                    1_500,
+                );
+            }
+            Self::ToolBashTruncated => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("run the full test suite");
+                let call = bash_call("cargo test --all-targets");
+                finish_tool(&ui, &call, &bash_content(), false, 2_400);
+            }
+            Self::ToolBashError => {
+                ui.transcript.borrow_mut().push_user("run the failing test");
+                let call = bash_call("cargo test broken");
+                finish_tool(
+                    &ui,
+                    &call,
+                    "test broken ... FAILED\nCommand exited with code 101",
+                    true,
+                    9,
+                );
+            }
         }
         ui
     }
+}
+
+/// Deterministic `read` call used by the tool card scenarios.
+fn read_call(path: &str, offset: Option<u64>, limit: Option<u64>) -> ToolCall {
+    let mut arguments = serde_json::Map::new();
+    arguments.insert(
+        "path".to_string(),
+        serde_json::Value::String(path.to_string()),
+    );
+    if let Some(offset) = offset {
+        arguments.insert("offset".to_string(), offset.into());
+    }
+    if let Some(limit) = limit {
+        arguments.insert("limit".to_string(), limit.into());
+    }
+    ToolCall {
+        id: format!("call-{path}"),
+        name: "read".to_string(),
+        arguments: serde_json::Value::Object(arguments),
+    }
+}
+
+fn bash_call(command: &str) -> ToolCall {
+    ToolCall {
+        id: format!("call-{command}"),
+        name: "bash".to_string(),
+        arguments: serde_json::json!({ "command": command }),
+    }
+}
+
+/// Twenty-eight content lines so a collapsed card hides more than ten.
+fn read_content() -> String {
+    (1..=28)
+        .map(|line| format!("    {line:>2} | pub fn step_{line}() {{}}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Twenty-five output lines plus the tool's full-output notice.
+fn bash_content() -> String {
+    let mut content = (1..=25)
+        .map(|line| format!("test case_{line} ... ok"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    content.push_str("\n[Showing lines 6-25 of 100. Full output: /tmp/picro-bash-1.log]");
+    content
+}
+
+/// Drive one tool call through the observer so the transcript, the Inline
+/// lines, and the Fullscreen card all come from the production path.
+fn finish_tool(ui: &UiState, call: &ToolCall, content: &str, is_error: bool, millis: u64) {
+    let observer = observer_for(ui);
+    observer.tool_start(call);
+    let output = if is_error {
+        crate::tools::ToolOutput::error(content)
+    } else {
+        crate::tools::ToolOutput::success(content)
+    };
+    observer.tool_end(call, &output, std::time::Duration::from_millis(millis));
 }
 
 /// Transcript rows left above the dock for a scenario.
@@ -1951,6 +2096,203 @@ fn fullscreen_tool_lines_have_no_duplicate_blank_rows() {
     assert_eq!(texts[call - 1], "");
     assert_eq!(texts[call + 1], "  first line");
     assert_eq!(texts[call + 2], "  second line");
+}
+
+#[test]
+fn fullscreen_tool_cards_render_each_call_once_in_order() {
+    let ui = FullscreenScenario::ToolSequence.state();
+    let texts = render::fullscreen_lines(&ui, 80)
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>();
+
+    let read = texts
+        .iter()
+        .position(|row| row.starts_with("✓ read src/tui/transcript.rs"))
+        .expect("read card header");
+    let bash = texts
+        .iter()
+        .position(|row| row.starts_with("✓ bash $ cargo test tui"))
+        .expect("bash card header");
+    assert!(read < bash, "cards keep the call order");
+
+    // The Inline call lines are replaced by the cards, so neither the raw
+    // `name(json)` line nor a duplicate result body is rendered.
+    assert!(!texts.iter().any(|row| row.contains(r#"read({"path""#)));
+    assert!(!texts.iter().any(|row| row.contains(r#"bash({"command""#)));
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|row| row.contains("pub fn step_1()"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|row| row.contains("test case_1 ... ok"))
+            .count(),
+        1
+    );
+    // Each card reports its own hidden-line count.
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|row| row.contains("(18 more lines, Ctrl+O to expand)"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|row| row.contains("(15 more lines, Ctrl+O to expand)"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn fullscreen_pending_and_error_cards_are_distinct() {
+    let pending = FullscreenScenario::ToolReadPending.state();
+    let pending_lines = render::fullscreen_lines(&pending, 80);
+    let header = pending_lines
+        .iter()
+        .find(|line| line.text().starts_with("… read src/tui/transcript.rs"))
+        .expect("pending card header");
+    assert!(header.text().ends_with("pending"), "{:?}", header.text());
+    assert_eq!(header.background, Some(Color::Yellow));
+    // A pending card has no result body yet: only its header names the call.
+    assert_eq!(
+        pending_lines
+            .iter()
+            .filter(|line| line.text().contains("pending"))
+            .count(),
+        1
+    );
+    assert_eq!(pending.transcript.borrow().tools()[0].result, "");
+
+    let error = FullscreenScenario::ToolReadError.state();
+    let error_lines = render::fullscreen_lines(&error, 80);
+    let header = error_lines
+        .iter()
+        .find(|line| line.text().starts_with("✗ read src/tui/missing.rs"))
+        .expect("error card header");
+    assert_eq!(header.background, Some(Color::Red));
+    let body = error_lines
+        .iter()
+        .find(|line| line.text().contains("File not found"))
+        .expect("error body");
+    assert!(
+        body.spans
+            .iter()
+            .all(|span| span.style.fg == Some(Color::Red)),
+        "a failed tool result stays red"
+    );
+}
+
+#[test]
+fn fullscreen_ctrl_o_toggles_the_latest_tool_card() {
+    let mut ui = FullscreenScenario::ToolRead.state();
+    let collapsed = fullscreen_text(&ui, 80);
+    assert!(collapsed.contains("... (18 more lines, Ctrl+O to expand)"));
+    assert!(!collapsed.contains("step_28"));
+
+    // Scroll away from the end before expanding: the card grows below the
+    // viewport, so the absolute top must not move.
+    let rows = fullscreen_transcript_rows(&ui, 80, 24) as usize;
+    let content = render::fullscreen_lines(&ui, 80).len();
+    ui.scroll.set_layout(content, rows);
+    ui.scroll.scroll_up(5);
+    let top = ui.scroll.top();
+    assert!(!ui.scroll.follow_end());
+
+    ui.expand_last_tool();
+    assert!(ui.tools_expanded.borrow().is_expanded(0));
+    let (_, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), top);
+    assert!(!ui.scroll.follow_end());
+    let expanded = fullscreen_text(&ui, 80);
+    assert!(expanded.contains("step_28"));
+    assert!(!expanded.contains("more lines, Ctrl+O to expand"));
+
+    // A second press collapses the same card again without jumping the view.
+    let content = render::fullscreen_lines(&ui, 80).len();
+    ui.scroll.set_layout(content, rows);
+    let top = ui.scroll.top();
+    ui.expand_last_tool();
+    assert!(!ui.tools_expanded.borrow().is_expanded(0));
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), top);
+    let collapsed = fullscreen_text(&ui, 80);
+    assert!(collapsed.contains("... (18 more lines, Ctrl+O to expand)"));
+    assert!(!collapsed.contains("step_28"));
+}
+
+#[test]
+fn tool_card_expansion_keeps_following_the_end() {
+    let mut ui = FullscreenScenario::ToolRead.state();
+    let rows = fullscreen_transcript_rows(&ui, 80, 24) as usize;
+    let content = render::fullscreen_lines(&ui, 80).len();
+    ui.scroll.set_layout(content, rows);
+    assert!(ui.scroll.follow_end());
+
+    ui.expand_last_tool();
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(ui.scroll.follow_end());
+    assert_eq!(ui.scroll.offset_from_bottom(), 0);
+    // The newest rows of the expanded card are visible at the end.
+    assert!(text.contains("step_28"), "{text}");
+}
+
+#[test]
+fn fullscreen_tool_cards_fit_every_parity_size() {
+    for scenario in [
+        FullscreenScenario::ToolReadPending,
+        FullscreenScenario::ToolRead,
+        FullscreenScenario::ToolReadExpanded,
+        FullscreenScenario::ToolReadError,
+        FullscreenScenario::ToolBash,
+        FullscreenScenario::ToolBashTruncated,
+        FullscreenScenario::ToolBashError,
+        FullscreenScenario::ToolSequence,
+    ] {
+        for (size, width, height) in GOLDEN_SIZES {
+            let mut ui = scenario.state();
+            for line in render::fullscreen_lines(&ui, width as usize) {
+                assert!(
+                    line.width() <= width as usize,
+                    "{size} {}: {:?}",
+                    scenario.name(),
+                    line.text()
+                );
+            }
+            let (text, _) = fullscreen_snapshot(&mut ui, width, height);
+            for row in rows(&text) {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(row) <= width as usize,
+                    "{size} {}: {row:?}",
+                    scenario.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fullscreen_tool_card_headers_show_the_elapsed_time() {
+    let ui = FullscreenScenario::ToolRead.state();
+    let header = render::fullscreen_lines(&ui, 80)
+        .into_iter()
+        .find(|line| line.text().starts_with("✓ read"))
+        .expect("read header");
+    assert!(header.text().ends_with("12ms"), "{:?}", header.text());
+
+    let bash = FullscreenScenario::ToolBash.state();
+    let header = render::fullscreen_lines(&bash, 80)
+        .into_iter()
+        .find(|line| line.text().starts_with("✓ bash"))
+        .expect("bash header");
+    assert!(header.text().ends_with("1.5s"), "{:?}", header.text());
 }
 
 #[test]

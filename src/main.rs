@@ -7,7 +7,7 @@ use picro::config::{self, Diagnostics};
 use picro::error::AppError;
 use picro::exit;
 use picro::model::resolve;
-use picro::modes::{list_models, print};
+use picro::modes::{json, list_models, print};
 
 fn main() {
     let code = run();
@@ -63,7 +63,7 @@ fn execute(cli: &Cli, mode: RunMode) -> Result<i32, AppError> {
         RunMode::ListModels => run_list_models(cli, &mut diagnostics).map(|()| exit::OK),
         RunMode::Interactive => Err(AppError::runtime("interactive mode is not implemented yet")),
         RunMode::Print => run_print(cli, &mut diagnostics),
-        RunMode::Json => Err(AppError::runtime("json mode is not implemented yet")),
+        RunMode::Json => run_json(cli, &mut diagnostics),
     };
     // Diagnostics always go to stderr so JSON-mode stdout stays clean.
     diagnostics.emit();
@@ -73,6 +73,11 @@ fn execute(cli: &Cli, mode: RunMode) -> Result<i32, AppError> {
 fn run_print(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
     let mut stdout = io::stdout().lock();
     print::run_blocking(cli, diagnostics, &mut stdout)
+}
+
+fn run_json(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
+    let mut stdout = io::stdout().lock();
+    json::run_blocking(cli, diagnostics, &mut stdout)
 }
 
 fn run_list_models(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<(), AppError> {

@@ -9,13 +9,15 @@
 //! assistant messages themselves, matching pi.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use futures::future::join_all;
 
 use crate::error::AppError;
 use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall, Usage};
-use crate::session::{AssistantRecord, Session};
-use crate::tools::{ToolContext, ToolSet};
+use crate::session::{self, AssistantRecord, Session};
+use crate::tools::{ToolContext, ToolOutput, ToolSet};
 
 /// Maximum number of tool rounds before the loop reports a stuck provider.
 ///
@@ -43,6 +45,43 @@ pub struct AssistantResult {
     pub response_model: Option<String>,
     /// Provider-reported failure, kept on the message per spec section 13.1.
     pub error_message: Option<String>,
+    /// Wall-clock time the assistant message started, used by JSON mode so
+    /// `message_start` and `message_end` carry the same value.
+    pub timestamp: i64,
+}
+
+/// Progress callbacks for a mode that renders a turn while it runs.
+///
+/// The agent loop reports provider-neutral progress only; event names and JSON
+/// shapes stay in the mode (`modes::json` translates them). Print mode passes no
+/// observer, so its behavior is unchanged.
+pub trait Observer {
+    /// A provider round begins; `round` is zero-based.
+    fn turn_start(&self, _round: usize) {}
+    /// The round's assistant message begins at `timestamp`.
+    fn message_start(&self, _timestamp: i64) {}
+    /// One non-terminal provider stream event, as it is consumed.
+    fn stream_event(&self, _event: &StreamEvent) {}
+    /// The round's assistant message is final; `result.usage` is this round's
+    /// usage, not the turn total.
+    fn message_end(&self, _result: &AssistantResult) {}
+    /// A tool call starts executing.
+    fn tool_start(&self, _call: &ToolCall) {}
+    /// A tool call finished, in completion order.
+    fn tool_end(&self, _call: &ToolCall, _output: &ToolOutput, _duration: Duration) {}
+    /// The round ends with its tool results in original call order.
+    fn turn_end(&self, _tool_results: &[ToolReport]) {}
+}
+
+/// One executed tool call, reported at the end of its round.
+#[derive(Debug, Clone)]
+pub struct ToolReport {
+    pub call: ToolCall,
+    pub output: ToolOutput,
+    /// Time spent in `execute_one`.
+    pub duration: Duration,
+    /// When the call finished, used for the JSON tool-result timestamp.
+    pub timestamp: i64,
 }
 
 impl AssistantResult {
@@ -69,7 +108,26 @@ pub async fn run_turn(
     provider: &dyn Provider,
     request: &ChatRequest,
 ) -> Result<AssistantResult, AppError> {
+    run_turn_with_observer(provider, request, None).await
+}
+
+/// Consume one provider stream while reporting progress to `observer`.
+///
+/// The observer sees `message_start` once the provider stream is open, every
+/// content-block stream event as it is consumed, and the authoritative
+/// `message_end` once. Terminal `Done`/`Error` events are not relayed as raw
+/// stream events: pi turns them into `message_end`, not `message_update`.
+async fn run_turn_with_observer(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+    observer: Option<&dyn Observer>,
+) -> Result<AssistantResult, AppError> {
     let mut stream = provider.stream(request).await?;
+
+    let timestamp = session::now_ms();
+    if let Some(observer) = observer {
+        observer.message_start(timestamp);
+    }
 
     let mut text_blocks: BTreeMap<usize, String> = BTreeMap::new();
     let mut thinking_blocks: BTreeMap<usize, String> = BTreeMap::new();
@@ -81,6 +139,11 @@ pub async fn run_turn(
     let mut finished = false;
 
     while let Some(event) = stream.next().await {
+        if !event.is_terminal() {
+            if let Some(observer) = observer {
+                observer.stream_event(&event);
+            }
+        }
         match event {
             StreamEvent::Start => {}
             StreamEvent::TextDelta { index, delta } => {
@@ -143,7 +206,7 @@ pub async fn run_turn(
         error_message = Some("provider reported an error".to_string());
     }
 
-    Ok(AssistantResult {
+    let result = AssistantResult {
         text,
         thinking,
         tool_calls,
@@ -151,7 +214,14 @@ pub async fn run_turn(
         stop_reason,
         response_model,
         error_message,
-    })
+        timestamp,
+    };
+
+    if let Some(observer) = observer {
+        observer.message_end(&result);
+    }
+
+    Ok(result)
 }
 
 /// Run one agent turn, executing tool calls until the provider stops asking.
@@ -173,17 +243,36 @@ pub async fn run(
     request: &ChatRequest,
     tools: &ToolSet,
     context: &ToolContext,
+    session: Option<&mut Session>,
+) -> Result<AssistantResult, AppError> {
+    run_with_observer(provider, request, tools, context, session, None).await
+}
+
+/// Run one agent turn while reporting progress to an optional observer.
+///
+/// `run` is this function without an observer; modes that render events pass
+/// one to see provider deltas and tool execution as they happen.
+pub async fn run_with_observer(
+    provider: &dyn Provider,
+    request: &ChatRequest,
+    tools: &ToolSet,
+    context: &ToolContext,
     mut session: Option<&mut Session>,
+    observer: Option<&dyn Observer>,
 ) -> Result<AssistantResult, AppError> {
     let mut messages = request.messages.clone();
     let mut usage = Usage::default();
 
     for round in 0..=MAX_TOOL_ROUNDS {
+        if let Some(observer) = observer {
+            observer.turn_start(round);
+        }
+
         let round_request = ChatRequest {
             messages: messages.clone(),
             ..request.clone()
         };
-        let mut result = run_turn(provider, &round_request).await?;
+        let mut result = run_turn_with_observer(provider, &round_request, observer).await?;
         let turn_usage = result.usage;
         usage = add_usage(usage, turn_usage);
         result.usage = usage;
@@ -193,6 +282,9 @@ pub async fn run(
         }
 
         if result.is_error() || result.stop_reason != Some(StopReason::ToolUse) {
+            if let Some(observer) = observer {
+                observer.turn_end(&[]);
+            }
             return Ok(result);
         }
 
@@ -213,26 +305,60 @@ pub async fn run(
             tool_calls: result.tool_calls.clone(),
         });
 
-        let outputs = tools.execute(context, &result.tool_calls).await;
-        for (call, output) in result.tool_calls.iter().zip(outputs) {
+        let reports = execute_tools(tools, context, &result.tool_calls, observer).await;
+        for report in &reports {
             if let Some(session) = session.as_deref_mut() {
                 session.append_tool_result(
-                    call,
-                    &output.content,
-                    output.is_error,
-                    output.details.clone(),
+                    &report.call,
+                    &report.output.content,
+                    report.output.is_error,
+                    report.output.details.clone(),
                 )?;
             }
             messages.push(Message::ToolResult {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: output.content,
-                is_error: output.is_error,
+                tool_call_id: report.call.id.clone(),
+                name: report.call.name.clone(),
+                content: report.output.content.clone(),
+                is_error: report.output.is_error,
             });
+        }
+
+        if let Some(observer) = observer {
+            observer.turn_end(&reports);
         }
     }
 
     unreachable!("the loop returns on or before the last permitted round")
+}
+
+/// Execute calls in parallel, reporting each start and end as it happens.
+///
+/// Every future reports its own lifecycle, so parallel calls may interleave
+/// starts and ends; `join_all` keeps the returned reports in call order.
+async fn execute_tools(
+    tools: &ToolSet,
+    context: &ToolContext,
+    calls: &[ToolCall],
+    observer: Option<&dyn Observer>,
+) -> Vec<ToolReport> {
+    join_all(calls.iter().map(|call| async move {
+        if let Some(observer) = observer {
+            observer.tool_start(call);
+        }
+        let started = Instant::now();
+        let output = tools.execute_one(context, call).await;
+        let duration = started.elapsed();
+        if let Some(observer) = observer {
+            observer.tool_end(call, &output, duration);
+        }
+        ToolReport {
+            call: call.clone(),
+            output,
+            duration,
+            timestamp: session::now_ms(),
+        }
+    }))
+    .await
 }
 
 /// Write the complete assistant message.

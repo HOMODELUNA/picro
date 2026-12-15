@@ -186,14 +186,16 @@ fn rejects_conflicting_session_flags() {
 }
 
 #[test]
-fn reports_not_implemented_json_mode_with_a_runtime_error() {
+fn json_mode_is_wired_and_reports_config_errors_without_a_not_implemented_message() {
+    let agent = tempfile::tempdir().expect("temp dir");
     picro()
         .args(["--mode", "json", "hi"])
+        .env("PI_CODING_AGENT_DIR", agent.path())
         .assert()
-        .code(1)
-        .stderr(predicate::str::contains(
-            "picro: runtime: json mode is not implemented yet",
-        ));
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("picro: config:"))
+        .stderr(predicate::str::contains("not implemented").not());
 }
 
 #[test]

@@ -26,7 +26,6 @@ pub mod mouse;
 pub mod pending;
 pub mod render;
 pub mod replay;
-pub mod shell;
 pub mod startup;
 pub mod status;
 pub mod terminal;
@@ -59,6 +58,7 @@ use crate::model::Model;
 use crate::modes::setup::PreparedBase;
 use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall};
 use crate::session::{self, Session, SessionSummary};
+use crate::shell;
 use crate::tools::{ToolContext, ToolSet};
 
 use commands::{Command, Input};

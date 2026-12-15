@@ -19,6 +19,7 @@
 | [07-sessions.md](07-sessions.md) | 会话 v3 JSONL、压缩、usage | 10 |
 | [08-tui.md](08-tui.md) | 交互模式、ratatui inline 布局、按键、slash 命令 | 11 |
 | [09-protocol.md](09-protocol.md) | JSON 模式事件、错误分类、退出码 | 12、13 |
+| [11-rpc.md](11-rpc.md) | RPC 模式：JSONL 帧、命令、事件、关闭语义 | 18 |
 | [10-architecture.md](10-architecture.md) | 模块结构、依赖、并发、测试 | 14、15 |
 | 本文件 | 决策、目标、兼容性契约、里程碑、风险、与 pi 的差异 | 0、1、2、16、17、附录 C |
 
@@ -33,7 +34,7 @@
 | 编号 | 决策 | 结论 | 实现影响 |
 |---|---|---|---|
 | D1 | 配置目录 | 与 pi 共用 `~/.pi/agent` 和项目 `.pi/` | 会话、`auth.json`、`trust.json` 按 pi 格式读写 |
-| D2 | v1 接口 | 交互 + `-p/--print` + `--mode json` | 不做 RPC/SDK |
+| D2 | v1 接口 | 交互 + `-p/--print` + `--mode json`（v0.2 追加 `--mode rpc`，见 18） | 不做 SDK |
 | D3 | Provider | v1 只实现 `openai-completions`；`models.json` 中 `anthropic` 条目直接忽略；仅 API key | M1 只交付 OpenAI-compatible |
 | D4 | 模型元数据 | **只读 `models.json`** | 不内置模型、不访问 pi.dev、不读写 `models-store.json` |
 | D5 | 终端 UI | ratatui 实现；v1 inline，v0.2 起默认 fullscreen | v1 用 inline viewport；v0.2 默认 fullscreen，inline 保留为兼容模式 |
@@ -152,7 +153,7 @@ v1.1：Anthropic Messages provider、MCP（stdio）、`-r/--resume`、steering/f
 | 运行时 | Node.js | Rust 单二进制 |
 | 扩展 | TypeScript | 无 |
 | MCP | 内置 | 无（v1.1） |
-| RPC/SDK | 有 | 无 |
+| RPC/SDK | 有 | RPC 见 18（24 条命令，`steer`/`fork`/`tree`/`export_html` 不支持）；SDK 无 |
 | 全屏 TUI | 默认全屏 | v1 默认 ratatui inline（滚动式）；v0.2 起默认 fullscreen，inline 保留 |
 | 模型来源 | 内置目录 + pi.dev catalog | 只读 `models.json` |
 | Provider 首期 | 全部 | v1 只有 `openai-completions`；`anthropic-messages` 配置被忽略，v1.1 生效 |

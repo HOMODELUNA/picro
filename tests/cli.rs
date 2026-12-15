@@ -69,14 +69,40 @@ fn help_lists_supported_argument_groups() {
 }
 
 #[test]
-fn rejects_rpc_mode_with_the_spec_message() {
-    picro()
-        .args(["--mode", "rpc"])
+fn serves_rpc_mode_until_stdin_closes() {
+    let (_runtime, server) = start_faux_server(TEXT_FIXTURE);
+    let agent = agent_for(&server);
+    let output = picro()
+        .args([
+            "--mode",
+            "rpc",
+            "--agent-dir",
+            &agent.path().display().to_string(),
+            "--model",
+            "faux-1",
+            "--no-context-files",
+            "--no-session",
+        ])
+        .write_stdin("{\"id\":\"req-1\",\"type\":\"get_state\"}\n")
         .assert()
-        .code(1)
-        .stderr(predicate::str::contains(
-            "picro: --mode rpc is not supported in this build",
-        ));
+        .code(0)
+        .get_output()
+        .clone();
+
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    let records = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("each line is JSON"))
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 1, "stdout carries only protocol records");
+    assert_eq!(records[0]["id"], serde_json::json!("req-1"));
+    assert_eq!(records[0]["command"], serde_json::json!("get_state"));
+    assert_eq!(records[0]["success"], serde_json::json!(true));
+    assert!(
+        output.stderr.is_empty(),
+        "diagnostics are not expected: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -117,7 +143,7 @@ fn rejects_invalid_mode_as_an_argument_error() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "picro: argument: invalid value 'nonsense' for '--mode <text|json>'",
+            "picro: argument: invalid value 'nonsense' for '--mode <text|json|rpc>'",
         ));
 }
 

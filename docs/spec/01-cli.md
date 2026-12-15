@@ -10,12 +10,13 @@
 |---|---|
 | 显式 `-p`/`--print` | 单次执行，输出最终文本 |
 | 显式 `--mode json` | 单次执行，输出 JSONL 事件 |
+| 显式 `--mode rpc` | 常驻进程，stdin 收 JSONL 命令、stdout 发 JSONL 记录（见 18） |
 | 显式 `--mode text` 且 stdin/stdout 都是 TTY | 交互模式 |
 | 显式 `--mode text` 且任一流被重定向 | 单次执行，输出最终文本 |
 | 无模式参数，stdin/stdout 都是 TTY | 交互模式 |
 | 无模式参数，任一流被重定向 | 单次执行，输出最终文本 |
 
-`--mode rpc` 在 v1 必须报错：`picro: --mode rpc is not supported in this build`。
+`--mode rpc` 自 v0.2 起受支持（见 18）。它不接受位置参数与 `--print`：RPC 模式从 stdin 读命令，两种情况都报参数错误并退出码 1。
 
 ### 3.2 退出码
 
@@ -105,7 +106,6 @@ v1 暂不支持 `-r/--resume` 选择器与 `--fork`；传这些参数必须报�
 以下参数必须报错并退出码 1，不得静默忽略：
 
 ```text
---mode rpc
 -r, --resume
 --fork
 --export

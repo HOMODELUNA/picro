@@ -10,8 +10,9 @@ use crate::config::auth;
 use crate::config::{self, Diagnostics};
 use crate::error::AppError;
 use crate::model::resolve::{self, Selection};
-use crate::model::{Model, ThinkingLevel, thinking};
+use crate::model::{Model, ThinkingLevel};
 use crate::modes::setup::{PreparedBase, conversation_messages};
+use crate::modes::{model_ops, session_ops};
 use crate::prompt::{self, skills, templates};
 use crate::provider::Message;
 use crate::session::compaction::{self, CompactionPlan, CompactionResult, CompactionSummary};
@@ -19,11 +20,11 @@ use crate::session::{self, Session, SessionSummary};
 use crate::tools::{self, ShellSettings, ToolSet};
 
 use super::UiState;
-use super::commands::{self, ModelMatchError};
+use super::commands;
 use super::footer;
-use super::shell;
 use super::status::{format_cost, format_tokens};
 use super::transcript::LineKind;
+use crate::shell;
 
 /// List available models as a numbered selection and return them.
 pub fn list_models(base: &PreparedBase, ui: &UiState) -> Vec<Model> {
@@ -61,36 +62,9 @@ pub fn switch_model(
     ui: &mut UiState,
     pattern: &str,
 ) -> Result<(), String> {
-    let model = match commands::find_model(&base.models, pattern) {
-        Ok(model) => model.clone(),
-        Err(ModelMatchError::NoMatch) => {
-            return Err(format!(
-                "no model matches '{pattern}'; available models: {}",
-                model_ids(&base.models)
-            ));
-        }
-        Err(ModelMatchError::Ambiguous(found)) => {
-            return Err(format!(
-                "multiple models match '{pattern}': {}; use provider/model",
-                found.join(", ")
-            ));
-        }
-    };
-
-    let credentials =
-        auth::resolve_with_process(&model, &base.auth, None).map_err(|err| err.to_string())?;
-    let thinking_level = thinking::resolve(&model, None, &base.settings);
-
-    base.request.model = model.clone();
-    base.request.credentials = credentials;
-    base.request.thinking = thinking_level;
-    base.context =
-        base.context
-            .clone()
-            .with_model(model.provider.clone(), model.id.clone(), thinking_level);
-    base.session
-        .append_model_change(&model.provider, &model.id)
-        .map_err(|err| err.to_string())?;
+    let switched = model_ops::switch_model(base, pattern)?;
+    let model = switched.model;
+    let thinking_level = switched.thinking;
 
     ui.status.set_model(&model);
     ui.status.set_context(&base.request.messages);
@@ -114,13 +88,9 @@ pub fn set_thinking_named(
     ui: &mut UiState,
     name: &str,
 ) -> Result<(), String> {
-    let requested = ThinkingLevel::parse(name).ok_or_else(|| {
-        format!(
-            "invalid thinking level '{name}'; levels: {}",
-            commands::thinking_levels()
-        )
-    })?;
-    set_thinking(base, ui, requested)
+    let thinking = model_ops::set_thinking_named(base, name)?;
+    report_thinking(ui, base, thinking);
+    Ok(())
 }
 
 /// Apply a thinking level through the shared clamp/session/status path.
@@ -129,54 +99,37 @@ pub fn set_thinking(
     ui: &mut UiState,
     requested: ThinkingLevel,
 ) -> Result<(), String> {
-    let model = base.request.model.clone();
-    let resolved = thinking::resolve(&model, Some(requested), &base.settings);
-    if resolved != requested {
+    let thinking = model_ops::set_thinking(base, requested)?;
+    report_thinking(ui, base, thinking);
+    Ok(())
+}
+
+/// Report a thinking change: the clamp note first, then the applied level.
+fn report_thinking(ui: &mut UiState, base: &PreparedBase, thinking: model_ops::Thinking) {
+    if thinking.resolved != thinking.requested {
         ui.push(
             LineKind::Info,
             format!(
                 "thinking level {} is unavailable for {}; using {}",
-                requested.as_str(),
-                model.qualified_id(),
-                resolved.as_str()
+                thinking.requested.as_str(),
+                base.request.model.qualified_id(),
+                thinking.resolved.as_str()
             ),
         );
     }
-
-    base.request.thinking = resolved;
-    base.context =
-        base.context
-            .clone()
-            .with_model(model.provider.clone(), model.id.clone(), resolved);
-    base.session
-        .append_thinking_level_change(resolved.as_str())
-        .map_err(|err| err.to_string())?;
     // The fullscreen footer shows the level next to the model (spec 11.11.3).
-    ui.footer.thinking = resolved.as_str().to_string();
-    ui.push(LineKind::Info, format!("thinking: {}", resolved.as_str()));
-    Ok(())
+    ui.footer.thinking = thinking.resolved.as_str().to_string();
+    ui.push(
+        LineKind::Info,
+        format!("thinking: {}", thinking.resolved.as_str()),
+    );
 }
 
 /// Shift+Tab: advance to the next available thinking level and apply it.
-///
-/// Levels the model clamps away are skipped, so a model without `xhigh`/`max`
-/// cannot leave the cycle stuck on its highest supported level.
 pub fn cycle_thinking(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), String> {
-    let model = base.request.model.clone();
-    let current = base.request.thinking;
-    let start = ThinkingLevel::ALL
-        .iter()
-        .position(|level| *level == current)
-        .unwrap_or(0);
-
-    for step in 1..=ThinkingLevel::ALL.len() {
-        let candidate = ThinkingLevel::ALL[(start + step) % ThinkingLevel::ALL.len()];
-        if thinking::resolve(&model, Some(candidate), &base.settings) != current {
-            return set_thinking(base, ui, candidate);
-        }
-    }
-
-    set_thinking(base, ui, current)
+    let thinking = model_ops::cycle_thinking(base)?;
+    report_thinking(ui, base, thinking);
+    Ok(())
 }
 
 /// Append one user message to the transcript, the session, and the provider
@@ -492,48 +445,20 @@ pub fn append_shell_context(
 /// The startup summary is preserved: the Fullscreen header state is untouched
 /// and Inline re-emits its startup lines (see [`UiState::reset_transcript`]).
 pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), String> {
-    let cwd = base.context.cwd.clone();
-    let persisted = base.session.is_persisted();
-    let session_dir = base
-        .session
-        .file()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| base.session_dir.clone());
-
-    // Create and initialise the replacement before dropping the current
-    // session. A failure must leave the existing conversation usable.
-    let mut diagnostics = Diagnostics::new();
-    let mut session = if persisted {
-        Session::create_in(&session_dir, &cwd, None, &mut diagnostics)
-            .map_err(|err| err.to_string())?
-    } else {
-        Session::in_memory(&cwd, None).map_err(|err| err.to_string())?
-    };
-    session
-        .record_system_prompt(&base.system_sections, &base.request.tools)
-        .map_err(|err| err.to_string())?;
-
-    let id = session.id().to_string();
-    let file = session.file().map(Path::to_path_buf);
-    let old = std::mem::replace(&mut base.session, session);
-    drop(old);
-    if persisted {
-        base.session_dir = session_dir;
-    }
-
-    base.request.messages = conversation_messages(&base.system_prompt, Vec::new());
-    base.context = base.context.clone().with_session(id.clone(), file.clone());
+    let opened = session_ops::new_session(base)?;
     // A new session has no `/name` yet, so the footer drops the old label.
     ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
-
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
     // The previous conversation must not survive into the new session.
     ui.reset_transcript();
     ui.push(
         LineKind::Info,
-        format!("new session: {id}  {}", location(file.as_deref())),
+        format!(
+            "new session: {}  {}",
+            opened.id,
+            location(opened.file.as_deref())
+        ),
     );
     Ok(())
 }
@@ -575,35 +500,12 @@ pub fn resume_session(
     ui: &mut UiState,
     summary: &SessionSummary,
 ) -> Result<(), String> {
-    let cwd = base.context.cwd.clone();
     if base.session.file() == Some(summary.path.as_path()) {
         ui.push(LineKind::Info, "session is already open");
         return Ok(());
     }
+    let opened = session_ops::switch_session(base, &summary.path)?;
 
-    // Open the selected session and refresh its system prompt before dropping
-    // the current one. The two files have different locks, so a failure leaves
-    // the current conversation intact.
-    let mut diagnostics = Diagnostics::new();
-    let mut session = Session::open_file(&summary.path, &cwd, None, &mut diagnostics)
-        .map_err(|err| err.to_string())?;
-    session
-        .record_system_prompt(&base.system_sections, &base.request.tools)
-        .map_err(|err| err.to_string())?;
-    let history = session.history().to_vec();
-    let history_len = history.len();
-    let id = session.id().to_string();
-    let file = session.file().map(Path::to_path_buf);
-
-    let messages = conversation_messages(&base.system_prompt, history);
-
-    let old = std::mem::replace(&mut base.session, session);
-    drop(old);
-    if let Some(parent) = file.as_deref().and_then(Path::parent) {
-        base.session_dir = parent.to_path_buf();
-    }
-    base.request.messages = messages;
-    base.context = base.context.clone().with_session(id.clone(), file.clone());
     ui.footer.session = footer::session_name(base.session.entries()).map(str::to_string);
     ui.status.set_context(&base.request.messages);
     ui.status.set_usage(&base.session.usage());
@@ -615,8 +517,10 @@ pub fn resume_session(
     ui.push(
         LineKind::Info,
         format!(
-            "resumed session: {id}  {}  {history_len} messages",
-            location(file.as_deref())
+            "resumed session: {}  {}  {} messages",
+            opened.id,
+            location(opened.file.as_deref()),
+            opened.messages
         ),
     );
     Ok(())
@@ -737,17 +641,6 @@ fn message_count(session: &Session) -> usize {
 fn location(file: Option<&Path>) -> String {
     file.map(|path| path.display().to_string())
         .unwrap_or_else(|| "in-memory".to_string())
-}
-
-fn model_ids(models: &[Model]) -> String {
-    if models.is_empty() {
-        return "(none)".to_string();
-    }
-    models
-        .iter()
-        .map(Model::qualified_id)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]

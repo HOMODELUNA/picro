@@ -1,10 +1,10 @@
 //! In-process serialization of file mutations by path (spec section 8.4).
 //!
-//! `edit` and, in the next ticket, `write` must not race each other on the same
-//! file: a read/apply/write sequence that interleaves with another mutation
-//! loses one of the two results. Mutations therefore run under
-//! [`with_file_lock`], which hands out one mutex per canonical absolute path so
-//! that different files still proceed in parallel.
+//! `edit` and `write` must not race each other on the same file: a
+//! read/apply/write sequence that interleaves with another mutation loses one of
+//! the two results. Mutations therefore run under [`with_file_lock`], which
+//! hands out one mutex per canonical absolute path so that different files still
+//! proceed in parallel.
 //!
 //! The lock is process-local by design; external writers are out of scope.
 
@@ -22,8 +22,8 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
 /// Run `f` while holding the mutation lock for `path`.
 ///
 /// Callers must be on a blocking thread: the lock is a `std::sync::Mutex`, so
-/// acquiring it from an async task would stall the runtime. `edit` calls this
-/// inside `tokio::task::spawn_blocking`, and `write` will do the same.
+/// acquiring it from an async task would stall the runtime. `edit` and `write`
+/// call this inside `tokio::task::spawn_blocking`.
 ///
 /// The lock is **not reentrant**: `f` must not call `with_file_lock` again for
 /// the same file, not even through another spelling of its path (the key is

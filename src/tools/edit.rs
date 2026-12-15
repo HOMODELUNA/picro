@@ -14,13 +14,14 @@
 //! UI.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::{DiffOp, TextDiff};
 
+use super::atomic::{preserved_permissions, write_atomically};
 use super::lock::with_file_lock;
 use super::path::resolve_path;
 use super::{Tool, ToolContext, ToolFuture, ToolOutput};
@@ -203,7 +204,7 @@ fn edit_file(path: &Path, display_path: &str, edits: &[ReplaceEdit]) -> ToolOutp
     };
     let final_content = format!("{bom}{written}");
     let permissions = preserved_permissions(&metadata);
-    if let Err(err) = write_atomically(path, &final_content, permissions) {
+    if let Err(err) = write_atomically(path, &final_content, Some(permissions)) {
         return ToolOutput::error(format!("Could not write {display_path}: {err}"));
     }
 
@@ -405,41 +406,6 @@ fn strip_bom(content: &str) -> (&str, &str) {
         Some(rest) => ("\u{FEFF}", rest),
         None => ("", content),
     }
-}
-
-/// Replace the file atomically: write a temporary sibling, then rename it.
-fn write_atomically(
-    path: &Path,
-    content: &str,
-    permissions: fs::Permissions,
-) -> std::io::Result<()> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    temp.write_all(content.as_bytes())?;
-    temp.flush()?;
-    temp.as_file().sync_all()?;
-    fs::set_permissions(temp.path(), permissions)?;
-
-    // A failed rename drops the temporary file (and only that), so the original
-    // stays intact.
-    temp.persist(path).map(|_| ()).map_err(|err| err.error)
-}
-
-/// Copy the original permission bits onto the replacement file (Unix keeps the
-/// `0o777` and setuid/setgid/sticky bits).
-#[cfg(unix)]
-fn preserved_permissions(metadata: &fs::Metadata) -> fs::Permissions {
-    use std::os::unix::fs::PermissionsExt;
-    fs::Permissions::from_mode(metadata.permissions().mode() & 0o7777)
-}
-
-#[cfg(not(unix))]
-fn preserved_permissions(metadata: &fs::Metadata) -> fs::Permissions {
-    metadata.permissions()
 }
 
 /// A display-oriented diff with line numbers, plus the first changed line in

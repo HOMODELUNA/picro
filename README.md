@@ -10,6 +10,15 @@ picro 是用 Rust 重写的 [pi](https://pi.dev) 兼容编码代理：单二进�
 
 范围与行为契约见 [docs/spec/](docs/spec/README.md)（v1.0 规格）。本文档对应当前版本 **0.1.1**。
 
+
+## 为什么编写 Picro?
+
+Pi 是一个极简的LLM agent, 可是它的安装并不极简, nodejs 便于扩展和二次开发, 却需要额外的100MB存储空间, pi 运行时需要约200M内存, 在低端设备上显得力不从心.
+
+类似的项目, 如 zeroclaw, picoclaw, 更像是为低端设备运行的opencode/openclaw, 在agent定义, 通讯上设计较多. 本项目的目标比他们小一些, 仅仅是一个agent.
+
+这也是名字 Picro (pi + micro) 的由来.
+
 ---
 
 ## 1. 安装

@@ -490,6 +490,15 @@ impl Session {
         session
     }
 
+    /// Rebuild the provider projection from the current branch.
+    ///
+    /// Appends add entries but leave the projection alone, so a host that keeps
+    /// one conversation across turns refreshes it after each turn.
+    pub fn refresh_projection(&mut self) {
+        let mut diagnostics = Diagnostics::new();
+        self.refresh_context(&mut diagnostics);
+    }
+
     /// Recompute the provider projection, cumulative usage, and effective
     /// system state from the current branch.
     fn refresh_context(&mut self, diagnostics: &mut Diagnostics) {

@@ -5,9 +5,6 @@
 //! framing, because they are legal inside a JSON string. That is why this
 //! module does not use a generic text line reader.
 
-use std::io::Write;
-
-use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::error::AppError;
@@ -104,19 +101,6 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
     }
 }
 
-/// Write one record as compact JSON followed by a single LF, then flush.
-///
-/// Flushing per record keeps a client that reads line by line from blocking on
-/// buffered output.
-pub fn write_record(out: &mut dyn Write, value: &Value) -> Result<(), AppError> {
-    let mut line = serde_json::to_vec(value)
-        .map_err(|err| AppError::runtime(format!("cannot encode a JSON record: {err}")))?;
-    line.push(b'\n');
-    out.write_all(&line)
-        .and_then(|()| out.flush())
-        .map_err(|err| AppError::runtime(format!("cannot write JSON output: {err}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,12 +181,5 @@ mod tests {
     #[tokio::test]
     async fn returns_none_at_end_of_input() {
         assert!(collect("").await.is_empty());
-    }
-
-    #[test]
-    fn writes_one_lf_terminated_record() {
-        let mut out = Vec::new();
-        write_record(&mut out, &serde_json::json!({"a": 1})).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "{\"a\":1}\n");
     }
 }

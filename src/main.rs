@@ -82,7 +82,9 @@ fn run_print(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> 
 }
 
 fn run_json(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
-    let mut stdout = io::stdout().lock();
+    // `StdoutLock` is not `Send`; the plain handle is, and JSON mode writes
+    // through one locked writer anyway.
+    let mut stdout = io::stdout();
     json::run_blocking(cli, diagnostics, &mut stdout)
 }
 

@@ -1,31 +1,38 @@
 //! RPC mode (spec section 18): a headless JSONL protocol over stdin/stdout.
 //!
 //! stdin carries one command object per line; stdout carries `response` records
-//! and, once a turn runs, agent `event` records. Diagnostics stay on stderr, and
-//! this module is the only writer of protocol records — every branch goes
-//! through [`jsonl::write_record`].
+//! and, while a turn runs, agent `event` records. Diagnostics stay on stderr, and
+//! this module is the only writer of protocol records.
 //!
-//! The host keeps the same [`PreparedBase`] the interactive UI uses, so model
-//! selection, tools, skills, and the session behave identically in both modes.
+//! Commands are read by a small task and delivered over a channel so the loop can
+//! keep answering `abort`, `follow_up`, and `get_state` while a turn streams.
+//! Everything that needs the session is handled while the host is idle, because a
+//! running turn owns the session for its whole duration.
 
 mod jsonl;
+mod turn;
+mod writer;
 
-use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncBufRead;
+use tokio_util::sync::CancellationToken;
 
 use crate::cli::Cli;
 use crate::config::Diagnostics;
 use crate::config::trust::TrustContext;
 use crate::error::AppError;
 use crate::exit;
+use crate::modes::records::RecordWriter;
 use crate::modes::setup::{self, PreparedBase};
+use crate::provider::Provider;
 use crate::session;
 
 use jsonl::Line;
 pub use jsonl::Lines;
+use writer::SharedWriter;
 
 /// Commands pi implements but picro cannot serve, with the reason reported back.
 ///
@@ -60,63 +67,36 @@ const UNSUPPORTED: &[(&str, &str)] = &[
 
 /// Run RPC mode against the real HTTP provider.
 pub fn run_blocking(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
+    let provider = crate::provider::HttpProvider::new()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| AppError::runtime(format!("cannot start the async runtime: {err}")))?;
-    runtime.block_on(async {
-        let mut input = Lines::new(tokio::io::BufReader::new(tokio::io::stdin()));
-        let mut out = std::io::stdout();
-        run(cli, &mut input, &mut out, diagnostics).await
-    })
+    runtime.block_on(run(
+        cli,
+        &provider,
+        Lines::new(tokio::io::BufReader::new(tokio::io::stdin())),
+        std::io::stdout(),
+        diagnostics,
+    ))
 }
 
 /// Serve commands until the command stream ends.
-///
-/// The writer is injected so tests can drive the protocol in memory; in the
-/// binary it is the process's stdout.
 pub async fn run<R, W>(
     cli: &Cli,
-    input: &mut Lines<R>,
-    out: &mut W,
+    provider: &dyn Provider,
+    mut input: Lines<R>,
+    out: W,
     diagnostics: &mut Diagnostics,
 ) -> Result<i32, AppError>
 where
     R: AsyncBufRead + Unpin,
-    W: Write,
+    W: Write + Send + 'static,
 {
     let base = setup::prepare_base(cli, TrustContext::NON_INTERACTIVE, diagnostics)?;
-    let mut host = Host::new(base);
-
-    while let Some(line) = input.next_line().await? {
-        match line {
-            Line::Record(text) => {
-                if text.trim().is_empty() {
-                    continue;
-                }
-                match Command::parse(&text) {
-                    Ok(command) => host.handle(command, out)?,
-                    Err(message) => failure(out, None, "parse", message)?,
-                }
-            }
-            Line::TooLong => failure(
-                out,
-                None,
-                "parse",
-                format!(
-                    "Failed to parse command: the line exceeds {} bytes",
-                    jsonl::MAX_RECORD_BYTES
-                ),
-            )?,
-            Line::InvalidUtf8 => failure(
-                out,
-                None,
-                "parse",
-                "Failed to parse command: the line is not valid UTF-8",
-            )?,
-        }
-    }
-
+    let out = Arc::new(SharedWriter::new(Box::new(out)));
+    let mut host = Host::new(base, provider, out);
+    host.serve(&mut input).await?;
     Ok(exit::OK)
 }
 
@@ -151,6 +131,16 @@ impl Command {
             None => Err(format!("`{field}` is required")),
         }
     }
+
+    /// Reject `prompt.images`: picro has no image support.
+    fn reject_images(&self) -> Result<(), String> {
+        match self.body.get("images") {
+            Some(Value::Array(images)) if !images.is_empty() => {
+                Err("picro does not support image input".to_string())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The state the host tracks across commands.
@@ -159,61 +149,306 @@ struct HostState {
     compacting: bool,
     auto_compaction: bool,
     follow_up_mode: String,
-    pending_follow_ups: VecDeque<String>,
+    pending_follow_ups: Vec<String>,
+    /// `get_state` value captured when a turn starts, so clients can still read
+    /// the state while the turn owns the session.
+    snapshot: Option<Value>,
 }
 
-/// The command loop's mutable state.
-struct Host {
+/// The command loop.
+struct Host<'a> {
     base: PreparedBase,
+    provider: &'a dyn Provider,
+    out: Arc<SharedWriter>,
     state: HostState,
 }
 
-impl Host {
-    fn new(base: PreparedBase) -> Self {
+impl<'a> Host<'a> {
+    fn new(base: PreparedBase, provider: &'a dyn Provider, out: Arc<SharedWriter>) -> Self {
         let auto_compaction = base.settings.compaction.enabled;
         Self {
             base,
+            provider,
+            out,
             state: HostState {
                 streaming: false,
                 compacting: false,
                 auto_compaction,
                 follow_up_mode: "one-at-a-time".to_string(),
-                pending_follow_ups: VecDeque::new(),
+                pending_follow_ups: Vec::new(),
+                snapshot: None,
             },
         }
     }
 
-    fn handle(&mut self, command: Command, out: &mut dyn Write) -> Result<(), AppError> {
-        match command.name.as_str() {
-            "get_state" => success(out, command.id.as_ref(), "get_state", self.state_value())?,
-            "get_messages" => success(out, command.id.as_ref(), "get_messages", self.messages())?,
-            "get_last_assistant_text" => success(
+    async fn serve<R>(&mut self, input: &mut Lines<R>) -> Result<(), AppError>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        loop {
+            match input.next_line().await {
+                Ok(Some(line)) => {
+                    if self.dispatch(line, input).await? {
+                        break;
+                    }
+                    // Follow-ups queued during a turn run only once the host is
+                    // idle again, like pi's settled-run continuation.
+                    if !self.state.streaming
+                        && !self.state.pending_follow_ups.is_empty()
+                        && self.run_follow_ups(input).await?
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    failure(&*self.out, None, "parse", err.to_string())?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle one line while idle; returns true when the input ended mid-turn.
+    async fn dispatch<R>(&mut self, line: Line, input: &mut Lines<R>) -> Result<bool, AppError>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        let command = match line {
+            Line::Record(text) if text.trim().is_empty() => return Ok(false),
+            Line::Record(text) => match Command::parse(&text) {
+                Ok(command) => command,
+                Err(message) => {
+                    failure(&*self.out, None, "parse", message)?;
+                    return Ok(false);
+                }
+            },
+            Line::TooLong => {
+                failure(
+                    &*self.out,
+                    None,
+                    "parse",
+                    format!(
+                        "Failed to parse command: the line exceeds {} bytes",
+                        jsonl::MAX_RECORD_BYTES
+                    ),
+                )?;
+                return Ok(false);
+            }
+            Line::InvalidUtf8 => {
+                failure(
+                    &*self.out,
+                    None,
+                    "parse",
+                    "Failed to parse command: the line is not valid UTF-8",
+                )?;
+                return Ok(false);
+            }
+        };
+
+        match command.name.clone().as_str() {
+            "prompt" => self.prompt(command, input).await,
+            "follow_up" => {
+                let message = match command.string("message") {
+                    Ok(message) => message.to_string(),
+                    Err(message) => {
+                        self.respond_failure(command.id, "follow_up", message)?;
+                        return Ok(false);
+                    }
+                };
+                self.state.pending_follow_ups.push(message);
+                self.emit_queue();
+                success(&*self.out, command.id.as_ref(), "follow_up", Value::Null)?;
+                Ok(false)
+            }
+            other => {
+                self.idle_command(&command, other)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Handle `prompt`, including any follow-ups it queues.
+    async fn prompt<R>(&mut self, command: Command, input: &mut Lines<R>) -> Result<bool, AppError>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        let message = match command.string("message") {
+            Ok(message) => message.to_string(),
+            Err(message) => {
+                self.respond_failure(command.id, "prompt", message)?;
+                return Ok(false);
+            }
+        };
+        if let Err(message) = command.reject_images() {
+            self.respond_failure(command.id, "prompt", message)?;
+            return Ok(false);
+        }
+        success(&*self.out, command.id.as_ref(), "prompt", Value::Null)?;
+        self.run_turn(message, input).await
+    }
+
+    /// Queue and run any follow-up messages that arrived during the last turn.
+    async fn run_follow_ups<R>(&mut self, input: &mut Lines<R>) -> Result<bool, AppError>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        if self.state.pending_follow_ups.is_empty() {
+            return Ok(false);
+        }
+        let mut closed = false;
+        while let Some(next) = self.pop_follow_up() {
+            closed = self.run_turn(next, input).await?;
+            if closed {
+                break;
+            }
+        }
+        Ok(closed)
+    }
+
+    fn pop_follow_up(&mut self) -> Option<String> {
+        if self.state.pending_follow_ups.is_empty() {
+            return None;
+        }
+        let next = self.state.pending_follow_ups.remove(0);
+        self.emit_queue();
+        Some(next)
+    }
+
+    /// Run one turn while still accepting the streaming commands.
+    async fn run_turn<R>(&mut self, message: String, input: &mut Lines<R>) -> Result<bool, AppError>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        self.state.streaming = true;
+        self.state.snapshot = Some(self.state_value());
+        let cancel = CancellationToken::new();
+
+        // Disjoint borrows: the turn owns the session, the streaming branch owns
+        // the queue state.
+        let aborted = {
+            let Host {
+                base,
+                provider,
                 out,
+                state,
+                ..
+            } = self;
+            let PreparedBase {
+                request,
+                session,
+                tools,
+                context,
+                system_prompt,
+                ..
+            } = base;
+            let mut future = Box::pin(turn::run_turn(
+                request,
+                session,
+                system_prompt,
+                *provider,
+                tools,
+                context,
+                &**out,
+                &message,
+                cancel.clone(),
+            ));
+
+            let mut closed = false;
+            let outcome = loop {
+                tokio::select! {
+                    result = &mut future => break result,
+                    line = input.next_line(), if !closed => {
+                        match line {
+                            Ok(Some(line)) => {
+                                handle_streaming(line, state, out, &cancel)?;
+                            }
+                            Ok(None) => {
+                                closed = true;
+                                cancel.cancel();
+                            }
+                            Err(err) => {
+                                failure(&**out, None, "parse", err.to_string())?;
+                                closed = true;
+                                cancel.cancel();
+                            }
+                        }
+                    }
+                }
+            };
+
+            let aborted = matches!(outcome?, turn::TurnOutcome::Aborted);
+            state.streaming = false;
+            drop(future);
+            state.snapshot = None;
+            Self::turn_closed(closed, aborted)
+        };
+
+        if self.state.pending_follow_ups.is_empty() {
+            let settled =
+                crate::modes::records::EventSink::new(&*self.out, &self.base.request, Vec::new());
+            settled.agent_settled(aborted.1);
+        }
+        Ok(aborted.0)
+    }
+
+    /// Pack the two facts a finished turn reports.
+    fn turn_closed(closed: bool, aborted: bool) -> (bool, bool) {
+        (closed, aborted)
+    }
+
+    /// Handle a command that only runs while idle.
+    fn idle_command(&mut self, command: &Command, name: &str) -> Result<(), AppError> {
+        match name {
+            "get_state" => success(
+                &*self.out,
+                command.id.as_ref(),
+                "get_state",
+                self.state_value(),
+            ),
+            "get_messages" => success(
+                &*self.out,
+                command.id.as_ref(),
+                "get_messages",
+                self.messages(),
+            ),
+            "get_last_assistant_text" => success(
+                &*self.out,
                 command.id.as_ref(),
                 "get_last_assistant_text",
                 json!({ "text": self.last_assistant_text() }),
-            )?,
+            ),
             "get_commands" => success(
-                out,
+                &*self.out,
                 command.id.as_ref(),
                 "get_commands",
                 json!({ "commands": self.commands() }),
-            )?,
+            ),
             "set_session_name" => match command.string("name") {
-                Ok(name) => self.set_session_name(name, command.id.as_ref(), out)?,
-                Err(message) => failure(out, command.id.as_ref(), "set_session_name", message)?,
+                Ok(name) => self.set_session_name(name, command.id.as_ref()),
+                Err(message) => {
+                    self.respond_failure(command.id.clone(), "set_session_name", message)
+                }
             },
             other => match UNSUPPORTED.iter().find(|(name, _)| *name == other) {
-                Some((name, reason)) => failure(out, command.id.as_ref(), name, *reason)?,
-                None => failure(
-                    out,
-                    command.id.as_ref(),
+                Some((name, reason)) => self.respond_failure(command.id.clone(), name, *reason),
+                None => self.respond_failure(
+                    command.id.clone(),
                     other,
                     format!("Unknown command: {other}"),
-                )?,
+                ),
             },
         }
-        Ok(())
+    }
+
+    fn respond_failure(
+        &self,
+        id: Option<Value>,
+        command: &str,
+        message: impl Into<String>,
+    ) -> Result<(), AppError> {
+        failure(&*self.out, id.as_ref(), command, message)
     }
 
     /// `get_state` data, in pi's field names and shape.
@@ -253,10 +488,6 @@ impl Host {
     }
 
     /// Conversation messages in pi's `AgentMessage` shape.
-    ///
-    /// The session stores the same message objects, so the entries are the
-    /// source of truth: system entries are not conversation messages and are
-    /// skipped.
     fn messages(&self) -> Value {
         let messages = self
             .base
@@ -294,9 +525,6 @@ impl Host {
     }
 
     /// Prompt templates and skills, in pi's `get_commands` shape.
-    ///
-    /// Built-in slash commands are interactive-only and deliberately excluded,
-    /// matching pi.
     fn commands(&self) -> Vec<Value> {
         let mut commands = Vec::new();
         for template in &self.base.prompt_templates {
@@ -318,20 +546,123 @@ impl Host {
         commands
     }
 
-    fn set_session_name(
-        &mut self,
-        name: &str,
-        id: Option<&Value>,
-        out: &mut dyn Write,
-    ) -> Result<(), AppError> {
+    fn set_session_name(&mut self, name: &str, id: Option<&Value>) -> Result<(), AppError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            return failure(out, id, "set_session_name", "session name cannot be empty");
+            return failure(
+                &*self.out,
+                id,
+                "set_session_name",
+                "session name cannot be empty",
+            );
         }
         match self.base.session.append_session_info(trimmed) {
-            Ok(_) => success(out, id, "set_session_name", Value::Null),
-            Err(err) => failure(out, id, "set_session_name", err.to_string()),
+            Ok(_) => success(&*self.out, id, "set_session_name", Value::Null),
+            Err(err) => failure(&*self.out, id, "set_session_name", err.to_string()),
         }
+    }
+
+    fn emit_queue(&self) {
+        let _ = emit_queue(&self.state, &self.out);
+    }
+}
+
+/// Emit `queue_update` for the pending follow-up queue.
+fn emit_queue(state: &HostState, out: &SharedWriter) -> Result<(), AppError> {
+    out.record(&json!({
+        "type": "queue_update",
+        "steering": [],
+        "followUp": state.pending_follow_ups,
+    }))
+}
+
+/// Answer the commands that are allowed while a turn runs.
+fn handle_streaming(
+    line: Line,
+    state: &mut HostState,
+    out: &SharedWriter,
+    cancel: &CancellationToken,
+) -> Result<(), AppError> {
+    let Line::Record(text) = line else {
+        return failure(out, None, "parse", "Failed to parse command: bad record");
+    };
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let command = match Command::parse(&text) {
+        Ok(command) => command,
+        Err(message) => return failure(out, None, "parse", message),
+    };
+
+    match command.name.as_str() {
+        "abort" => {
+            cancel.cancel();
+            success(out, command.id.as_ref(), "abort", Value::Null)
+        }
+        "prompt" => {
+            let behavior = command
+                .body
+                .get("streamingBehavior")
+                .and_then(Value::as_str);
+            match behavior {
+                Some("followUp") => match command.string("message") {
+                    Ok(message) => {
+                        state.pending_follow_ups.push(message.to_string());
+                        emit_queue(state, out)?;
+                        success(out, command.id.as_ref(), "prompt", Value::Null)
+                    }
+                    Err(message) => failure(out, command.id.as_ref(), "prompt", message),
+                },
+                Some("steer") => failure(
+                    out,
+                    command.id.as_ref(),
+                    "prompt",
+                    "picro does not support in-turn steering; use streamingBehavior \"followUp\"",
+                ),
+                _ => failure(
+                    out,
+                    command.id.as_ref(),
+                    "prompt",
+                    "the agent is running; pass streamingBehavior to queue the message",
+                ),
+            }
+        }
+        "follow_up" => match command.string("message") {
+            Ok(message) => {
+                state.pending_follow_ups.push(message.to_string());
+                emit_queue(state, out)?;
+                success(out, command.id.as_ref(), "follow_up", Value::Null)
+            }
+            Err(message) => failure(out, command.id.as_ref(), "follow_up", message),
+        },
+        "get_state" => match &state.snapshot {
+            Some(snapshot) => success(out, command.id.as_ref(), "get_state", snapshot.clone()),
+            None => failure(
+                out,
+                command.id.as_ref(),
+                "get_state",
+                "the agent is running; retry get_state after agent_settled",
+            ),
+        },
+        "abort_bash" => failure(
+            out,
+            command.id.as_ref(),
+            "abort_bash",
+            "no bash command is running",
+        ),
+        other if UNSUPPORTED.iter().any(|(name, _)| *name == other) => {
+            let (_, reason) = UNSUPPORTED
+                .iter()
+                .find(|(name, _)| *name == other)
+                .expect("checked above");
+            failure(out, command.id.as_ref(), other, *reason)
+        }
+        other => failure(
+            out,
+            command.id.as_ref(),
+            other,
+            format!("`{other}` cannot run while the agent is running"),
+        ),
     }
 }
 
@@ -340,7 +671,7 @@ impl Host {
 /// `data` of `Value::Null` is omitted, matching pi's commands that return no
 /// payload.
 fn success(
-    out: &mut dyn Write,
+    out: &dyn crate::modes::records::RecordWriter,
     id: Option<&Value>,
     command: &str,
     data: Value,
@@ -355,12 +686,12 @@ fn success(
     if !data.is_null() {
         record.insert("data".to_string(), data);
     }
-    jsonl::write_record(out, &Value::Object(record))
+    out.record(&Value::Object(record))
 }
 
 /// Write a failed response.
 fn failure(
-    out: &mut dyn Write,
+    out: &dyn crate::modes::records::RecordWriter,
     id: Option<&Value>,
     command: &str,
     message: impl Into<String>,
@@ -373,7 +704,7 @@ fn failure(
     record.insert("command".to_string(), json!(command));
     record.insert("success".to_string(), json!(false));
     record.insert("error".to_string(), json!(message.into()));
-    jsonl::write_record(out, &Value::Object(record))
+    out.record(&Value::Object(record))
 }
 
 #[cfg(test)]
@@ -389,6 +720,8 @@ mod tests {
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
             ("jsonl.rs", include_str!("jsonl.rs")),
+            ("turn.rs", include_str!("turn.rs")),
+            ("writer.rs", include_str!("writer.rs")),
         ] {
             // Assembled at runtime so this test's own source does not trip it.
             for needle in [["print", "ln!"].concat(), ["print", "!"].concat()] {
@@ -422,10 +755,24 @@ mod tests {
     }
 
     #[test]
+    fn images_are_rejected() {
+        let command =
+            Command::parse(r#"{"type":"prompt","message":"hi","images":[{"type":"image"}]}"#)
+                .unwrap();
+        assert_eq!(
+            command.reject_images().unwrap_err(),
+            "picro does not support image input"
+        );
+        let command = Command::parse(r#"{"type":"prompt","message":"hi"}"#).unwrap();
+        assert!(command.reject_images().is_ok());
+    }
+
+    #[test]
     fn a_response_without_data_omits_the_field() {
         let mut out = Vec::new();
+        let writer = crate::modes::records::BorrowedWriter::new(&mut out);
         success(
-            &mut out,
+            &writer,
             Some(&json!("req-1")),
             "set_session_name",
             Value::Null,
@@ -446,7 +793,8 @@ mod tests {
     #[test]
     fn failures_carry_the_command_and_message() {
         let mut out = Vec::new();
-        failure(&mut out, None, "parse", "boom").unwrap();
+        let writer = crate::modes::records::BorrowedWriter::new(&mut out);
+        failure(&writer, None, "parse", "boom").unwrap();
         let record: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
             record,

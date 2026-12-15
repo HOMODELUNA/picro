@@ -1,12 +1,16 @@
 //! End-to-end RPC-mode tests driven in memory.
 //!
-//! The command stream is a `&[u8]` and the output is a `Vec<u8>`, so these
-//! tests exercise the real dispatch path without a subprocess. Every assertion
-//! parses stdout with `serde_json`: the stream must be strict JSONL and each
-//! line must be one complete record, which doubles as the "stdout is only
-//! protocol data" check.
+//! The command stream is a `&[u8]` and the writer collects records in memory, so
+//! these tests exercise the real dispatch path without a subprocess. Every
+//! assertion parses stdout with `serde_json`: the stream must be strict JSONL
+//! and each line must be one complete record, which doubles as the "stdout is
+//! only protocol data" check.
 
+use std::future::Future;
+use std::io::Write;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -15,6 +19,8 @@ use picro::cli::Cli;
 use picro::config::Diagnostics;
 use picro::error::AppError;
 use picro::modes::rpc;
+use picro::provider::{ChatRequest, EventStream, Provider, StopReason, StreamEvent, Usage};
+use tokio::io::AsyncWriteExt;
 
 const MODELS: &str = r#"{
     "providers": {
@@ -28,6 +34,58 @@ const MODELS: &str = r#"{
         }
     }
 }"#;
+
+/// A provider that replays scripted streams and records every request.
+struct FauxProvider {
+    scripts: Vec<Vec<StreamEvent>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl FauxProvider {
+    /// One script reused for every request.
+    fn new(events: Vec<StreamEvent>) -> Self {
+        Self {
+            scripts: vec![events],
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Provider for FauxProvider {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EventStream, AppError>> + Send + 'a>> {
+        let index = {
+            let mut requests = self.requests.lock().unwrap();
+            let index = requests.len();
+            requests.push(request.clone());
+            index
+        };
+        let events = self
+            .scripts
+            .get(index)
+            .or_else(|| self.scripts.last())
+            .cloned()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(Box::pin(futures::stream::iter(events)) as EventStream) })
+    }
+}
+
+/// A `Write` handle over a shared buffer, so the test can read the records.
+#[derive(Clone)]
+struct SharedStdout(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedStdout {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 fn agent_dir() -> TempDir {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -52,19 +110,32 @@ fn cli(agent: &Path, extra: &[&str]) -> Cli {
 }
 
 /// Serve `commands` and return the exit code with every stdout record.
-fn serve(cli: &Cli, commands: &str) -> (Result<i32, AppError>, Vec<Value>) {
+fn serve_with(
+    cli: &Cli,
+    provider: &dyn Provider,
+    commands: &str,
+) -> (Result<i32, AppError>, Vec<Value>) {
     let mut diagnostics = Diagnostics::new();
-    let mut out = Vec::new();
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = SharedStdout(buffer.clone());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");
     let result = runtime.block_on(async {
-        let mut input = rpc::Lines::new(tokio::io::BufReader::new(commands.as_bytes()));
-        rpc::run(cli, &mut input, &mut out, &mut diagnostics).await
+        let input = rpc::Lines::new(tokio::io::BufReader::new(std::io::Cursor::new(
+            commands.as_bytes().to_vec(),
+        )));
+        rpc::run(cli, provider, input, writer, &mut diagnostics).await
     });
-    let stdout = String::from_utf8(out).expect("utf-8 output");
+    let stdout = String::from_utf8(buffer.lock().unwrap().clone()).expect("utf-8 output");
     (result, parse_records(&stdout))
+}
+
+/// Serve without any provider traffic (state commands only).
+fn serve(cli: &Cli, commands: &str) -> (Result<i32, AppError>, Vec<Value>) {
+    let provider = FauxProvider::new(Vec::new());
+    serve_with(cli, &provider, commands)
 }
 
 /// Parse stdout as strict JSONL: one object per LF-terminated line.
@@ -244,4 +315,506 @@ fn a_missing_command_type_is_a_parse_error() {
         responses[0]["error"],
         json!("Failed to parse command: missing `type`")
     );
+}
+
+/// Event `type` values in order, ignoring responses.
+fn events(records: &[Value]) -> Vec<String> {
+    records
+        .iter()
+        .filter(|record| record["type"] != json!("response"))
+        .map(|record| record["type"].as_str().unwrap_or("?").to_string())
+        .collect()
+}
+
+/// A provider whose streams are fed by the test, one channel per request.
+///
+/// Timing is explicit: the test decides when an event arrives and when a stream
+/// ends, so mid-turn command handling is deterministic instead of a race against
+/// an instantly-ready stream.
+struct GatedProvider {
+    senders: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<StreamEvent>>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl GatedProvider {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            senders: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<ChatRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// The command channel of request `index`; panics until that request starts.
+    fn channel(&self, index: usize) -> tokio::sync::mpsc::UnboundedSender<StreamEvent> {
+        self.senders.lock().unwrap()[index].clone()
+    }
+
+    async fn wait_for_request(&self, index: usize) {
+        for _ in 0..2000 {
+            if self.requests.lock().unwrap().len() > index {
+                return;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("request {index} never started");
+    }
+}
+
+impl Provider for GatedProvider {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EventStream, AppError>> + Send + 'a>> {
+        self.requests.lock().unwrap().push(request.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.senders.lock().unwrap().push(tx);
+        Box::pin(async move {
+            let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+            Ok(Box::pin(stream) as EventStream)
+        })
+    }
+}
+
+/// A scripted text answer, as the OpenAI-compatible mapper would emit it.
+fn text_events(text: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta {
+            index: 0,
+            delta: text.to_string(),
+        },
+        StreamEvent::TextEnd {
+            index: 0,
+            text: text.to_string(),
+        },
+        StreamEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: Usage::default(),
+            response_model: None,
+        },
+    ]
+}
+
+/// Run an async test on a current-thread runtime with a `LocalSet`.
+///
+/// The RPC host is not `Send` (its event sink and the TUI observer seam are
+/// single-threaded), so tests drive it with `spawn_local` instead of `spawn`.
+fn run_local<F: std::future::Future>(future: F) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(future))
+}
+
+/// A running RPC host plus the test's view of its output.
+struct Harness {
+    commands: tokio::io::DuplexStream,
+    records: Arc<Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<Result<i32, AppError>>,
+}
+
+impl Harness {
+    fn start(cli: Cli, provider: Arc<dyn Provider>) -> Self {
+        let (commands, served) = tokio::io::duplex(1 << 16);
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let writer = SharedStdout(records.clone());
+        let mut diagnostics = Diagnostics::new();
+        let task = tokio::task::spawn_local(async move {
+            let input = rpc::Lines::new(tokio::io::BufReader::new(served));
+            rpc::run(&cli, &*provider, input, writer, &mut diagnostics).await
+        });
+        Self {
+            commands,
+            records,
+            task,
+        }
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.commands.write_all(line.as_bytes()).await.unwrap();
+        self.commands.write_all(b"\n").await.unwrap();
+        self.commands.flush().await.unwrap();
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.records.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Wait until the output contains `needle`.
+    async fn wait_for(&self, needle: &str) {
+        for _ in 0..2000 {
+            if self.text().contains(needle) {
+                return;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("timed out waiting for {needle:?} in {:?}", self.text());
+    }
+
+    /// Close the command stream and return the exit code with every record.
+    async fn finish(self) -> (Result<i32, AppError>, Vec<Value>) {
+        let Self {
+            commands,
+            records,
+            task,
+        } = self;
+        drop(commands);
+        let result = task.await.expect("task");
+        let text = String::from_utf8(records.lock().unwrap().clone()).unwrap();
+        (result, parse_records(&text))
+    }
+}
+
+#[test]
+fn a_prompt_streams_the_pi_event_sequence() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        harness
+            .send(r#"{"id":"req-1","type":"prompt","message":"hi"}"#)
+            .await;
+        provider.wait_for_request(0).await;
+        let channel = provider.channel(0);
+        for event in text_events("hello there") {
+            channel.send(event).unwrap();
+        }
+        harness.wait_for("\"agent_settled\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+
+        let responses = responses(&records);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["id"], json!("req-1"));
+        assert_eq!(responses[0]["command"], json!("prompt"));
+        assert_eq!(responses[0]["success"], json!(true));
+
+        let events = events(&records);
+        assert_eq!(events[0], "agent_start", "{events:?}");
+        for required in [
+            "turn_start",
+            "message_start",
+            "message_update",
+            "message_end",
+            "turn_end",
+            "agent_end",
+            "agent_settled",
+        ] {
+            assert!(
+                events.iter().any(|event| event == required),
+                "missing {required} in {events:?}"
+            );
+        }
+        assert_eq!(events.last().map(String::as_str), Some("agent_settled"));
+
+        let assistant_end = records
+            .iter()
+            .find(|record| {
+                record["type"] == json!("message_end")
+                    && record["message"]["role"] == json!("assistant")
+            })
+            .expect("assistant message_end");
+        assert_eq!(assistant_end["message"]["stopReason"], json!("stop"));
+        assert_eq!(
+            assistant_end["message"]["content"][0]["text"],
+            json!("hello there")
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let users = requests[0]
+            .messages
+            .iter()
+            .filter(|message| matches!(message, picro::provider::Message::User { .. }))
+            .count();
+        assert_eq!(users, 1);
+    });
+}
+
+#[test]
+fn a_second_prompt_continues_the_conversation() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        harness.send(r#"{"type":"prompt","message":"one"}"#).await;
+        provider.wait_for_request(0).await;
+        for event in text_events("first") {
+            provider.channel(0).send(event).unwrap();
+        }
+        harness.wait_for("\"agent_settled\"").await;
+
+        harness.send(r#"{"type":"prompt","message":"two"}"#).await;
+        provider.wait_for_request(1).await;
+        for event in text_events("second") {
+            provider.channel(1).send(event).unwrap();
+        }
+        harness.wait_for("\"stopReason\":\"stop\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        assert_eq!(
+            events(&records)
+                .iter()
+                .filter(|event| *event == "agent_start")
+                .count(),
+            2
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let non_system = requests[1]
+            .messages
+            .iter()
+            .filter(|message| !matches!(message, picro::provider::Message::System { .. }))
+            .count();
+        assert_eq!(non_system, 3, "user, assistant, user");
+    });
+}
+
+#[test]
+fn abort_settles_the_run_and_keeps_serving() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        harness.send(r#"{"type":"prompt","message":"one"}"#).await;
+        provider.wait_for_request(0).await;
+        provider
+            .channel(0)
+            .send(StreamEvent::TextDelta {
+                index: 0,
+                delta: "partial".to_string(),
+            })
+            .unwrap();
+        harness.wait_for("\"agent_start\"").await;
+
+        harness.send(r#"{"id":"stop","type":"abort"}"#).await;
+        harness.wait_for("\"aborted\":true").await;
+
+        harness.send(r#"{"type":"prompt","message":"two"}"#).await;
+        provider.wait_for_request(1).await;
+        for event in text_events("second") {
+            provider.channel(1).send(event).unwrap();
+        }
+        harness.wait_for("\"stopReason\":\"stop\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+
+        let abort_response = responses(&records)
+            .into_iter()
+            .find(|response| response["command"] == json!("abort"))
+            .expect("abort response");
+        assert_eq!(abort_response["id"], json!("stop"));
+        assert_eq!(abort_response["success"], json!(true));
+
+        let settled = records
+            .iter()
+            .filter(|record| record["type"] == json!("agent_settled"))
+            .collect::<Vec<_>>();
+        assert_eq!(settled.len(), 2, "one per run");
+        assert_eq!(settled[0]["aborted"], json!(true));
+        assert_eq!(settled[1]["aborted"], json!(false));
+
+        let aborted_message = records
+            .iter()
+            .find(|record| {
+                record["type"] == json!("message_end")
+                    && record["message"]["role"] == json!("assistant")
+                    && record["message"]["stopReason"] == json!("aborted")
+            })
+            .expect("a terminal aborted assistant message");
+        assert!(aborted_message["message"]["errorMessage"].is_string());
+    });
+}
+
+#[test]
+fn follow_up_runs_after_the_turn_and_reports_the_queue() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        harness.send(r#"{"type":"prompt","message":"one"}"#).await;
+        provider.wait_for_request(0).await;
+        harness.wait_for("\"agent_start\"").await;
+        harness
+            .send(r#"{"id":"f","type":"follow_up","message":"and then"}"#)
+            .await;
+        harness.wait_for("\"queue_update\"").await;
+
+        for event in text_events("first") {
+            provider.channel(0).send(event).unwrap();
+        }
+        // The follow-up turn starts on its own after the first run ends.
+        provider.wait_for_request(1).await;
+        for event in text_events("second") {
+            provider.channel(1).send(event).unwrap();
+        }
+        harness.wait_for("\"stopReason\":\"stop\"").await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+
+        let queue = records
+            .iter()
+            .find(|record| record["type"] == json!("queue_update"))
+            .expect("queue_update while queued");
+        assert_eq!(queue["followUp"], json!(["and then"]));
+        assert_eq!(queue["steering"], json!([]));
+
+        assert_eq!(
+            events(&records)
+                .iter()
+                .filter(|event| *event == "agent_start")
+                .count(),
+            2,
+            "the follow-up ran as its own turn"
+        );
+        assert_eq!(provider.requests().len(), 2);
+    });
+}
+
+#[test]
+fn prompt_during_a_run_requires_a_streaming_behavior() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        harness.send(r#"{"type":"prompt","message":"one"}"#).await;
+        provider.wait_for_request(0).await;
+        harness.wait_for("\"agent_start\"").await;
+
+        harness
+            .send(r#"{"id":"q","type":"prompt","message":"two"}"#)
+            .await;
+        harness
+            .send(r#"{"id":"s","type":"prompt","message":"three","streamingBehavior":"steer"}"#)
+            .await;
+        harness
+            .send(r#"{"id":"set","type":"set_model","provider":"faux","modelId":"faux-1"}"#)
+            .await;
+        harness
+            .wait_for("cannot run while the agent is running")
+            .await;
+
+        for event in text_events("first") {
+            provider.channel(0).send(event).unwrap();
+        }
+        harness.wait_for("\"stopReason\":\"stop\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        let responses = responses(&records);
+
+        let plain = responses
+            .iter()
+            .find(|response| response["id"] == json!("q"))
+            .expect("queued prompt response");
+        assert_eq!(plain["success"], json!(false));
+        assert!(
+            plain["error"]
+                .as_str()
+                .unwrap()
+                .contains("pass streamingBehavior"),
+            "{}",
+            plain["error"]
+        );
+
+        let steer = responses
+            .iter()
+            .find(|response| response["id"] == json!("s"))
+            .unwrap();
+        assert_eq!(steer["success"], json!(false));
+        assert!(
+            steer["error"].as_str().unwrap().contains("steering"),
+            "{}",
+            steer["error"]
+        );
+
+        let set_model = responses
+            .iter()
+            .find(|response| response["id"] == json!("set"))
+            .unwrap();
+        assert_eq!(set_model["success"], json!(false));
+        assert!(
+            set_model["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot run while the agent is running"),
+            "{}",
+            set_model["error"]
+        );
+    });
+}
+
+#[test]
+fn get_state_during_a_run_reports_streaming() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        harness.send(r#"{"type":"prompt","message":"one"}"#).await;
+        provider.wait_for_request(0).await;
+        harness.wait_for("\"agent_start\"").await;
+        harness.send(r#"{"id":"state","type":"get_state"}"#).await;
+        harness.wait_for(r#""isStreaming":true"#).await;
+
+        for event in text_events("first") {
+            provider.channel(0).send(event).unwrap();
+        }
+        harness.wait_for("\"stopReason\":\"stop\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        let state = responses(&records)
+            .into_iter()
+            .find(|response| response["id"] == json!("state"))
+            .expect("get_state response");
+        assert_eq!(state["success"], json!(true));
+        assert_eq!(state["data"]["isStreaming"], json!(true));
+    });
+}
+
+#[test]
+fn image_prompts_are_rejected() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        harness
+        .send(r#"{"id":"img","type":"prompt","message":"look","images":[{"type":"image","data":"AA==","mimeType":"image/png"}]}"#)
+        .await;
+        harness.wait_for("does not support image input").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        let response = responses(&records)[0];
+        assert_eq!(response["id"], json!("img"));
+        assert_eq!(response["success"], json!(false));
+        assert!(provider.requests().is_empty(), "no provider traffic");
+    });
 }

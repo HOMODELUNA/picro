@@ -6,13 +6,16 @@
 
 use std::path::Path;
 
-use crate::config::Diagnostics;
 use crate::config::auth;
+use crate::config::{self, Diagnostics};
+use crate::error::AppError;
+use crate::model::resolve::{self, Selection};
 use crate::model::{Model, ThinkingLevel, thinking};
 use crate::modes::setup::PreparedBase;
-use crate::prompt::skills;
+use crate::prompt::{self, skills, templates};
 use crate::provider::Message;
 use crate::session::{self, Session, SessionSummary};
+use crate::tools::{self, ShellSettings, ToolSet};
 
 use super::UiState;
 use super::commands::{self, ModelMatchError};
@@ -169,6 +172,35 @@ pub fn cycle_thinking(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), S
     set_thinking(base, ui, current)
 }
 
+/// Append one user message to the transcript, the session, and the provider
+/// request.
+///
+/// Skill and prompt template expansion both route through this helper, so the
+/// expanded text is stored exactly once everywhere (spec sections 9.7/9.8).
+pub fn record_prompt(base: &mut PreparedBase, ui: &UiState, prompt: &str) -> Result<(), AppError> {
+    ui.transcript.borrow_mut().push_user(prompt);
+    base.session.append_user(prompt)?;
+    base.request.messages.push(Message::User {
+        content: prompt.to_string(),
+    });
+    Ok(())
+}
+
+/// Expand a typed `/name [args]` into the user message text when `name` is a
+/// loaded prompt template (spec section 9.8).
+///
+/// Built-in commands, skill commands, unsupported commands, and `!` input are
+/// never expanded, so a template can only claim a name that would otherwise be
+/// an unknown command. `None` leaves the caller's existing handling in place.
+pub fn expand_template(base: &PreparedBase, text: &str) -> Option<String> {
+    match commands::classify(text) {
+        commands::Input::Prompt(_) | commands::Input::Command(commands::Command::Unknown(_)) => {
+            templates::expand(text, &base.prompt_templates)
+        }
+        _ => None,
+    }
+}
+
 /// Resolve `/skill:<name> [args]` into the user message text.
 ///
 /// Returns `None` after reporting an error when the skill is unknown or its
@@ -196,6 +228,198 @@ pub fn expand_skill(
             None
         }
     }
+}
+
+/// `/reload`: reload settings, skills, prompt templates, and context files,
+/// then rebuild the system prompt without touching the conversation.
+///
+/// Everything that can fail is resolved before `base` is modified, so a broken
+/// `settings.json` or `models.json` leaves the previous configuration and
+/// resources intact. A model that no longer resolves after the settings reload
+/// keeps the previous model and credentials; the conversation is never dropped.
+pub fn reload_resources(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), String> {
+    let cli = base.cli.clone();
+    let cwd = base.context.cwd.clone();
+    let mut diagnostics = Diagnostics::new();
+    let config =
+        config::load(cli.agent_dir.as_deref(), &mut diagnostics).map_err(|err| err.to_string())?;
+
+    // Resolve every fallible piece first.
+    let tool_selection = tools::Selection::from_cli(&cli, config.settings.default_tools.as_deref());
+    let tool_set = ToolSet::from_selection(&tool_selection).map_err(|err| err.to_string())?;
+    let declarations = tool_set.declarations();
+    let skills = skills::load(
+        &config.agent_dir,
+        &cwd,
+        &cli.skill,
+        &config.settings.skills,
+        !cli.no_skills,
+        &mut diagnostics,
+    );
+    let prompt_templates = templates::load(
+        &config.agent_dir,
+        &cwd,
+        &cli.prompt_template,
+        &config.settings.prompts,
+        !cli.no_prompt_templates,
+        &mut diagnostics,
+    );
+    let options = prompt::options_from_cli(
+        &cli,
+        declarations.clone(),
+        &config.agent_dir,
+        cli.no_context_files,
+        skills.clone(),
+        &mut diagnostics,
+    )
+    .map_err(|err| err.to_string())?;
+    let section_list = prompt::sections(&options);
+    let system_prompt = prompt::build(&options);
+    let context_files = options
+        .project_context
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+
+    let mut warnings = Vec::new();
+
+    // Auth is reloaded first so model credentials can resolve against it.
+    let auth = match auth::AuthFile::load(&config.agent_dir) {
+        Ok(auth) => auth,
+        Err(err) => {
+            warnings.push(format!("kept the previous auth.json: {err}"));
+            base.auth.clone()
+        }
+    };
+
+    let selection = Selection {
+        provider: cli.provider.as_deref(),
+        model: cli.model.as_deref(),
+        models: cli.models.as_deref(),
+        thinking: cli.thinking,
+    };
+    let model_update = match resolve::select(&config.registry, &config.settings, &selection) {
+        Ok(selected) => {
+            match auth::resolve_with_process(&selected.model, &auth, cli.api_key.as_deref()) {
+                Ok(credentials) => Some((selected.model, credentials, selected.thinking)),
+                Err(err) => {
+                    warnings.push(format!(
+                        "kept the current model; credentials for {} could not be reloaded: {err}",
+                        selected.model.qualified_id()
+                    ));
+                    None
+                }
+            }
+        }
+        Err(err) => {
+            warnings.push(format!("kept the current model; {err}"));
+            None
+        }
+    };
+    let models =
+        match resolve::filter_candidates(&config.registry, &config.settings, cli.models.as_deref())
+        {
+            Ok(models) => Some(models.into_iter().cloned().collect::<Vec<_>>()),
+            Err(err) => {
+                warnings.push(format!("kept the current model list; {err}"));
+                None
+            }
+        };
+
+    let shell = ShellSettings::new(
+        config.settings.shell_path.clone(),
+        config.settings.shell_command_prefix.clone(),
+    );
+    let enable_skill_commands = config.settings.enable_skill_commands;
+    let hide_thinking_block = config.settings.hide_thinking_block;
+    let quiet_startup = config.settings.quiet_startup;
+
+    // From here on the reload succeeds; apply the new resources.
+    let changed = base
+        .session
+        .record_system_prompt(&section_list, &declarations)
+        .map_err(|err| err.to_string())?;
+
+    base.settings = config.settings;
+    base.auth = auth;
+    base.tools = tool_set;
+    base.request.tools = declarations;
+    base.skills = skills;
+    base.prompt_templates = prompt_templates;
+    base.context_files = context_files;
+    base.enable_skill_commands = enable_skill_commands;
+    base.hide_thinking_block = hide_thinking_block;
+    base.quiet_startup = quiet_startup;
+    if let Some(models) = models {
+        base.models = models;
+    }
+    let previous_model = base.request.model.clone();
+    if let Some((model, credentials, thinking)) = model_update {
+        base.request.model = model;
+        base.request.credentials = credentials;
+        base.request.thinking = thinking;
+    }
+    base.system_sections = section_list;
+    base.system_prompt = system_prompt.clone();
+
+    // Keep the conversation tail; only the system message is rebuilt.
+    match base.request.messages.first_mut() {
+        Some(Message::System { content }) => *content = system_prompt,
+        _ => base.request.messages.insert(
+            0,
+            Message::System {
+                content: system_prompt,
+            },
+        ),
+    }
+
+    base.context = base
+        .context
+        .clone()
+        .with_model(
+            base.request.model.provider.clone(),
+            base.request.model.id.clone(),
+            base.request.thinking,
+        )
+        .with_shell(shell);
+
+    ui.hide_thinking.set(hide_thinking_block);
+    ui.status.set_model(&base.request.model);
+    ui.status.set_context(&base.request.messages);
+    ui.completion.set_extras(commands::resource_candidates(
+        &base.skills,
+        &base.prompt_templates,
+        base.enable_skill_commands,
+    ));
+
+    for warning in warnings.iter().chain(diagnostics.messages()) {
+        ui.push(LineKind::Info, format!("warning: {warning}"));
+    }
+    if previous_model.qualified_id() != base.request.model.qualified_id() {
+        ui.push(
+            LineKind::Info,
+            format!(
+                "model: {}  thinking={}",
+                base.request.model.qualified_id(),
+                base.request.thinking.as_str()
+            ),
+        );
+    }
+    ui.push(
+        LineKind::Info,
+        format!(
+            "reloaded: {} skills, {} prompts, {} context files{}",
+            base.skills.len(),
+            base.prompt_templates.len(),
+            base.context_files.len(),
+            if changed {
+                "; system prompt updated"
+            } else {
+                ""
+            }
+        ),
+    );
+    Ok(())
 }
 
 fn skill_names(skills: &[skills::Skill]) -> String {
@@ -432,6 +656,7 @@ fn model_ids(models: &[Model]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Cli;
     use crate::config::auth::{AuthFile, Credentials};
     use crate::config::settings::Settings;
     use crate::model::{Api, Compat, Cost};
@@ -505,9 +730,11 @@ mod tests {
             session_dir,
             context_files: Vec::new(),
             skills: Vec::new(),
+            prompt_templates: Vec::new(),
             enable_skill_commands: true,
             hide_thinking_block: false,
             quiet_startup: crate::config::settings::QuietStartup::False,
+            cli: Cli::try_parse_normalized_from(["picro"]).unwrap(),
         };
         (root, base)
     }
@@ -878,5 +1105,198 @@ mod tests {
         resume_session(&mut base, &mut ui, &summary).unwrap();
         assert_eq!(base.session.id(), old_id);
         assert!(texts(&ui).join("\n").contains("already open"));
+    }
+    fn prompt_template(name: &str, content: &str) -> templates::PromptTemplate {
+        templates::PromptTemplate {
+            name: name.to_string(),
+            description: format!("{name} template"),
+            argument_hint: None,
+            content: content.to_string(),
+            path: std::path::PathBuf::from(format!("/prompts/{name}.md")),
+        }
+    }
+
+    #[test]
+    fn a_template_command_expands_into_exactly_one_user_message() {
+        let models = vec![model("alpha", "one", true)];
+        let (_root, mut base) = fixture(models.clone(), false);
+        let ui = ui(&models[0]);
+        base.prompt_templates
+            .push(prompt_template("greet", "Hello $1 and ${2:-everyone}."));
+
+        let expanded = expand_template(&base, "/greet world").expect("template expands");
+        assert_eq!(expanded, "Hello world and everyone.");
+
+        let request_before = base.request.messages.len();
+        let session_before = base.session.entries().len();
+        record_prompt(&mut base, &ui, &expanded).unwrap();
+
+        // Exactly one user message in both the request and the session.
+        assert_eq!(base.request.messages.len(), request_before + 1);
+        assert_eq!(base.session.entries().len(), session_before + 1);
+        match base.request.messages.last().unwrap() {
+            Message::User { content } => assert_eq!(content, "Hello world and everyone."),
+            other => panic!("expected a user message, got {other:?}"),
+        }
+        assert_eq!(
+            base.session
+                .entries()
+                .last()
+                .unwrap()
+                .message()
+                .and_then(|message| message.text())
+                .as_deref(),
+            Some("Hello world and everyone.")
+        );
+    }
+
+    #[test]
+    fn template_expansion_never_claims_builtin_skill_or_shell_input() {
+        let models = vec![model("alpha", "one", true)];
+        let (_root, base) = fixture(models.clone(), false);
+        let mut base = base;
+        for name in ["help", "reload", "skill:demo", "tree", "nope"] {
+            base.prompt_templates
+                .push(prompt_template(name, "expanded"));
+        }
+
+        for text in [
+            "/help",
+            "/reload",
+            "/skill:demo",
+            "/tree",
+            "!help",
+            "!!help",
+            "plain text",
+        ] {
+            assert_eq!(expand_template(&base, text), None, "{text} must not expand");
+        }
+
+        // Unknown slash commands with a matching template do expand.
+        assert_eq!(expand_template(&base, "/nope").as_deref(), Some("expanded"));
+        // The whole buffer is the argument string for multi-line input.
+        assert_eq!(
+            expand_template(&base, "/nope\nsecond line").as_deref(),
+            Some("expanded")
+        );
+    }
+
+    fn write_models_json(agent: &Path, id: &str) {
+        std::fs::create_dir_all(agent).unwrap();
+        let models = format!(
+            r#"{{"providers":{{"alpha":{{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","apiKey":"test-key","models":[{{"id":"{id}"}}]}}}}}}"#
+        );
+        std::fs::write(agent.join("models.json"), models).unwrap();
+    }
+
+    #[test]
+    fn reload_makes_a_new_prompt_template_available_and_keeps_the_conversation() {
+        let models = vec![model("alpha", "one", true)];
+        let (root, mut base) = fixture(models.clone(), true);
+        let agent = root.path().join("agent");
+        std::fs::create_dir_all(agent.join("prompts")).unwrap();
+        write_models_json(&agent, "one");
+        base.cli =
+            Cli::try_parse_normalized_from(["picro", "--agent-dir", agent.to_str().unwrap()])
+                .unwrap();
+
+        base.session.append_user("hello").unwrap();
+        base.request.messages.push(Message::User {
+            content: "hello".to_string(),
+        });
+        let session_id = base.session.id().to_string();
+        let mut ui = ui(&models[0]);
+
+        reload_resources(&mut base, &mut ui).unwrap();
+        assert!(base.prompt_templates.is_empty());
+        assert_eq!(base.session.id(), session_id);
+        assert_eq!(base.request.messages.len(), 2);
+        assert!(matches!(
+            &base.request.messages[1],
+            Message::User { content } if content == "hello"
+        ));
+
+        std::fs::write(
+            agent.join("prompts/greet.md"),
+            "---\ndescription: Say hi.\n---\n\nHi $1\n",
+        )
+        .unwrap();
+        reload_resources(&mut base, &mut ui).unwrap();
+
+        assert_eq!(base.prompt_templates.len(), 1);
+        assert_eq!(base.prompt_templates[0].name, "greet");
+        assert_eq!(base.session.id(), session_id);
+        assert_eq!(base.request.messages.len(), 2);
+        assert_eq!(
+            expand_template(&base, "/greet world").as_deref(),
+            Some("Hi world")
+        );
+
+        // Completion shows the new template immediately.
+        ui.editor.set_text("/gr");
+        ui.refresh_completion(&base.context.cwd);
+        assert_eq!(ui.completion.candidates()[0].text, "/greet ");
+        let text = texts(&ui).join("\n");
+        assert!(text.contains("reloaded:"), "{text}");
+        assert!(text.contains("1 prompts,"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_previous_configuration_and_conversation() {
+        let models = vec![model("alpha", "one", true)];
+        let (root, mut base) = fixture(models.clone(), true);
+        let agent = root.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("models.json"), "{ not json").unwrap();
+        base.cli =
+            Cli::try_parse_normalized_from(["picro", "--agent-dir", agent.to_str().unwrap()])
+                .unwrap();
+        base.session.append_user("hello").unwrap();
+        base.request.messages.push(Message::User {
+            content: "hello".to_string(),
+        });
+
+        let settings_before = base.settings.clone();
+        let session_id = base.session.id().to_string();
+        let messages_before = base.request.messages.clone();
+        let mut ui = ui(&models[0]);
+
+        let err = reload_resources(&mut base, &mut ui).unwrap_err();
+        assert!(err.contains("models.json"), "{err}");
+        assert_eq!(base.settings, settings_before);
+        assert_eq!(base.session.id(), session_id);
+        assert_eq!(base.request.messages, messages_before);
+        assert!(base.prompt_templates.is_empty());
+    }
+
+    #[test]
+    fn reload_keeps_the_current_model_when_it_no_longer_resolves() {
+        let models = vec![model("alpha", "one", true)];
+        let (root, mut base) = fixture(models.clone(), false);
+        let agent = root.path().join("agent");
+        write_models_json(&agent, "two");
+        base.cli = Cli::try_parse_normalized_from([
+            "picro",
+            "--agent-dir",
+            agent.to_str().unwrap(),
+            "--model",
+            "alpha/one",
+        ])
+        .unwrap();
+        let mut ui = ui(&models[0]);
+
+        reload_resources(&mut base, &mut ui).unwrap();
+
+        assert_eq!(base.request.model.qualified_id(), "alpha/one");
+        assert_eq!(
+            base.models
+                .iter()
+                .map(Model::qualified_id)
+                .collect::<Vec<_>>(),
+            ["alpha/two"]
+        );
+        let text = texts(&ui).join("\n");
+        assert!(text.contains("kept the current model"));
+        assert!(text.contains("warning:"));
     }
 }

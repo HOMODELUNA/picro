@@ -55,6 +55,9 @@ pub struct Settings {
     /// `enableSkillCommands`: show `/skill:<name>` in command completion.
     /// Manually typed skill commands work either way (spec section 9.7).
     pub enable_skill_commands: bool,
+    /// `prompts`: additional prompt template files or directories. User and
+    /// project lists are concatenated by [`merge`] (spec sections 5.2 and 9.8).
+    pub prompts: Vec<String>,
 }
 
 impl Default for Settings {
@@ -73,6 +76,7 @@ impl Default for Settings {
             quiet_startup: QuietStartup::False,
             skills: Vec::new(),
             enable_skill_commands: true,
+            prompts: Vec::new(),
         }
     }
 }
@@ -135,6 +139,7 @@ struct RawSettings {
     quiet_startup: Option<Value>,
     skills: Option<Vec<String>>,
     enable_skill_commands: Option<bool>,
+    prompts: Option<Vec<String>>,
 }
 
 /// Load `<agent-dir>/settings.json`; a missing file means defaults.
@@ -329,6 +334,7 @@ pub fn parse(value: &Value, diagnostics: &mut Diagnostics) -> Result<Settings, A
         quiet_startup,
         skills: raw.skills.unwrap_or_default(),
         enable_skill_commands: raw.enable_skill_commands.unwrap_or(true),
+        prompts: raw.prompts.unwrap_or_default(),
     })
 }
 
@@ -460,17 +466,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_skill_settings_with_command_completion_enabled_by_default() {
+    fn parses_skill_and_prompt_settings_with_command_completion_enabled_by_default() {
         let (settings, warnings) = parse_json(json!({}));
         assert!(settings.skills.is_empty());
+        assert!(settings.prompts.is_empty());
         assert!(settings.enable_skill_commands);
         assert!(warnings.is_empty());
 
         let (settings, warnings) = parse_json(json!({
             "skills": ["skills/extra", "/abs/skill/SKILL.md"],
+            "prompts": ["prompts/extra", "/abs/prompt.md"],
             "enableSkillCommands": false
         }));
         assert_eq!(settings.skills, ["skills/extra", "/abs/skill/SKILL.md"]);
+        assert_eq!(settings.prompts, ["prompts/extra", "/abs/prompt.md"]);
         assert!(!settings.enable_skill_commands);
         assert!(warnings.is_empty());
     }

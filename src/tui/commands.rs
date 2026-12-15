@@ -11,6 +11,7 @@ use std::fmt;
 use crate::model::{Model, ThinkingLevel};
 use crate::prompt::DynamicCommand;
 use crate::prompt::skills::Skill;
+use crate::prompt::templates::PromptTemplate;
 
 /// One slash command that is implemented in this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "show session information",
     },
     CommandSpec {
+        name: "reload",
+        description: "reload settings, skills, prompts, and AGENTS.md",
+    },
+    CommandSpec {
         name: "quit",
         description: "exit picro",
     },
@@ -72,6 +77,8 @@ pub enum Command {
     Resume,
     Name(Option<String>),
     Session,
+    /// `/reload`: reload settings, skills, prompt templates, and context files.
+    Reload,
     /// `/skill:<name> [args]`: load a skill file as a user message.
     Skill {
         name: String,
@@ -140,6 +147,7 @@ fn parse_command(rest: &str) -> Command {
         "resume" => Command::Resume,
         "name" => Command::Name(argument),
         "session" => Command::Session,
+        "reload" => Command::Reload,
         "quit" | "exit" => Command::Quit,
         name if UNSUPPORTED.contains(&name) => Command::Unsupported(name.to_string()),
         name => Command::Unknown(name.to_string()),
@@ -175,15 +183,24 @@ pub fn command_candidates_with(token: &str, extras: &[DynamicCommand]) -> Vec<Co
     builtin.chain(dynamic).collect()
 }
 
-/// Dynamic command candidates for the current run.
+/// Dynamic command candidates for the current run: skills (when
+/// `enableSkillCommands` is on) followed by prompt templates.
 ///
 /// `enableSkillCommands: false` hides skills from completion but does not
-/// disable `/skill:<name>` typed by hand. Prompt templates will be added here.
-pub fn resource_candidates(skills: &[Skill], enable_skill_commands: bool) -> Vec<DynamicCommand> {
-    if !enable_skill_commands {
-        return Vec::new();
-    }
-    crate::prompt::skills::command_candidates(skills)
+/// disable `/skill:<name>` typed by hand. `--no-prompt-templates` leaves
+/// `templates` empty, which hides them here as well.
+pub fn resource_candidates(
+    skills: &[Skill],
+    templates: &[PromptTemplate],
+    enable_skill_commands: bool,
+) -> Vec<DynamicCommand> {
+    let mut candidates = if enable_skill_commands {
+        crate::prompt::skills::command_candidates(skills)
+    } else {
+        Vec::new()
+    };
+    candidates.extend(crate::prompt::templates::command_candidates(templates));
+    candidates
 }
 
 /// One completion overlay candidate.
@@ -284,6 +301,7 @@ pub fn help_lines() -> Vec<String> {
     }
     lines.push(format!("  /{:<10} not supported", UNSUPPORTED.join(", /")));
     lines.push("  /skill:<name> [args]  load a skill's SKILL.md as a user message".to_string());
+    lines.push("  /<name> [args]  expand a prompt template from prompts/".to_string());
     lines.push("shortcuts:".to_string());
     lines.push(
         "  Enter send · Ctrl+J newline · Tab complete · Esc abort · Ctrl+C exit · Ctrl+D exit"
@@ -369,6 +387,7 @@ mod tests {
         );
         assert_eq!(classify("/quit"), Input::Command(Command::Quit));
         assert_eq!(classify("/exit"), Input::Command(Command::Quit));
+        assert_eq!(classify("/reload"), Input::Command(Command::Reload));
     }
 
     #[test]
@@ -493,6 +512,16 @@ mod tests {
         assert!(command_candidates("/zz").is_empty());
     }
 
+    fn template(name: &str, description: &str) -> PromptTemplate {
+        PromptTemplate {
+            name: name.to_string(),
+            description: description.to_string(),
+            argument_hint: None,
+            content: String::new(),
+            path: std::path::PathBuf::from(format!("/prompts/{name}.md")),
+        }
+    }
+
     #[test]
     fn skill_candidates_respect_enable_skill_commands() {
         let skills = vec![Skill {
@@ -501,17 +530,72 @@ mod tests {
             location: std::path::PathBuf::from("/skills/code-review/SKILL.md"),
             disable_model_invocation: true,
         }];
+        let templates = vec![template("greet", "Say hello.")];
 
-        let candidates = resource_candidates(&skills, true);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].name, "skill:code-review");
+        let candidates = resource_candidates(&skills, &templates, true);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.name.as_str())
+                .collect::<Vec<_>>(),
+            ["skill:code-review", "greet"]
+        );
+        assert_eq!(candidates[1].description, "Say hello.");
 
         // Disabled only removes completion; `/skill:` typing still parses.
-        assert!(resource_candidates(&skills, false).is_empty());
+        let candidates = resource_candidates(&skills, &templates, false);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.name.as_str())
+                .collect::<Vec<_>>(),
+            ["greet"]
+        );
         assert!(matches!(
             classify("/skill:code-review"),
             Input::Command(Command::Skill { .. })
         ));
+    }
+
+    #[test]
+    fn prompt_templates_appear_in_completion_and_no_prompt_templates_hides_them() {
+        let templates = vec![
+            template("greet", "Say hello."),
+            template("review", "Review the changes."),
+        ];
+
+        let candidates = command_candidates_with("/", &resource_candidates(&[], &templates, true));
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.text == "/greet ")
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.text == "/review ")
+        );
+
+        // `--no-prompt-templates` loads no templates, so nothing is offered.
+        let hidden = resource_candidates(&[], &[], true);
+        assert!(
+            command_candidates_with("/", &hidden)
+                .iter()
+                .all(|candidate| {
+                    !candidate.text.starts_with("/greet") && !candidate.text.starts_with("/review")
+                })
+        );
+        assert_eq!(
+            candidates_for_prefix("/gr", &resource_candidates(&[], &templates, true)),
+            ["/greet "]
+        );
+    }
+
+    fn candidates_for_prefix(prefix: &str, extras: &[DynamicCommand]) -> Vec<String> {
+        command_candidates_with(prefix, extras)
+            .into_iter()
+            .map(|candidate| candidate.text)
+            .collect()
     }
 
     #[test]

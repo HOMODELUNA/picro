@@ -11,7 +11,7 @@ use crate::error::AppError;
 pub use crate::model::ThinkingLevel;
 
 /// picro command line.
-#[derive(Debug, Parser)]
+#[derive(Debug, Parser, Clone)]
 #[command(
     name = "picro",
     version,

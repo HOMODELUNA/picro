@@ -285,6 +285,22 @@ mod tests {
     }
 
     #[test]
+    fn prompt_template_commands_complete_until_they_are_disabled() {
+        let extras = vec![DynamicCommand {
+            name: "greet".to_string(),
+            description: "Say hello.".to_string(),
+        }];
+
+        let candidates = candidates_for_with("/gr", 0, Path::new("/nowhere"), &extras);
+        assert_eq!(labels(&candidates), ["/greet"]);
+        assert_eq!(candidates[0].text, "/greet ");
+        assert_eq!(candidates[0].description, "Say hello.");
+
+        // `--no-prompt-templates` loads no templates, leaving the extras empty.
+        assert!(candidates_for_with("/gr", 0, Path::new("/nowhere"), &[]).is_empty());
+    }
+
+    #[test]
     fn dynamic_candidates_are_capped_with_the_builtins() {
         let extras = (0..8)
             .map(|index| DynamicCommand {

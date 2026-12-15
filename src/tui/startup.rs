@@ -7,6 +7,21 @@ use crate::config::settings::QuietStartup;
 /// Shortcut hint shown by the full summary and by `quietStartup: "header"`.
 pub const SHORTCUT_HINT: &str = "keys: Enter send · Ctrl+J newline · Ctrl+O expand tool output · Ctrl+T thinking · Ctrl+L models · Shift+Tab thinking level · Tab complete · Esc abort · Ctrl+C exit · Ctrl+D exit";
 
+/// Dynamic resource counts shown by the startup summary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResourceCounts {
+    /// Loaded skills (spec section 9.7).
+    pub skills: usize,
+    /// Loaded prompt templates (spec section 9.8).
+    pub prompts: usize,
+}
+
+impl ResourceCounts {
+    pub fn new(skills: usize, prompts: usize) -> Self {
+        Self { skills, prompts }
+    }
+}
+
 /// Values rendered into the startup summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupInfo {
@@ -21,6 +36,8 @@ pub struct StartupInfo {
     pub context_files: Vec<String>,
     /// Number of loaded skills (spec section 9.7).
     pub skills: usize,
+    /// Number of loaded prompt templates (spec section 9.8).
+    pub prompts: usize,
 }
 
 impl StartupInfo {
@@ -31,7 +48,7 @@ impl StartupInfo {
         session_id: &str,
         session_file: Option<&Path>,
         context_files: &[std::path::PathBuf],
-        skills: usize,
+        resources: ResourceCounts,
     ) -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -47,7 +64,8 @@ impl StartupInfo {
                 .filter_map(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
                 .collect(),
-            skills,
+            skills: resources.skills,
+            prompts: resources.prompts,
         }
     }
 
@@ -67,7 +85,7 @@ impl StartupInfo {
             format!("session: {}  {}", self.session_id, self.session),
             format!(
                 "resources: {}",
-                resource_summary(&self.context_files, self.skills)
+                resource_summary(&self.context_files, self.skills, self.prompts)
             ),
         ]
     }
@@ -86,12 +104,11 @@ pub fn lines(info: &StartupInfo, quiet: QuietStartup) -> Vec<String> {
     }
 }
 
-/// `AGENTS.md, 2 skills, 0 prompts`; prompt template counts arrive with a later
-/// ticket and stay zero in this build.
-fn resource_summary(context_files: &[String], skills: usize) -> String {
+/// `AGENTS.md, 2 skills, 3 prompts` (spec section 11.7).
+fn resource_summary(context_files: &[String], skills: usize, prompts: usize) -> String {
     let mut parts = context_files.to_vec();
     parts.push(format!("{skills} skills"));
-    parts.push("0 prompts".to_string());
+    parts.push(format!("{prompts} prompts"));
     parts.join(", ")
 }
 
@@ -108,7 +125,7 @@ mod tests {
             "0190-session",
             None,
             &[PathBuf::from("/work/AGENTS.md")],
-            2,
+            ResourceCounts::new(2, 3),
         )
     }
 
@@ -121,7 +138,7 @@ mod tests {
                 "picro v0.1.0  openai/gpt-5.1  thinking=medium",
                 "cwd: /work",
                 "session: 0190-session  in-memory",
-                "resources: AGENTS.md, 2 skills, 0 prompts",
+                "resources: AGENTS.md, 2 skills, 3 prompts",
                 SHORTCUT_HINT,
             ]
         );
@@ -162,7 +179,7 @@ mod tests {
             "s1",
             Some(Path::new("/work/sessions/s1.jsonl")),
             &[],
-            0,
+            ResourceCounts::default(),
         );
         assert!(info.lines()[2].contains("/work/sessions/s1.jsonl"));
         assert_eq!(info.lines()[3], "resources: 0 skills, 0 prompts");

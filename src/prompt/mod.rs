@@ -8,6 +8,7 @@
 pub mod context_files;
 pub mod docs;
 pub mod skills;
+pub mod templates;
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +25,8 @@ pub const TOOLS_FOOTER: &str = "Additional tools may be available.";
 
 /// A dynamically discovered slash command, offered by command completion.
 ///
-/// Skills provide `skill:<name>` entries today; prompt templates will add more
-/// without changing the completion seam.
+/// Skills provide `skill:<name>` entries and prompt templates provide
+/// `/<name>` entries without changing the completion seam.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicCommand {
     /// Command name without the leading `/`.

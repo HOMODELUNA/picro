@@ -65,7 +65,7 @@ fn startup_lines(ui: &UiState) {
             "s1",
             None,
             &[std::path::PathBuf::from("/work/AGENTS.md")],
-            0,
+            super::startup::ResourceCounts::default(),
         ),
         crate::config::settings::QuietStartup::False,
     ) {
@@ -108,7 +108,7 @@ fn quiet_startup_true_keeps_only_the_header() {
             "s1",
             None,
             &[],
-            0,
+            super::startup::ResourceCounts::default(),
         ),
         crate::config::settings::QuietStartup::True,
     ) {
@@ -131,7 +131,7 @@ fn quiet_startup_header_keeps_the_header_and_the_hint() {
             "s1",
             None,
             &[],
-            0,
+            super::startup::ResourceCounts::default(),
         ),
         crate::config::settings::QuietStartup::Header,
     ) {

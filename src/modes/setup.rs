@@ -67,11 +67,16 @@ pub struct PreparedBase {
     pub context_files: Vec<PathBuf>,
     /// Skills loaded for the system prompt and `/skill:<name>` commands.
     pub skills: Vec<prompt::skills::Skill>,
+    /// Prompt templates loaded for `/<name>` expansion and completion.
+    pub prompt_templates: Vec<prompt::templates::PromptTemplate>,
     /// `enableSkillCommands`: whether `/skill:<name>` commands appear in
     /// completion. Manually typed skill commands work either way.
     pub enable_skill_commands: bool,
     pub hide_thinking_block: bool,
     pub quiet_startup: QuietStartup,
+    /// The parsed command line, kept so `/reload` can rerun discovery with the
+    /// same flags without reopening the session.
+    pub cli: Cli,
 }
 
 /// Read stdin when it is redirected, otherwise report no piped input.
@@ -102,6 +107,14 @@ pub fn prepare(
     let messages = collect_messages(stdin.as_deref(), &cli.positionals)?;
 
     let mut base = prepare_base(cli, diagnostics)?;
+    // Prompt templates expand in print/JSON mode too, so a `/<name> args`
+    // message is the same normal user message as in the TUI (spec 9.8).
+    let messages = messages
+        .into_iter()
+        .map(|message| {
+            prompt::templates::expand(&message, &base.prompt_templates).unwrap_or(message)
+        })
+        .collect::<Vec<_>>();
     let mut user_messages = Vec::with_capacity(messages.len());
     for message in messages {
         let timestamp = session::now_ms();
@@ -158,6 +171,14 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         &cli.skill,
         &config.settings.skills,
         !cli.no_skills,
+        diagnostics,
+    );
+    let prompt_templates = prompt::templates::load(
+        &config.agent_dir,
+        &cwd,
+        &cli.prompt_template,
+        &config.settings.prompts,
+        !cli.no_prompt_templates,
         diagnostics,
     );
     let prompt_options = prompt::options_from_cli(
@@ -249,9 +270,11 @@ pub fn prepare_base(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<Prepared
         session_dir,
         context_files,
         skills,
+        prompt_templates,
         enable_skill_commands,
         hide_thinking_block,
         quiet_startup,
+        cli: cli.clone(),
     })
 }
 

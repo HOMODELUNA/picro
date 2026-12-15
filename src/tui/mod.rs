@@ -160,13 +160,14 @@ pub async fn run(
         base.session.id(),
         base.session.file(),
         &base.context_files,
-        base.skills.len(),
+        startup::ResourceCounts::new(base.skills.len(), base.prompt_templates.len()),
     );
     for line in startup::lines(&info, base.quiet_startup) {
         ui.push(LineKind::Startup, line);
     }
     ui.completion.set_extras(commands::resource_candidates(
         &base.skills,
+        &base.prompt_templates,
         base.enable_skill_commands,
     ));
     if !initial_input.is_empty() {
@@ -227,8 +228,12 @@ pub async fn run(
                     PendingResult::Cancelled | PendingResult::None => {}
                 }
 
-                match commands::classify(&text) {
+                let input = commands::classify(&text);
+                match input {
                     Input::Prompt(prompt) => {
+                        // A multi-line prompt may still start with a template
+                        // command; expansion keeps the rest of the text as args.
+                        let prompt = actions::expand_template(&base, &prompt).unwrap_or(prompt);
                         submit_prompt(
                             provider,
                             &mut base,
@@ -259,7 +264,21 @@ pub async fn run(
                         }
                     }
                     Input::Command(command) => {
-                        if dispatch_command(command, &mut base, &mut ui, &mut pending) {
+                        // An unknown slash command may be a prompt template; a
+                        // built-in or unsupported command always wins.
+                        if let Some(prompt) = actions::expand_template(&base, &text) {
+                            submit_prompt(
+                                provider,
+                                &mut base,
+                                &mut ui,
+                                &mut terminal,
+                                &mut events,
+                                &mut ticker,
+                                &mut sigint,
+                                prompt,
+                            )
+                            .await?;
+                        } else if dispatch_command(command, &mut base, &mut ui, &mut pending) {
                             break;
                         }
                     }
@@ -380,8 +399,8 @@ fn apply_pending(
 }
 
 /// Append one user message to the transcript, session, and provider request,
-/// then run a turn. Skill command expansion reuses this path so the expanded
-/// text is a normal user message everywhere (spec section 9.7).
+/// then run a turn. Skill and prompt template expansion reuse this path so the
+/// expanded text is a normal user message everywhere (spec sections 9.7/9.8).
 #[allow(clippy::too_many_arguments)]
 async fn submit_prompt(
     provider: &dyn Provider,
@@ -393,13 +412,9 @@ async fn submit_prompt(
     sigint: &mut Sigint,
     prompt: String,
 ) -> Result<(), AppError> {
-    ui.transcript.borrow_mut().push_user(&prompt);
-
-    // The session and the provider request each receive the user message once.
-    base.session.append_user(&prompt)?;
-    base.request.messages.push(Message::User {
-        content: prompt.clone(),
-    });
+    // The transcript, session, and provider request each receive the user
+    // message once.
+    actions::record_prompt(base, ui, &prompt)?;
 
     let outcome = run_turn(
         provider,
@@ -498,6 +513,11 @@ fn dispatch_command(
             }
         }
         Command::Session => actions::session_info(base, ui),
+        Command::Reload => {
+            if let Err(err) = actions::reload_resources(base, ui) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
         // `/skill` messages are expanded and submitted by the event loop before
         // static dispatch (they need to run an agent turn).
         Command::Skill { .. } => {}

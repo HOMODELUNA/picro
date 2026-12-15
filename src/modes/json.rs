@@ -284,15 +284,15 @@ impl<'a> JsonMode<'a> {
 
     /// Translate one provider stream event into `assistantMessageEvent` values.
     ///
-    /// pi translates the provider's `start`/`done`/`error` events into
-    /// `message_start`/`message_end` rather than `message_update`, so only
-    /// content-block deltas reach the wire here (spec section 12.2). The
-    /// provider's block ends are authoritative, so a `text_start`,
-    /// `thinking_start`, or `toolcall_start` is synthesized when the provider
-    /// jumps straight to a delta or an end.
+    /// `start` marks the provider stream beginning; content-block deltas follow.
+    /// Terminal `done`/`error` updates are emitted from [`Observer::message_end`]
+    /// because they carry the authoritative message. The provider's block ends
+    /// are authoritative, so a `text_start`, `thinking_start`, or
+    /// `toolcall_start` is synthesized when the provider jumps straight to a
+    /// delta or an end.
     fn updates(&self, event: &StreamEvent) -> Vec<Value> {
         match event {
-            StreamEvent::Start => Vec::new(),
+            StreamEvent::Start => vec![json!({ "type": "start" })],
             StreamEvent::TextDelta { index, delta } => {
                 let mut updates = Vec::new();
                 if self.mark_started(*index) {
@@ -438,6 +438,30 @@ impl Observer for JsonMode<'_> {
             &result.usage,
             result.timestamp,
         );
+
+        let terminal = match result.stop_reason {
+            Some(StopReason::Aborted) => json!({
+                "type": "error",
+                "reason": "aborted",
+                "error": message,
+            }),
+            _ if result.error_message.is_some()
+                || result.stop_reason == Some(StopReason::Error) =>
+            {
+                json!({ "type": "error", "reason": "error", "error": message })
+            }
+            Some(reason) => json!({
+                "type": "done",
+                "reason": reason.as_str(),
+                "message": message,
+            }),
+            None => json!({ "type": "error", "reason": "error", "error": message }),
+        };
+        self.emit(json!({
+            "type": "message_update",
+            "usage": self.usage(&result.usage),
+            "assistantMessageEvent": terminal,
+        }));
 
         self.emit_message("message_end", &message);
         self.run_messages.borrow_mut().push(message.clone());

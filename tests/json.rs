@@ -305,6 +305,8 @@ fn a_text_turn_emits_the_documented_event_order() {
             "message_update",
             "message_update",
             "message_update",
+            "message_update",
+            "message_update",
             "message_end",
             "turn_end",
             "agent_end",
@@ -323,7 +325,7 @@ fn a_text_turn_emits_the_documented_event_order() {
     assert_eq!(pending["content"], json!([]));
     assert_eq!(pending["stopReason"], "pending");
 
-    let update_types = events[6..10]
+    let update_types = events[6..12]
         .iter()
         .map(|event| {
             // `message_update` is delta-only: no cumulative message or partial.
@@ -337,13 +339,26 @@ fn a_text_turn_emits_the_documented_event_order() {
         .collect::<Vec<_>>();
     assert_eq!(
         update_types,
-        ["text_start", "text_delta", "text_delta", "text_end"]
+        [
+            "start",
+            "text_start",
+            "text_delta",
+            "text_delta",
+            "text_end",
+            "done"
+        ]
     );
-    assert_eq!(events[6]["assistantMessageEvent"]["contentIndex"], json!(0));
-    assert_eq!(events[7]["assistantMessageEvent"]["delta"], "Hel");
-    assert_eq!(events[9]["assistantMessageEvent"]["content"], "Hello");
+    assert_eq!(events[6]["assistantMessageEvent"]["type"], "start");
+    assert_eq!(events[7]["assistantMessageEvent"]["contentIndex"], json!(0));
+    assert_eq!(events[8]["assistantMessageEvent"]["delta"], "Hel");
+    assert_eq!(events[10]["assistantMessageEvent"]["content"], "Hello");
+    assert_eq!(events[11]["assistantMessageEvent"]["reason"], "stop");
+    assert_eq!(
+        events[11]["assistantMessageEvent"]["message"],
+        events[12]["message"]
+    );
 
-    let assistant = &events[10]["message"];
+    let assistant = &events[12]["message"];
     assert_eq!(assistant["role"], "assistant");
     assert_eq!(
         assistant["content"],
@@ -358,17 +373,17 @@ fn a_text_turn_emits_the_documented_event_order() {
     assert_eq!(assistant["usage"]["totalTokens"], 9);
 
     // `message_end` is authoritative; `turn_end` repeats that message.
-    assert_eq!(&events[11]["message"], assistant);
-    assert_eq!(events[11]["toolResults"], json!([]));
+    assert_eq!(&events[13]["message"], assistant);
+    assert_eq!(events[13]["toolResults"], json!([]));
 
-    let agent_end = &events[12];
+    let agent_end = &events[14];
     assert_eq!(agent_end["willRetry"], false);
     let messages = agent_end["messages"].as_array().expect("messages array");
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0], *user_start);
     assert_eq!(messages[1], *assistant);
 
-    assert_eq!(events[13]["aborted"], false);
+    assert_eq!(events[15]["aborted"], false);
 }
 
 #[test]
@@ -559,6 +574,7 @@ fn a_provider_error_ends_with_an_error_message_and_exit_one() {
             "message_start",
             "message_update",
             "message_update",
+            "message_update",
             "message_end",
             "turn_end",
             "agent_end",
@@ -566,7 +582,16 @@ fn a_provider_error_ends_with_an_error_message_and_exit_one() {
         ]
     );
 
-    let assistant = &events[8]["message"];
+    assert_eq!(events[6]["assistantMessageEvent"]["type"], "text_start");
+    assert_eq!(events[7]["assistantMessageEvent"]["type"], "text_delta");
+    assert_eq!(events[8]["assistantMessageEvent"]["type"], "error");
+    assert_eq!(events[8]["assistantMessageEvent"]["reason"], "error");
+    assert_eq!(
+        events[8]["assistantMessageEvent"]["error"],
+        events[9]["message"]
+    );
+
+    let assistant = &events[9]["message"];
     assert_eq!(assistant["role"], "assistant");
     assert_eq!(assistant["stopReason"], "error");
     assert_eq!(assistant["errorMessage"], "boom");
@@ -575,11 +600,11 @@ fn a_provider_error_ends_with_an_error_message_and_exit_one() {
         json!([{ "type": "text", "text": "partial" }])
     );
 
-    assert_eq!(events[9]["message"], *assistant);
-    assert_eq!(events[9]["toolResults"], json!([]));
-    assert_eq!(events[10]["type"], "agent_end");
-    assert_eq!(events[10]["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(events[11]["aborted"], false);
+    assert_eq!(events[10]["message"], *assistant);
+    assert_eq!(events[10]["toolResults"], json!([]));
+    assert_eq!(events[11]["type"], "agent_end");
+    assert_eq!(events[11]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(events[12]["aborted"], false);
 }
 
 #[test]

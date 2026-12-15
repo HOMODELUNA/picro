@@ -1,10 +1,10 @@
 //! Startup summary and shortcut hint (spec section 11.7).
 
 use std::path::Path;
-
-use ratatui::style::{Color, Modifier, Style};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::markdown::{self, StyledLine, StyledSpan};
+use super::theme::DARK;
 use crate::config::settings::QuietStartup;
 
 /// Shortcut hint shown by the full summary and by `quietStartup: "header"`.
@@ -114,6 +114,17 @@ pub struct HeaderState {
     pub show_hint: bool,
     pub show_resources: bool,
     pub resources_expanded: bool,
+    /// Identity of this header instance, used by the Fullscreen document
+    /// cache. Every construction gets a fresh value, so replacing the header
+    /// can never reuse a stale cached document.
+    revision: u64,
+}
+
+/// Monotonic source for [`HeaderState::revision`].
+static NEXT_HEADER_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_header_revision() -> u64 {
+    NEXT_HEADER_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
 impl HeaderState {
@@ -124,13 +135,20 @@ impl HeaderState {
             show_hint: !matches!(quiet, QuietStartup::True),
             show_resources: matches!(quiet, QuietStartup::False),
             resources_expanded: false,
+            revision: next_header_revision(),
         }
+    }
+
+    /// Cache identity of this header; see [`Self::revision`].
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Toggle the loaded-resources block. Mouse and key bindings land in
     /// TUI-09; this ticket only owns the state and the rendering.
     pub fn toggle_resources(&mut self) -> bool {
         self.resources_expanded = !self.resources_expanded;
+        self.revision = next_header_revision();
         self.resources_expanded
     }
 
@@ -140,8 +158,8 @@ impl HeaderState {
             return Vec::new();
         };
         let width = width.max(1);
-        let title = Style::default().add_modifier(Modifier::BOLD);
-        let dim = Style::default().fg(Color::DarkGray);
+        let title = DARK.title();
+        let dim = DARK.muted();
 
         let mut lines = Vec::new();
         let header = vec![

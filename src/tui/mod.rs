@@ -30,6 +30,7 @@ pub mod shell;
 pub mod startup;
 pub mod status;
 pub mod terminal;
+pub mod theme;
 pub mod tool_render;
 pub mod tools;
 pub mod transcript;
@@ -115,6 +116,9 @@ pub struct UiState {
     /// Fullscreen per-card tool expansion state, keyed by tool card id.
     /// `Ctrl+O` toggles it so tool height changes never move a scrolled view.
     pub tools_expanded: RefCell<tool_render::ToolExpandState>,
+    /// Cached Fullscreen document and per-block physical lines. Scrolling
+    /// reuses them instead of re-laying the whole history every frame.
+    pub document_cache: RefCell<render::DocumentCache>,
     /// Shared with the observer: retry callbacks update the editor border.
     pub activity: Rc<Cell<activity::Activity>>,
     /// Spinner frame, advanced by [`UiState::tick`].
@@ -142,6 +146,7 @@ impl UiState {
             hit_regions: Vec::new(),
             thinking: RefCell::new(blocks::ThinkingState::new()),
             tools_expanded: RefCell::new(tool_render::ToolExpandState::new()),
+            document_cache: RefCell::new(render::DocumentCache::default()),
             activity: Rc::new(Cell::new(activity::Activity::Idle)),
             spinner_frame: 0,
             startup_quiet: QuietStartup::default(),

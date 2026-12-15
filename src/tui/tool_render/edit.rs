@@ -9,10 +9,11 @@
 //! The diff is capped at [`PREVIEW_LINES`] rows until `Ctrl+O` expands the
 //! card, so one large edit cannot swallow the transcript.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use serde_json::Value;
 
 use super::super::markdown::StyledLine;
+use super::super::theme::DARK;
 use super::{
     ToolExecution, ToolState, body_card, header_line, hint_style, indented, more_lines_hint,
     preview_lines,
@@ -93,13 +94,11 @@ fn diff_body(diff: &str, width: usize, expanded: bool) -> Vec<StyledLine> {
 /// Style of one diff row, chosen by its leading marker.
 fn diff_style(row: &str) -> Style {
     match row.as_bytes().first() {
-        Some(b'+') => Style::default().fg(Color::Green),
-        Some(b'-') => Style::default().fg(Color::Red),
+        Some(b'+') => DARK.diff_add(),
+        Some(b'-') => DARK.diff_remove(),
         // Unified patch hunk headers (`@@`).
-        Some(b'@') => Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-        _ => Style::default().fg(Color::DarkGray),
+        Some(b'@') => DARK.diff_hunk(),
+        _ => DARK.diff_context(),
     }
 }
 
@@ -162,9 +161,9 @@ mod tests {
         assert_eq!(texts(&lines)[1], "   1 fn main() {");
         assert!(texts(&lines).contains(&"  +3     let b = 3;".to_string()));
 
-        assert_eq!(style_of(&lines, "+3").fg, Some(Color::Green));
-        assert_eq!(style_of(&lines, "-3").fg, Some(Color::Red));
-        assert_eq!(style_of(&lines, " 1 fn main").fg, Some(Color::DarkGray));
+        assert_eq!(style_of(&lines, "+3").fg, DARK.diff_add().fg);
+        assert_eq!(style_of(&lines, "-3").fg, DARK.diff_remove().fg);
+        assert_eq!(style_of(&lines, " 1 fn main").fg, DARK.diff_context().fg);
     }
 
     #[test]
@@ -186,7 +185,7 @@ mod tests {
             "{:?}",
             texts(&lines)
         );
-        assert_eq!(style_of(&lines, "Could not find").fg, Some(Color::Red));
+        assert_eq!(style_of(&lines, "Could not find").fg, DARK.tool_error().fg);
     }
 
     #[test]
@@ -236,7 +235,7 @@ mod tests {
         assert!(texts(&lines)[0].starts_with("✓ edit src/main.rs @1"));
         assert!(texts(&lines).contains(&"  -old".to_string()));
         assert!(texts(&lines).contains(&"  +new".to_string()));
-        assert_eq!(style_of(&lines, "@@").fg, Some(Color::Cyan));
+        assert_eq!(style_of(&lines, "@@").fg, DARK.diff_hunk().fg);
     }
 
     #[test]

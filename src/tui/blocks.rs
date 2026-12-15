@@ -11,9 +11,10 @@
 
 use std::collections::BTreeMap;
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 
 use super::markdown::{self, StyledLine, StyledSpan};
+use super::theme::DARK;
 use super::transcript::LineKind;
 
 /// Marker that prefixes an expanded thinking block.
@@ -24,9 +25,7 @@ pub const THINKING_COLLAPSED: &str = "▸ thinking";
 
 /// Gray italic style of a thinking block (spec section 11.6).
 pub fn thinking_style() -> Style {
-    Style::default()
-        .fg(Color::DarkGray)
-        .add_modifier(Modifier::ITALIC)
+    DARK.thinking()
 }
 
 /// Per-block collapse state for thinking blocks.
@@ -63,6 +62,17 @@ impl ThinkingState {
     /// Number of blocks with a recorded state.
     pub fn len(&self) -> usize {
         self.collapsed.len()
+    }
+
+    /// Recorded collapse states as `(block id, collapsed)` pairs.
+    ///
+    /// The Fullscreen document cache compares this small snapshot to decide
+    /// whether a collapse toggle invalidates the cached layout.
+    pub fn entries(&self) -> Vec<(usize, bool)> {
+        self.collapsed
+            .iter()
+            .map(|(block, collapsed)| (*block, *collapsed))
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -116,9 +126,9 @@ pub fn summary_title(kind: LineKind) -> Option<&'static str> {
 /// Color of one summary block kind.
 pub fn summary_style(kind: LineKind) -> Style {
     match kind {
-        LineKind::Compaction => Style::default().fg(Color::Magenta),
-        LineKind::BranchSummary => Style::default().fg(Color::Cyan),
-        _ => Style::default(),
+        LineKind::Compaction => DARK.summary_compaction(),
+        LineKind::BranchSummary => DARK.summary_branch(),
+        _ => DARK.text(),
     }
 }
 
@@ -138,10 +148,10 @@ pub fn summary(kind: LineKind, text: &str, width: usize) -> Vec<StyledLine> {
 /// Color of one status block kind.
 pub fn status_style(kind: LineKind) -> Style {
     match kind {
-        LineKind::Error | LineKind::Truncated => Style::default().fg(Color::Red),
-        LineKind::Aborted | LineKind::Warning => Style::default().fg(Color::Yellow),
-        LineKind::Info => Style::default().fg(Color::Green),
-        _ => Style::default(),
+        LineKind::Error | LineKind::Truncated => DARK.error(),
+        LineKind::Aborted | LineKind::Warning => DARK.warning(),
+        LineKind::Info => DARK.info(),
+        _ => DARK.text(),
     }
 }
 
@@ -218,8 +228,8 @@ mod tests {
                     span.style.add_modifier.contains(Modifier::ITALIC),
                     "{span:?}"
                 );
-                if span.style.fg != Some(Color::Cyan) {
-                    assert_eq!(span.style.fg, Some(Color::DarkGray), "{span:?}");
+                if span.style.fg != DARK.inline_code().fg {
+                    assert_eq!(span.style.fg, DARK.thinking().fg, "{span:?}");
                 }
             }
         }
@@ -233,7 +243,7 @@ mod tests {
             lines[0]
                 .spans
                 .iter()
-                .any(|span| span.text == "code" && span.style.fg == Some(Color::Cyan))
+                .any(|span| span.text == "code" && span.style.fg == DARK.inline_code().fg)
         );
     }
 
@@ -241,7 +251,7 @@ mod tests {
     fn collapsed_thinking_is_one_dim_summary_line() {
         let lines = thinking("one\ntwo\n\nthree", 40, true);
         assert_eq!(texts(&lines), ["▸ thinking (3 lines)"]);
-        assert_eq!(lines[0].spans[0].style.fg, Some(Color::DarkGray));
+        assert_eq!(lines[0].spans[0].style.fg, DARK.thinking().fg);
         assert!(
             lines[0].spans[0]
                 .style
@@ -273,7 +283,7 @@ mod tests {
             40,
         );
         assert_eq!(error[0].text(), "✗ error: a long provider failure that");
-        assert_eq!(error[0].spans[0].style.fg, Some(Color::Red));
+        assert_eq!(error[0].spans[0].style.fg, DARK.error().fg);
         assert!(error.len() > 1);
         for line in &error {
             assert!(line.width() <= 40, "{}", line.text());
@@ -283,20 +293,20 @@ mod tests {
 
         let warning = status(LineKind::Warning, "warning: kept the old file", 40);
         assert_eq!(warning[0].text(), "! warning: kept the old file");
-        assert_eq!(warning[0].spans[0].style.fg, Some(Color::Yellow));
+        assert_eq!(warning[0].spans[0].style.fg, DARK.warning().fg);
 
         let aborted = status(LineKind::Aborted, "aborted", 40);
         assert_eq!(aborted[0].text(), "■ aborted");
-        assert_eq!(aborted[0].spans[0].style.fg, Some(Color::Yellow));
+        assert_eq!(aborted[0].spans[0].style.fg, DARK.warning().fg);
 
         let truncated = status(LineKind::Truncated, "response was truncated", 40);
         assert_eq!(truncated[0].text(), "… response was truncated");
-        assert_eq!(truncated[0].spans[0].style.fg, Some(Color::Red));
+        assert_eq!(truncated[0].spans[0].style.fg, DARK.error().fg);
 
         // `info` keeps the Inline text shape: no marker, green text.
         let info = status(LineKind::Info, "context 12%", 40);
         assert_eq!(texts(&info), ["context 12%"]);
-        assert_eq!(info[0].spans[0].style.fg, Some(Color::Green));
+        assert_eq!(info[0].spans[0].style.fg, DARK.info().fg);
     }
 
     #[test]

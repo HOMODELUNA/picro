@@ -106,7 +106,7 @@ mod tests {
         assert!(texts(&failed)[0].starts_with("✗ bash $ false"));
         assert_eq!(texts(&failed)[1], "  Command exited with code 1");
         for span in &failed[1].spans {
-            assert_eq!(span.style.fg, Some(ratatui::style::Color::Red));
+            assert_eq!(span.style.fg, crate::tui::theme::DARK.tool_error().fg);
         }
 
         let empty = render(&tool("true", "", false, 2), 80, false);

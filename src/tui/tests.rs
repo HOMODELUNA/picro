@@ -1059,10 +1059,11 @@ enum FullscreenScenario {
     PendingCollapsed,
     Replay,
     Resume,
+    NoColor,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::Startup,
         Self::Transcript,
         Self::Scrolled,
@@ -1090,6 +1091,7 @@ impl FullscreenScenario {
         Self::PendingCollapsed,
         Self::Replay,
         Self::Resume,
+        Self::NoColor,
     ];
 
     fn name(self) -> &'static str {
@@ -1121,6 +1123,7 @@ impl FullscreenScenario {
             Self::PendingCollapsed => "pending-collapsed",
             Self::Replay => "replay",
             Self::Resume => "resume",
+            Self::NoColor => "no-color",
         }
     }
 
@@ -1353,6 +1356,25 @@ impl FullscreenScenario {
                 }
                 drop(session);
                 drop(fixture_dir);
+            }
+            Self::NoColor => {
+                ui.no_color = true;
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("show the theme without color");
+                ui.transcript.borrow_mut().push_multiline(
+                    LineKind::Assistant,
+                    "## Theme tokens\n\nInk `inline code` and **bold** stay readable.\n\n```\nfn main() { println!(\"hi\"); }\n```",
+                );
+                let call = bash_call("cargo test tui");
+                finish_tool(
+                    &ui,
+                    &call,
+                    "running 164 tests\ntest result: ok",
+                    false,
+                    1_500,
+                );
+                ui.push(LineKind::Warning, "warning: no color is set");
             }
         }
         ui
@@ -1851,6 +1873,211 @@ fn fullscreen_no_color_keeps_the_dock_structure() {
     assert!(plain_text.contains('─'));
     assert!(plain_text.contains("~/src/picro (feat/tui) • parity run"));
     assert!(plain_text.contains("openai/gpt-5.1 • medium"));
+}
+
+/// Every cell of a buffer, so `NO_COLOR` can be checked without a terminal.
+fn colored_cells(buffer: &ratatui::buffer::Buffer) -> usize {
+    let area = buffer.area;
+    let mut colored = 0;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &buffer[(x, y)];
+            if cell.fg != Color::Reset || cell.bg != Color::Reset {
+                colored += 1;
+            }
+        }
+    }
+    colored
+}
+
+#[test]
+fn fullscreen_no_color_drops_every_color_but_keeps_structure_and_modifiers() {
+    let mut ui = FullscreenScenario::NoColor.state();
+
+    let backend = TestBackend::new(120, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| render::draw_fullscreen(frame, &mut ui))
+        .unwrap();
+    let plain = golden::frame_text(terminal.backend().buffer());
+    assert_eq!(colored_cells(terminal.backend().buffer()), 0);
+
+    // Structure survives: editor borders, footer, markers, and code content.
+    assert!(plain.contains('─'));
+    assert!(plain.contains("▸ resources"));
+    assert!(plain.contains("✓ bash $ cargo test tui"));
+    assert!(plain.contains("! warning: no color is set"));
+    assert!(plain.contains("fn main() { println!(\"hi\"); }"));
+    assert!(plain.contains("~/src/picro (feat/tui) • parity run"));
+    assert!(plain.contains("openai/gpt-5.1 • medium"));
+
+    ui.no_color = false;
+    let (colored, _) = fullscreen_snapshot(&mut ui, 120, 40);
+    // Colors are the only difference: the visible text is identical.
+    assert_eq!(colored, plain);
+}
+
+#[test]
+fn fullscreen_narrow_layout_keeps_the_header_footer_and_editor_apart() {
+    let mut ui = FullscreenScenario::Startup.state();
+    ui.transcript.borrow_mut().push_user("narrow terminal");
+    ui.transcript
+        .borrow_mut()
+        .push(LineKind::Assistant, "short answer");
+    let (text, cursor) = fullscreen_snapshot(&mut ui, 40, 15);
+    let frame = rows(&text);
+    assert_eq!(frame.len(), 15, "every frame row is drawn");
+
+    let header = frame
+        .iter()
+        .position(|row| row.starts_with("picro v0.1.0"))
+        .expect("header is rendered");
+    let editor_top = frame
+        .iter()
+        .position(|row| row.starts_with('─'))
+        .expect("editor top border is rendered");
+    let footer = &frame[13..];
+
+    // Header rows, then transcript rows, then the editor, then the footer.
+    assert!(
+        header < editor_top,
+        "header at {header}, editor at {editor_top}"
+    );
+    assert!(editor_top + 2 < 13, "editor ends above the footer");
+    assert!(frame[editor_top + 2].starts_with('─'));
+    assert!(frame[14].contains("openai/gpt-5.1"));
+    assert!(footer[0].starts_with("~/src/picro"));
+    assert!(cursor.y > editor_top as u16 && cursor.y < 13);
+    assert_eq!(
+        dock::dock_layout(15, dock::DockRequest::new(1, 0)).footer,
+        2
+    );
+}
+
+#[test]
+fn tiny_terminals_keep_the_editor_and_the_key_status() {
+    for height in [8u16, 7, 6, 5, 4] {
+        let mut ui = FullscreenScenario::Transcript.state();
+        let (text, _) = fullscreen_snapshot(&mut ui, 40, height);
+        let frame = rows(&text);
+        assert_eq!(frame.len(), height as usize, "{height}");
+        let layout = dock::dock_layout(
+            height,
+            dock::DockRequest::new(ui.editor.wrapped_line_count(38), ui.completion.len()),
+        );
+        assert!(layout.editor > 0, "{height}: editor kept");
+        assert!(
+            height - layout.height() >= dock::MIN_TRANSCRIPT_ROWS,
+            "{height}: transcript kept"
+        );
+        // The footer keeps both rows only from eight rows up; below that the
+        // one remaining row is the usage/model status.
+        let expected_footer = if height >= dock::FOOTER_TWO_LINE_ROWS {
+            2
+        } else {
+            1
+        };
+        assert_eq!(layout.footer, expected_footer, "{height}");
+        assert!(
+            frame[height as usize - 1].contains("openai/gpt-5.1"),
+            "{height}: key status row is {}",
+            frame[height as usize - 1]
+        );
+        // The editor sits directly above the footer, and its top border is
+        // drawn whenever the editor block is tall enough.
+        if layout.editor_has_borders() {
+            let editor_top = frame
+                .iter()
+                .position(|row| row.starts_with('─'))
+                .unwrap_or_else(|| panic!("{height}: no editor border"));
+            assert!(
+                editor_top < height as usize - expected_footer as usize,
+                "{height}: editor above footer"
+            );
+        }
+    }
+
+    // A three-row terminal still keeps one editor row and the status row.
+    let mut ui = FullscreenScenario::Transcript.state();
+    let (text, _) = fullscreen_snapshot(&mut ui, 40, 3);
+    let frame = rows(&text);
+    assert_eq!(frame.len(), 3);
+    assert_eq!(dock::dock_layout(3, dock::DockRequest::new(1, 0)).editor, 1);
+}
+
+/// A transcript large enough to expose per-frame relayout.
+fn thousand_block_ui() -> UiState {
+    let mut ui = ui(false, false);
+    ui.mode = ViewportMode::Fullscreen;
+    ui.footer = golden_footer();
+    {
+        let mut transcript = ui.transcript.borrow_mut();
+        for index in 0..1_000 {
+            transcript.push_user(&format!("question {index}"));
+            transcript.push_multiline(
+                LineKind::Assistant,
+                &format!("answer {index}\n\n- point {index}\n- detail {index}"),
+            );
+        }
+    }
+    ui
+}
+
+#[test]
+fn a_thousand_blocks_scroll_without_relaying_history() {
+    let mut ui = thousand_block_ui();
+    let first = render::fullscreen_lines(&ui, 80);
+    assert!(first.len() > 4_000, "{} lines", first.len());
+
+    // The first draw measures twice: once at the full width, and again one
+    // column narrower because the transcript overflows and needs a scrollbar.
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| render::draw_fullscreen(frame, &mut ui))
+        .unwrap();
+    let after_first = ui.document_cache.borrow().block_renders();
+    assert_eq!(after_first, 4_000, "two widths, one layout per block each");
+    assert_eq!(ui.document_cache.borrow().document_count(), 2);
+
+    // Scrolling only reuses the cached document.
+    let started = std::time::Instant::now();
+    for _ in 0..100 {
+        ui.scroll.scroll_up(3);
+        terminal
+            .draw(|frame| render::draw_fullscreen(frame, &mut ui))
+            .unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(
+        ui.document_cache.borrow().block_renders(),
+        after_first,
+        "a scrolled frame re-laid out history"
+    );
+    assert_eq!(
+        ui.document_cache.borrow().document_count(),
+        2,
+        "scrolling reuses the cached documents"
+    );
+    // A loose ceiling: the deterministic assertion above is the real check.
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "100 scrolled frames took {elapsed:?}"
+    );
+
+    // A streaming delta re-renders only the streaming block, once per cached
+    // measured width.
+    ui.transcript
+        .borrow_mut()
+        .stream(LineKind::Assistant, "live token");
+    terminal
+        .draw(|frame| render::draw_fullscreen(frame, &mut ui))
+        .unwrap();
+    assert_eq!(
+        ui.document_cache.borrow().block_renders(),
+        after_first + 2,
+        "streaming re-laid out unrelated blocks"
+    );
 }
 
 #[test]

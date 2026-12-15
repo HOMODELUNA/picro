@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::status::{Status, format_cost, format_tokens};
+use super::theme::Theme;
 
 /// Footer rows reserved by the dock.
 pub const ROWS: u16 = 2;
@@ -284,17 +284,14 @@ fn segment_width(segments: &[Segment]) -> usize {
 }
 
 fn segment_spans(segments: &[Segment], no_color: bool) -> Vec<Span<'static>> {
+    let theme = Theme::new(no_color);
     segments
         .iter()
         .map(|segment| {
-            let style = if no_color {
-                Style::default()
-            } else {
-                match segment.level {
-                    Some(ContextLevel::Warning) => Style::default().fg(Color::Yellow),
-                    Some(ContextLevel::Error) => Style::default().fg(Color::Red),
-                    Some(ContextLevel::Normal) | None => Style::default(),
-                }
+            let style = match segment.level {
+                Some(ContextLevel::Warning) => theme.warning(),
+                Some(ContextLevel::Error) => theme.error(),
+                Some(ContextLevel::Normal) | None => theme.text(),
             };
             Span::styled(segment.text.clone(), style)
         })
@@ -308,11 +305,7 @@ pub fn lines(
     width: usize,
     no_color: bool,
 ) -> [Line<'static>; 2] {
-    let dim = if no_color {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+    let dim = Theme::new(no_color).muted();
 
     let location = truncate_text(&location_text(state), width);
     let location_line = Line::from(Span::styled(location, dim));
@@ -341,17 +334,22 @@ pub fn lines(
 }
 
 /// Render both footer lines into `area`.
+///
+/// The dock shrinks the footer to one row on a very short terminal. That row
+/// is the usage/model side, because the model and context percentage are the
+/// critical status while the location line is repeated by the session itself.
 pub fn draw(frame: &mut Frame, area: Rect, state: &FooterState, status: &Status, no_color: bool) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let rows = lines(state, status, area.width as usize, no_color);
-    let text = Text::from(
-        rows.iter()
-            .take(area.height as usize)
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
+    let shown = if area.height >= ROWS {
+        rows.to_vec()
+    } else {
+        let skip = (ROWS - area.height) as usize;
+        rows.iter().skip(skip).cloned().collect()
+    };
+    let text = Text::from(shown);
     Paragraph::new(text).render(area, frame.buffer_mut());
 }
 
@@ -359,6 +357,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &FooterState, status: &Status,
 mod tests {
     use super::*;
     use crate::model::{Api, Compat, Cost, Model};
+    use ratatui::style::Style;
 
     fn model() -> Model {
         Model {
@@ -570,7 +569,7 @@ mod tests {
             colored[1]
                 .spans
                 .iter()
-                .any(|span| span.style.fg == Some(Color::Yellow)),
+                .any(|span| span.style.fg == Theme::new(false).warning().fg),
             "context percentage is highlighted as a warning"
         );
         warning.context_tokens = 9_500;
@@ -579,7 +578,7 @@ mod tests {
             colored[1]
                 .spans
                 .iter()
-                .any(|span| span.style.fg == Some(Color::Red)),
+                .any(|span| span.style.fg == Theme::new(false).error().fg),
             "context percentage is highlighted as an error"
         );
     }

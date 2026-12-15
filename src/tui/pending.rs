@@ -10,9 +10,10 @@
 //! it. Rendering is pure, so the row count used by the dock layout and the
 //! snapshot tests come from the same function.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 
 use super::markdown::{self, StyledLine, StyledSpan};
+use super::theme::DARK;
 
 /// Most rows the dock gives the pending block before it truncates.
 pub const MAX_PENDING_ROWS: u16 = 6;
@@ -121,13 +122,11 @@ impl PendingState {
 }
 
 fn header_style() -> Style {
-    Style::default()
-        .fg(Color::Yellow)
-        .add_modifier(Modifier::BOLD)
+    DARK.pending_header()
 }
 
 fn number_style() -> Style {
-    Style::default().fg(Color::DarkGray)
+    DARK.list_marker()
 }
 
 #[cfg(test)]

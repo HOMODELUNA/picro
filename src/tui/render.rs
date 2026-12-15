@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 
@@ -24,8 +24,9 @@ use super::footer;
 use super::markdown::{self, StyledLine, StyledSpan};
 use super::mouse::{HitRegion, HitTarget};
 use super::status::Status;
+use super::theme::Theme;
 use super::tool_render;
-use super::transcript::{Line as TranscriptLine, LineKind, TAIL_LINES, Transcript};
+use super::transcript::{self, Line as TranscriptLine, LineKind, TAIL_LINES, Transcript};
 use super::viewport::Scrollbar;
 
 /// Row allocation inside the fixed inline viewport.
@@ -48,7 +49,7 @@ pub struct Layout {
 /// `hits` record which document rows belong to a tool card, a thinking block,
 /// or the header/resources block. The renderer stores the regions on
 /// [`UiState`] so a mouse click can be resolved without knowing the layout.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FullscreenDocument {
     pub lines: Vec<StyledLine>,
     pub hits: Vec<HitRegion>,
@@ -283,11 +284,7 @@ fn draw_editor_border(
     right: Option<&str>,
     no_color: bool,
 ) {
-    let border_style = if no_color {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+    let border_style = Theme::new(no_color).border();
     let row = Rect {
         x: area.x,
         y,
@@ -337,6 +334,100 @@ fn text_width(text: &str) -> u16 {
     u16::try_from(unicode_width::UnicodeWidthStr::width(text)).unwrap_or(u16::MAX)
 }
 
+/// Content identity of a cached Fullscreen document, independent of width.
+///
+/// The transcript revision covers appended lines, streaming deltas, and tool
+/// results. The header revision covers `/resume` replacement and a resources
+/// toggle. The two small maps cover per-block thinking collapse and per-card
+/// tool expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocumentKey {
+    revision: u64,
+    header: u64,
+    thinking: Vec<(usize, bool)>,
+    expanded: Vec<(usize, bool)>,
+}
+
+/// Cache key of one physical block layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockKey {
+    width: usize,
+    id: usize,
+    kind: u8,
+    collapsed: bool,
+}
+
+/// Cache key of one rendered tool card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ToolKey {
+    width: usize,
+    id: usize,
+    expanded: bool,
+    state: u8,
+}
+
+/// Assembled Fullscreen documents and the cached physical lines behind them.
+///
+/// Scrolling never re-lays a block: the document for a width is reused until
+/// the transcript revision, the header, or a collapse state changes. A
+/// streaming block is the only part re-rendered per frame, so a long history
+/// costs one cached lookup per block instead of a Markdown layout.
+#[derive(Debug, Default)]
+pub struct DocumentCache {
+    key: Option<DocumentKey>,
+    documents: Vec<(usize, FullscreenDocument)>,
+    blocks: BTreeMap<BlockKey, Vec<StyledLine>>,
+    tools: BTreeMap<ToolKey, Vec<StyledLine>>,
+    block_renders: usize,
+}
+
+impl DocumentCache {
+    /// Number of block/card layouts performed since the cache was created.
+    ///
+    /// Tests use this as a deterministic cache-hit signal instead of timing.
+    pub fn block_renders(&self) -> usize {
+        self.block_renders
+    }
+
+    /// Cached document count; at most one per measured width.
+    pub fn document_count(&self) -> usize {
+        self.documents.len()
+    }
+
+    fn prepare(&mut self, ui: &UiState) {
+        let revision = ui.transcript.borrow().revision();
+        let key = DocumentKey {
+            revision,
+            header: ui.header.revision(),
+            thinking: ui.thinking.borrow().entries(),
+            expanded: ui.tools_expanded.borrow().entries(),
+        };
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.documents.clear();
+        }
+    }
+
+    fn cached_document(&self, width: usize) -> Option<FullscreenDocument> {
+        self.documents
+            .iter()
+            .find(|(cached, _)| *cached == width)
+            .map(|(_, document)| document.clone())
+    }
+
+    fn store_document(&mut self, width: usize, document: FullscreenDocument) {
+        self.documents.push((width, document));
+        // A frame measures at most two widths (with and without the scrollbar
+        // column). Keeping a small window bounds memory without thrashing.
+        while self.documents.len() > MAX_CACHED_DOCUMENTS {
+            self.documents.remove(0);
+        }
+    }
+}
+
+/// Cached document widths kept per content revision.
+const MAX_CACHED_DOCUMENTS: usize = 4;
+
 /// Render the Fullscreen document: the startup header and loaded resources
 /// followed by the transcript blocks.
 ///
@@ -357,7 +448,26 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
 /// [`super::UiState::apply_mouse`] after mapping the screen row through the
 /// scroll view. Keeping the mapping separate from the draw means a click can
 /// never change the editor buffer.
+///
+/// The assembled document and every finished block layout are cached on
+/// [`super::UiState`], so a scroll-only frame returns the previous document.
 pub fn fullscreen_document(ui: &UiState, width: usize) -> FullscreenDocument {
+    let width = width.max(1);
+    let mut cache = ui.document_cache.borrow_mut();
+    cache.prepare(ui);
+    if let Some(document) = cache.cached_document(width) {
+        return document;
+    }
+    let document = build_fullscreen_document(ui, width, &mut cache);
+    cache.store_document(width, document.clone());
+    document
+}
+
+fn build_fullscreen_document(
+    ui: &UiState,
+    width: usize,
+    cache: &mut DocumentCache,
+) -> FullscreenDocument {
     let width = width.max(1);
     let mut document = FullscreenDocument::default();
 
@@ -374,7 +484,7 @@ pub fn fullscreen_document(ui: &UiState, width: usize) -> FullscreenDocument {
     }
 
     let transcript = ui.transcript.borrow();
-    let blocks = transcript.blocks();
+    let blocks = transcript.blocks_shared();
     let tools = transcript.tools();
 
     // Tool cards claim the block ids of their Inline call/result lines. The
@@ -395,21 +505,20 @@ pub fn fullscreen_document(ui: &UiState, width: usize) -> FullscreenDocument {
     let thinking = ui.thinking.borrow();
     let mut previous: Option<LineKind> = None;
 
-    for block in blocks {
+    for block in blocks.iter() {
         if let Some(&index) = owners.get(&block.id) {
             previous = Some(block.kind);
             if anchors.get(&block.id) != Some(&index) {
                 continue;
             }
+            let tool = &tools[index];
+            let is_expanded = expanded.is_expanded(tool.id);
             separate_block(&mut document.lines);
             let start = document.lines.len();
-            document.lines.extend(tool_render::render(
-                &tools[index],
-                width,
-                expanded.is_expanded(tools[index].id),
-            ));
+            let card = cached_tool_lines(cache, tool, width, is_expanded);
+            document.lines.extend(card);
             document.hits.push(HitRegion::new(
-                HitTarget::Tool(tools[index].id),
+                HitTarget::Tool(tool.id),
                 start..document.lines.len(),
             ));
             // Cards are separated from the next block by one blank row; the
@@ -427,51 +536,16 @@ pub fn fullscreen_document(ui: &UiState, width: usize) -> FullscreenDocument {
         previous = Some(block.kind);
 
         let start = document.lines.len();
-        match block.kind {
-            LineKind::User => {
-                document
-                    .lines
-                    .extend(markdown::user_message(&block.text, width));
-            }
-            LineKind::Assistant => {
-                document.lines.extend(markdown::render(&block.text, width));
-            }
-            LineKind::Thinking => {
-                let collapsed = thinking.is_collapsed(block.id);
-                document
-                    .lines
-                    .extend(blocks::thinking(&block.text, width, collapsed));
-                // A collapsed summary row stays clickable, so the same click
-                // that folded the block can expand it again.
-                if document.lines.len() > start {
-                    document.hits.push(HitRegion::new(
-                        HitTarget::Thinking(block.id),
-                        start..document.lines.len(),
-                    ));
-                }
-            }
-            kind @ (LineKind::Compaction | LineKind::BranchSummary) => {
-                document
-                    .lines
-                    .extend(blocks::summary(kind, &block.text, width));
-            }
-            kind if blocks::is_status(kind) => {
-                document
-                    .lines
-                    .extend(blocks::status(kind, &block.text, width));
-            }
-            kind => {
-                let style = line_style(kind, false);
-                for part in block.text.split('\n') {
-                    if part.is_empty() {
-                        document.lines.push(StyledLine::blank());
-                    } else {
-                        document
-                            .lines
-                            .extend(markdown::wrap(&[StyledSpan::styled(part, style)], width));
-                    }
-                }
-            }
+        let collapsed = block.kind == LineKind::Thinking && thinking.is_collapsed(block.id);
+        let lines = cached_block_lines(cache, block, width, collapsed);
+        document.lines.extend(lines);
+        // A collapsed summary row stays clickable, so the same click that
+        // folded the block can expand it again.
+        if block.kind == LineKind::Thinking && document.lines.len() > start {
+            document.hits.push(HitRegion::new(
+                HitTarget::Thinking(block.id),
+                start..document.lines.len(),
+            ));
         }
     }
 
@@ -491,6 +565,81 @@ pub fn fullscreen_document(ui: &UiState, width: usize) -> FullscreenDocument {
         .hits
         .retain(|region| region.lines.start < region.lines.end);
     document
+}
+
+/// Physical lines of one block, from the cache when the block is finished.
+fn cached_block_lines(
+    cache: &mut DocumentCache,
+    block: &transcript::Block,
+    width: usize,
+    collapsed: bool,
+) -> Vec<StyledLine> {
+    let key = BlockKey {
+        width,
+        id: block.id,
+        kind: block.kind as u8,
+        collapsed,
+    };
+    // Only the streaming block can change between frames, so it always
+    // re-renders while finished blocks are immutable and cacheable.
+    if !block.streaming {
+        if let Some(lines) = cache.blocks.get(&key) {
+            return lines.clone();
+        }
+    }
+    cache.block_renders += 1;
+    let lines = render_block(block, width, collapsed);
+    if !block.streaming {
+        cache.blocks.insert(key, lines.clone());
+    }
+    lines
+}
+
+/// Render one block's Markdown or status shape at `width` columns.
+fn render_block(block: &transcript::Block, width: usize, collapsed: bool) -> Vec<StyledLine> {
+    match block.kind {
+        LineKind::User => markdown::user_message(&block.text, width),
+        LineKind::Assistant => markdown::render(&block.text, width),
+        LineKind::Thinking => blocks::thinking(&block.text, width, collapsed),
+        kind @ (LineKind::Compaction | LineKind::BranchSummary) => {
+            blocks::summary(kind, &block.text, width)
+        }
+        kind if blocks::is_status(kind) => blocks::status(kind, &block.text, width),
+        kind => {
+            let style = line_style(kind, false);
+            let mut lines = Vec::new();
+            for part in block.text.split('\n') {
+                if part.is_empty() {
+                    lines.push(StyledLine::blank());
+                } else {
+                    lines.extend(markdown::wrap(&[StyledSpan::styled(part, style)], width));
+                }
+            }
+            lines
+        }
+    }
+}
+
+/// Rendered tool card, cached until its state, expansion, or width changes.
+fn cached_tool_lines(
+    cache: &mut DocumentCache,
+    tool: &tool_render::ToolExecution,
+    width: usize,
+    expanded: bool,
+) -> Vec<StyledLine> {
+    let key = ToolKey {
+        width,
+        id: tool.id,
+        expanded,
+        state: tool.state as u8,
+    };
+    if let Some(lines) = cache.tools.get(&key) {
+        return lines.clone();
+    }
+    cache.block_renders += 1;
+    let lines = tool_render::render(tool, width, expanded);
+    cache.tools.insert(key, lines.clone());
+    lines
 }
 
 /// Whether a block keeps one blank row before it in the Fullscreen document.
@@ -571,11 +720,7 @@ fn styled_line(line: &StyledLine, width: usize, no_color: bool) -> Line<'static>
         .spans
         .iter()
         .map(|span| {
-            let style = if no_color {
-                without_colors(span.style)
-            } else {
-                span.style
-            };
+            let style = Theme::new(no_color).apply(span.style);
             Span::styled(span.text.clone(), style)
         })
         .collect::<Vec<_>>();
@@ -583,11 +728,7 @@ fn styled_line(line: &StyledLine, width: usize, no_color: bool) -> Line<'static>
     if let Some(background) = line.background {
         let used = line.width().min(width);
         if used < width {
-            let style = if no_color {
-                Style::default()
-            } else {
-                Style::default().bg(background)
-            };
+            let style = Theme::new(no_color).background(background);
             spans.push(Span::styled(" ".repeat(width - used), style));
         }
     }
@@ -595,26 +736,13 @@ fn styled_line(line: &StyledLine, width: usize, no_color: bool) -> Line<'static>
     Line::from(spans)
 }
 
-fn without_colors(style: Style) -> Style {
-    let mut plain = Style::new().add_modifier(style.add_modifier);
-    plain.sub_modifier = style.sub_modifier;
-    plain
-}
-
 fn draw_scrollbar(buf: &mut Buffer, area: Rect, bar: Scrollbar, no_color: bool) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let track_style = if no_color {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let thumb_style = if no_color {
-        Style::default()
-    } else {
-        Style::default().fg(Color::Gray)
-    };
+    let theme = Theme::new(no_color);
+    let track_style = theme.border();
+    let thumb_style = theme.scrollbar_thumb();
     let x = area.right() - 1;
     for row in 0..area.height as usize {
         let in_thumb = row >= bar.start && row < bar.start + bar.len;
@@ -682,18 +810,9 @@ fn draw_completion(buf: &mut Buffer, area: Rect, completion: &CompletionState, n
     // text visible after the description.
     Clear.render(area, buf);
 
-    let selected_style = if no_color {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    };
-    let description_style = if no_color {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+    let theme = Theme::new(no_color);
+    let selected_style = theme.completion_selected();
+    let description_style = theme.completion_description();
 
     // On a very short viewport the overlay may have fewer rows than there are
     // candidates. Show the window that contains the selected row instead of
@@ -741,38 +860,26 @@ pub fn transcript_line(line: &TranscriptLine, no_color: bool) -> Line<'static> {
 }
 
 fn line_style(kind: LineKind, no_color: bool) -> Style {
-    if no_color {
-        return match kind {
-            LineKind::User => Style::default().add_modifier(Modifier::BOLD),
-            _ => Style::default(),
-        };
-    }
-
+    let theme = Theme::new(no_color);
     match kind {
-        LineKind::Startup => Style::default(),
-        LineKind::Info => Style::default().fg(Color::Green),
-        LineKind::Warning | LineKind::Aborted => Style::default().fg(Color::Yellow),
-        LineKind::User => Style::default().add_modifier(Modifier::BOLD),
-        LineKind::Assistant => Style::default(),
+        LineKind::Startup => theme.text(),
+        LineKind::Info => theme.info(),
+        LineKind::Warning | LineKind::Aborted => theme.warning(),
+        LineKind::User => theme.user(),
+        LineKind::Assistant => theme.assistant(),
         // Inline keeps the v1 dark thinking lines; the gray italic block style
         // belongs to the Fullscreen thinking block (see `blocks::thinking`).
-        LineKind::Thinking => Style::default().fg(Color::DarkGray),
-        LineKind::Tool => Style::default().fg(Color::Yellow),
-        LineKind::ToolResult => Style::default(),
-        LineKind::Compaction => Style::default().fg(Color::Magenta),
-        LineKind::BranchSummary => Style::default().fg(Color::Cyan),
-        LineKind::ToolError | LineKind::Error | LineKind::Truncated => {
-            Style::default().fg(Color::Red)
-        }
+        LineKind::Thinking => theme.muted(),
+        LineKind::Tool => theme.tool_pending(),
+        LineKind::ToolResult => theme.text(),
+        LineKind::Compaction => theme.summary_compaction(),
+        LineKind::BranchSummary => theme.summary_branch(),
+        LineKind::ToolError | LineKind::Error | LineKind::Truncated => theme.error(),
     }
 }
 
 fn status_style(no_color: bool) -> Style {
-    if no_color {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
-    }
+    Theme::new(no_color).muted()
 }
 
 /// Helper for tests and callers that need to know the viewport height cap.

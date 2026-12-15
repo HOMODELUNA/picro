@@ -171,21 +171,42 @@ pub fn editor_content_width(width: u16) -> u16 {
     width.saturating_sub(EDITOR_PADDING * 2).max(1)
 }
 
+/// Terminal rows at or above which the footer keeps both of its lines.
+pub const FOOTER_TWO_LINE_ROWS: u16 = 8;
+
+/// Footer rows for a terminal height.
+///
+/// A very short terminal degrades the footer before the editor: two rows while
+/// there is room, one row for the usage/model status on a tight screen, and no
+/// footer when not even one row fits. The editor keeps at least one content
+/// row because input is the last thing to lose.
+pub fn footer_rows(terminal_rows: u16) -> u16 {
+    if terminal_rows >= FOOTER_TWO_LINE_ROWS {
+        FOOTER_ROWS
+    } else if terminal_rows >= 3 {
+        1
+    } else {
+        0
+    }
+}
+
 /// Split the terminal into transcript fill and dock sections.
 ///
-/// The footer keeps its two rows first because it carries the session context,
-/// then the editor takes up to its cap, then pending messages, then the
-/// completion list gets whatever is left. The transcript always keeps
-/// [`MIN_TRANSCRIPT_ROWS`], so an empty pending block costs nothing and a full
-/// one still leaves the newest transcript row visible.
+/// The editor is allocated first, up to its cap and after the single reserved
+/// transcript row, so a tight screen keeps the input box and its borders. The
+/// footer then takes what is left (two rows, one row, or none; see
+/// [`footer_rows`]), followed by pending messages and the completion list. The
+/// transcript always keeps [`MIN_TRANSCRIPT_ROWS`], so an empty pending block
+/// costs nothing and a full one still leaves the newest transcript row visible.
 pub fn dock_layout(height: u16, request: DockRequest) -> DockLayout {
     let total = height.max(1);
-    let footer = FOOTER_ROWS.min(total.saturating_sub(MIN_TRANSCRIPT_ROWS));
-    let budget = total - footer;
-    let available = budget.saturating_sub(MIN_TRANSCRIPT_ROWS);
+    let footer = footer_rows(total);
+    let available = total
+        .saturating_sub(footer)
+        .saturating_sub(MIN_TRANSCRIPT_ROWS);
 
     let editor = editor_height(total, request.content_rows).min(available);
-    let remaining = available - editor;
+    let remaining = available.saturating_sub(editor);
     let pending = u16::try_from(request.pending_rows)
         .unwrap_or(u16::MAX)
         .min(MAX_PENDING_ROWS)
@@ -268,7 +289,9 @@ mod tests {
         // On a short terminal the completion rows disappear before the
         // transcript loses its last row.
         let squeezed = dock_layout(6, DockRequest::new(50, 5));
-        assert_eq!(squeezed.editor, MIN_EDITOR_ROWS);
+        // The editor keeps its borders before the footer keeps both rows.
+        assert_eq!(squeezed.footer, 1);
+        assert_eq!(squeezed.editor, 4);
         assert_eq!(squeezed.completion, 0);
         assert_eq!(6 - squeezed.height(), MIN_TRANSCRIPT_ROWS);
     }

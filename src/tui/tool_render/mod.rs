@@ -27,6 +27,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::footer;
 use super::markdown::{self, StyledLine, StyledSpan};
+use super::theme::DARK;
 use super::tools::{compact_arguments, truncate_arguments};
 use crate::tools::ToolOutput;
 
@@ -172,6 +173,17 @@ impl ToolExpandState {
     pub fn is_empty(&self) -> bool {
         self.expanded.is_empty()
     }
+
+    /// Recorded expansion states as `(card id, expanded)` pairs.
+    ///
+    /// The Fullscreen document cache compares this small snapshot to decide
+    /// whether an expansion toggle invalidates the cached layout.
+    pub fn entries(&self) -> Vec<(usize, bool)> {
+        self.expanded
+            .iter()
+            .map(|(id, expanded)| (*id, *expanded))
+            .collect()
+    }
 }
 
 /// Split a result line list into the visible preview and the hidden count.
@@ -212,17 +224,18 @@ pub fn state_marker(state: ToolState) -> &'static str {
 /// Header background of one card state.
 pub fn state_background(state: ToolState) -> Color {
     match state {
-        ToolState::Pending => Color::Yellow,
-        ToolState::Success => Color::Indexed(22),
-        ToolState::Error => Color::Red,
+        ToolState::Pending => DARK.tool_pending_background(),
+        ToolState::Success => DARK.tool_success_background(),
+        ToolState::Error => DARK.tool_error_background(),
     }
 }
 
 /// Header style of one card state.
 pub fn state_style(state: ToolState) -> Style {
     let foreground = match state {
-        ToolState::Pending => Color::Black,
-        ToolState::Success | ToolState::Error => Color::White,
+        ToolState::Pending => DARK.on_tool_pending(),
+        ToolState::Success => DARK.on_tool_success(),
+        ToolState::Error => DARK.on_tool_error(),
     };
     Style::default()
         .fg(foreground)
@@ -233,16 +246,14 @@ pub fn state_style(state: ToolState) -> Style {
 /// Body style: dim while pending, red on failure, plain otherwise.
 pub fn body_style(state: ToolState) -> Style {
     match state {
-        ToolState::Pending => Style::default().fg(Color::DarkGray),
-        ToolState::Success => Style::default(),
-        ToolState::Error => Style::default().fg(Color::Red),
+        ToolState::Pending => DARK.muted(),
+        ToolState::Success => DARK.text(),
+        ToolState::Error => DARK.tool_error(),
     }
 }
 
 pub(crate) fn hint_style() -> Style {
-    Style::default()
-        .fg(Color::DarkGray)
-        .add_modifier(Modifier::ITALIC)
+    DARK.muted().add_modifier(Modifier::ITALIC)
 }
 
 /// Render one tool card, dispatching on the tool name.
@@ -333,7 +344,7 @@ pub(crate) fn result_body(
     let width = width.max(1);
     let style = body_style(state);
     if result.trim().is_empty() {
-        return indented(empty, style.fg(Color::DarkGray), width);
+        return indented(empty, DARK.muted(), width);
     }
 
     let (mut body, notices) = split_notices(result);
@@ -361,7 +372,7 @@ pub(crate) fn result_body(
         }
     }
     if lines.is_empty() {
-        lines.extend(indented(empty, style.fg(Color::DarkGray), width));
+        lines.extend(indented(empty, DARK.muted(), width));
     }
     lines
 }
@@ -460,7 +471,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].text().starts_with("… read src/main.rs"));
         assert!(lines[0].text().ends_with("pending"));
-        assert_eq!(lines[0].background, Some(Color::Yellow));
+        assert_eq!(lines[0].background, Some(DARK.tool_pending_background()));
         assert_eq!(tool.state, ToolState::Pending);
     }
 
@@ -472,7 +483,7 @@ mod tests {
             .join("\n");
         let tool = finished("grep", json!({ "pattern": "x" }), &content, false);
         let lines = render(&tool, 60, false);
-        assert_eq!(lines[0].background, Some(Color::Indexed(22)));
+        assert_eq!(lines[0].background, Some(DARK.tool_success_background()));
         assert!(lines[0].text().starts_with("✓ grep"));
         assert!(lines[0].text().ends_with("12ms"), "{:?}", lines[0].text());
         assert!(texts(&lines).contains(&"  line 0".to_string()));
@@ -498,11 +509,11 @@ mod tests {
             true,
         );
         let lines = render(&tool, 60, false);
-        assert_eq!(lines[0].background, Some(Color::Red));
+        assert_eq!(lines[0].background, Some(DARK.tool_error_background()));
         assert!(lines[0].text().starts_with("✗ read"));
         assert_eq!(texts(&lines)[1], "  file not found");
         for span in &lines[1].spans {
-            assert_eq!(span.style.fg, Some(Color::Red));
+            assert_eq!(span.style.fg, DARK.tool_error().fg);
         }
     }
 

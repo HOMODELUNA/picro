@@ -18,8 +18,12 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::theme::DARK;
+
 /// Background used by Fullscreen user message blocks.
-pub const USER_BACKGROUND: Color = Color::DarkGray;
+pub fn user_background() -> Color {
+    DARK.user_background()
+}
 
 /// One styled run of text inside a rendered line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,13 +215,13 @@ pub fn user_message(text: &str, width: usize) -> Vec<StyledLine> {
                 row.spans.insert(0, StyledSpan::plain(" "));
                 row.spans.push(StyledSpan::plain(" "));
             }
-            row.background = Some(USER_BACKGROUND);
+            row.background = Some(user_background());
         }
         lines.extend(rows);
     }
 
     if lines.is_empty() {
-        lines.push(StyledLine::blank().with_background(USER_BACKGROUND));
+        lines.push(StyledLine::blank().with_background(user_background()));
     }
     lines
 }
@@ -375,7 +379,7 @@ fn push_blank(lines: &mut Vec<StyledLine>) {
 
 fn code_line(line: &str, width: usize, base: Style) -> Vec<StyledLine> {
     let padding = if width > 2 { 2 } else { 0 };
-    let style = base.fg(Color::DarkGray);
+    let style = base.patch(DARK.code_block());
     let spans = vec![StyledSpan::styled(line.to_string(), style)];
     let prefix = vec![StyledSpan::styled(" ".repeat(padding), style)];
     wrap_with_prefix(&spans, width, &prefix, &prefix, false)
@@ -452,7 +456,7 @@ fn ordered_item(line: &str) -> Option<(&str, &str)> {
 }
 
 fn marker_style(base: Style) -> Style {
-    base.fg(Color::DarkGray)
+    base.patch(DARK.list_marker())
 }
 
 fn inline_spans(text: &str, base: Style) -> Vec<StyledSpan> {
@@ -555,11 +559,11 @@ fn inline_spans(text: &str, base: Style) -> Vec<StyledSpan> {
 }
 
 fn inline_code_style(base: Style) -> Style {
-    base.fg(Color::Cyan)
+    base.patch(DARK.inline_code())
 }
 
 fn link_style(base: Style) -> Style {
-    base.fg(Color::Blue).add_modifier(Modifier::UNDERLINED)
+    base.patch(DARK.link())
 }
 
 fn flush_literal(spans: &mut Vec<StyledSpan>, literal: &mut String, style: Style) {
@@ -689,7 +693,7 @@ mod tests {
             lines[0]
                 .spans
                 .iter()
-                .any(|span| span.text == "cargo test" && span.style.fg == Some(Color::Cyan))
+                .any(|span| span.text == "cargo test" && span.style.fg == DARK.inline_code().fg)
         );
         assert!(lines[0].spans.iter().any(|span| {
             span.text == "bold" && span.style.add_modifier.contains(Modifier::BOLD)
@@ -719,7 +723,7 @@ mod tests {
                 lines
                     .iter()
                     .flat_map(|line| &line.spans)
-                    .any(|span| span.style.fg == Some(Color::Blue))
+                    .any(|span| span.style.fg == DARK.link().fg)
             );
         }
 
@@ -804,7 +808,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .all(|line| line.background == Some(USER_BACKGROUND))
+                .all(|line| line.background == Some(user_background()))
         );
         assert!(lines.iter().all(|line| !line.text().contains("> ")));
 
@@ -825,9 +829,7 @@ mod tests {
 
     #[test]
     fn a_base_style_layers_under_the_markdown_structure() {
-        let base = Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC);
+        let base = DARK.thinking();
         let text = "# Title\n\n- item with **bold**\n```\ncode\n```";
         let lines = render_with_base(text, 40, base);
         assert_eq!(
@@ -842,7 +844,7 @@ mod tests {
             // Code lines and list markers keep the base color; inline code is
             // the only run that switches to the code color.
             if span.text != "code" {
-                assert_eq!(span.style.fg, Some(Color::DarkGray), "{span:?}");
+                assert_eq!(span.style.fg, DARK.thinking().fg, "{span:?}");
             }
         }
         // `render` still uses the plain style.

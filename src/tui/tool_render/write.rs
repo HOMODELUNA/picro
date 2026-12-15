@@ -6,10 +6,10 @@
 //! shows the first [`PREVIEW_LINES`] added lines until `Ctrl+O` expands it. A
 //! failed call shows only the error text.
 
-use ratatui::style::{Color, Style};
 use serde_json::Value;
 
 use super::super::markdown::StyledLine;
+use super::super::theme::DARK;
 use super::{
     ToolExecution, ToolState, body_card, header_line, hint_style, indented, more_lines_hint,
     preview_lines,
@@ -48,10 +48,10 @@ fn content_body(content: &str, width: usize, expanded: bool) -> Vec<StyledLine> 
         .map(|line| format!("+{line}"))
         .collect::<Vec<_>>();
     if rows.is_empty() {
-        return indented("(empty file)", Style::default().fg(Color::DarkGray), width);
+        return indented("(empty file)", DARK.diff_context(), width);
     }
 
-    let style = Style::default().fg(Color::Green);
+    let style = DARK.diff_add();
     let (shown, hidden) = preview_lines(
         &rows.iter().map(String::as_str).collect::<Vec<_>>(),
         expanded,
@@ -106,7 +106,7 @@ mod tests {
         assert_eq!(texts(&lines)[1], "  +alpha");
         assert_eq!(texts(&lines)[2], "  +beta");
         for span in &lines[1].spans {
-            assert_eq!(span.style.fg, Some(Color::Green));
+            assert_eq!(span.style.fg, DARK.diff_add().fg);
         }
     }
 
@@ -147,7 +147,7 @@ mod tests {
             lines[1]
                 .spans
                 .iter()
-                .all(|span| span.style.fg == Some(Color::Red))
+                .all(|span| span.style.fg == DARK.tool_error().fg)
         );
     }
 

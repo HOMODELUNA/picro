@@ -115,7 +115,10 @@ mod tests {
             false,
         );
         assert_eq!(texts(&error)[1], "  File not found");
-        assert_eq!(error[0].background, Some(ratatui::style::Color::Red));
+        assert_eq!(
+            error[0].background,
+            Some(crate::tui::theme::DARK.tool_error_background())
+        );
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //! never rewritten. [`Transcript::commit`] returns the physical lines that have
 //! left the tail, in order, ready for `Terminal::insert_before`.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -110,6 +112,12 @@ pub struct Transcript {
     /// `Tool`/`ToolResult` lines those cards replace.
     tools: Vec<ToolExecution>,
     next_tool: usize,
+    /// Bumped on every mutation. The Fullscreen renderer caches its assembled
+    /// document against this value, so a scroll-only frame does no layout work.
+    revision: Cell<u64>,
+    /// Derived message blocks for the current revision. Frames reuse the same
+    /// `Rc` instead of rebuilding every block from the line list.
+    blocks_cache: RefCell<Option<(u64, Rc<Vec<Block>>)>>,
 }
 
 impl Transcript {
@@ -128,6 +136,20 @@ impl Transcript {
         self.lines.clear();
         self.streaming = None;
         self.tools.clear();
+        self.touch();
+    }
+
+    /// Increment the content revision so derived caches rebuild.
+    fn touch(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    /// Monotonic content revision of the transcript.
+    ///
+    /// Every mutation (lines, streaming text, tool cards) bumps it, so a cache
+    /// keyed on the revision can never serve stale layout.
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
     }
 
     fn allocate_block(&mut self) -> usize {
@@ -141,6 +163,7 @@ impl Transcript {
     pub fn push(&mut self, kind: LineKind, text: impl Into<String>) -> usize {
         let block = self.allocate_block();
         self.lines.push(Line::in_block(kind, text, block));
+        self.touch();
         block
     }
 
@@ -153,6 +176,7 @@ impl Transcript {
         for part in text.split('\n') {
             self.lines.push(Line::in_block(kind, part, block));
         }
+        self.touch();
     }
 
     /// Append a user message with the spec's `> ` prefix. Continuation lines
@@ -167,6 +191,7 @@ impl Transcript {
                 block,
             ));
         }
+        self.touch();
     }
 
     /// Append thinking text with the dark `[thinking] ` prefix on every logical
@@ -180,6 +205,7 @@ impl Transcript {
                 block,
             ));
         }
+        self.touch();
     }
 
     /// Start streaming a new block. A partially streamed block is finished first.
@@ -187,6 +213,7 @@ impl Transcript {
         self.finish_stream();
         let block = self.allocate_block();
         self.streaming = Some(Line::in_block(kind, String::new(), block));
+        self.touch();
     }
 
     /// Append a provider delta, splitting completed lines into the transcript.
@@ -228,6 +255,7 @@ impl Transcript {
             current.text.push_str(part);
         }
         self.streaming = Some(current);
+        self.touch();
     }
 
     /// Finish the streaming block, if any. The partial line becomes a regular
@@ -235,6 +263,7 @@ impl Transcript {
     pub fn finish_stream(&mut self) {
         if let Some(line) = self.streaming.take() {
             self.lines.push(line);
+            self.touch();
         }
     }
 
@@ -258,6 +287,26 @@ impl Transcript {
     /// streaming block is last and keeps its partial text so a redraw always
     /// replaces the current block instead of appending to it.
     pub fn blocks(&self) -> Vec<Block> {
+        self.blocks_shared().as_ref().clone()
+    }
+
+    /// Message blocks for one frame, rebuilt only when the revision changed.
+    ///
+    /// The `Rc` makes the cache cheap to read: a frame that only scrolls gets
+    /// the same allocation back without touching the line list.
+    pub fn blocks_shared(&self) -> Rc<Vec<Block>> {
+        let revision = self.revision();
+        if let Some((cached, blocks)) = self.blocks_cache.borrow().as_ref() {
+            if *cached == revision {
+                return Rc::clone(blocks);
+            }
+        }
+        let blocks = Rc::new(self.derive_blocks());
+        *self.blocks_cache.borrow_mut() = Some((revision, Rc::clone(&blocks)));
+        blocks
+    }
+
+    fn derive_blocks(&self) -> Vec<Block> {
         let mut blocks: Vec<Block> = Vec::new();
         let mut current: Option<(usize, LineKind)> = None;
         let mut append = |line: &Line, streaming: bool| {
@@ -316,6 +365,7 @@ impl Transcript {
         let mut tool = ToolExecution::pending(id, call_id, name, arguments);
         tool.blocks.push(call_block);
         self.tools.push(tool);
+        self.touch();
         id
     }
 
@@ -349,6 +399,7 @@ impl Transcript {
             None => tool.restore(output),
         }
         tool.blocks.extend(result_blocks);
+        self.touch();
     }
 
     /// Record a tool result that came from a session entry.

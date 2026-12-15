@@ -717,22 +717,30 @@ fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
 /// Convert one Markdown/block line to a ratatui line at `width` columns.
 ///
 /// Background blocks are padded with spaces so the background reaches both
-/// edges. `NO_COLOR` drops foreground and background colors but keeps text
-/// modifiers.
+/// edges, and the background is also applied to the text spans: a span with no
+/// background of its own would otherwise leave the glyph cells on the terminal
+/// default and only the padding gray. `NO_COLOR` drops foreground and
+/// background colors but keeps text modifiers.
 fn styled_line(line: &StyledLine, width: usize, no_color: bool) -> Line<'static> {
+    let theme = Theme::new(no_color);
     let mut spans = line
         .spans
         .iter()
         .map(|span| {
-            let style = Theme::new(no_color).apply(span.style);
+            let style = theme.apply(span.style);
             Span::styled(span.text.clone(), style)
         })
         .collect::<Vec<_>>();
 
     if let Some(background) = line.background {
+        let style = theme.background(background);
+        if style.bg.is_some() {
+            for span in &mut spans {
+                span.style = span.style.bg(background);
+            }
+        }
         let used = line.width().min(width);
         if used < width {
-            let style = Theme::new(no_color).background(background);
             spans.push(Span::styled(" ".repeat(width - used), style));
         }
     }
@@ -975,6 +983,35 @@ fn draw_status(frame: &mut Frame, area: Rect, status: &Status, no_color: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
+
+    #[test]
+    fn a_line_background_paints_the_text_spans_too() {
+        // A user message carries a line background and unstyled spans. The
+        // glyph cells must get that background as well, otherwise only the
+        // trailing padding turns gray and the typed text sits on the terminal
+        // default.
+        let line = StyledLine {
+            spans: vec![StyledSpan::plain("hello")],
+            background: Some(Color::DarkGray),
+        };
+        let rendered = styled_line(&line, 10, false);
+        assert_eq!(rendered.width(), 10);
+        assert!(
+            rendered
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(Color::DarkGray)),
+            "{:?}",
+            rendered.spans
+        );
+        // The text span keeps its own foreground and modifiers.
+        assert_eq!(rendered.spans[0].content.as_ref(), "hello");
+
+        // `NO_COLOR` drops the background everywhere, including the padding.
+        let plain = styled_line(&line, 10, true);
+        assert!(plain.spans.iter().all(|span| span.style.bg.is_none()));
+    }
 
     #[test]
     fn tall_viewports_keep_eight_tail_lines() {

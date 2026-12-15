@@ -1944,6 +1944,41 @@ fn fullscreen_no_color_keeps_the_dock_structure() {
     assert!(plain_text.contains("openai/gpt-5.1 • medium"));
 }
 
+#[test]
+fn fullscreen_user_block_background_covers_the_text_cells() {
+    let mut ui = ui(false, false);
+    ui.mode = ViewportMode::Fullscreen;
+    ui.footer = golden_footer();
+    startup_header(&mut ui, false);
+    ui.transcript.borrow_mut().push_user("GRAY-BACKGROUND-ROW");
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| render::draw_fullscreen(frame, &mut ui))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    let row = (area.top()..area.bottom())
+        .find(|&y| {
+            let text = (area.left()..area.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>();
+            text.contains("GRAY-BACKGROUND-ROW")
+        })
+        .expect("the user block is on screen");
+
+    // Every cell of the row carries the fill, not just the padding after the
+    // glyphs, so the text does not sit on the terminal default background.
+    for x in area.left()..area.right() {
+        assert_eq!(
+            buffer[(x, row)].bg,
+            Color::DarkGray,
+            "cell ({x}, {row}) is not filled"
+        );
+    }
+}
+
 /// Every cell of a buffer, so `NO_COLOR` can be checked without a terminal.
 fn colored_cells(buffer: &ratatui::buffer::Buffer) -> usize {
     let area = buffer.area;

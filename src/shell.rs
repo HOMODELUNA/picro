@@ -1,4 +1,4 @@
-//! `!command` execution for the interactive UI (spec section 11.9).
+//! `!command` and RPC `bash` execution (spec sections 11.9 and 18.7).
 //!
 //! This is deliberately separate from the `bash` tool: it injects no `PI_*`
 //! variables, keeps the full untruncated output, and only the UI decides how

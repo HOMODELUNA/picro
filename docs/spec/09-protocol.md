@@ -102,7 +102,20 @@ picro: <category>: <message>
 
 配置错误附加 `at <file>:<json-pointer>`。Provider 错误正文截断到 4KB，并去掉请求头中的凭证。
 
-### 13.3 日志
+### 13.3 RPC 模式的错误
+
+RPC 模式不通过退出码报告单条命令的失败，而是用响应信封（见 18.2）：
+
+| 场景 | `command` | 示例 |
+|---|---|---|
+| 命令不是合法 JSON、缺少 `type`、行超限 | `parse` | `{"command":"parse","success":false,"error":"Failed to parse command: ..."}` |
+| 命令名未知 | 原命令名 | `{"command":"nonsense","success":false,"error":"Unknown command: nonsense"}` |
+| 命令已知但 picro 不支持 | 原命令名 | `{"command":"fork","success":false,"error":"picro only reads the last leaf of a session and cannot fork"}` |
+| 宿主忙（轮次或 `bash` 运行中） | 原命令名 | `{"command":"set_model","success":false,"error":"`set_model` cannot run while the agent is running"}` |
+
+进程级错误（配置无法解析、模型无法解析、凭证缺失）仍在启动阶段以退出码 2 结束，诊断写 stderr。
+
+### 13.4 日志
 
 v1 不写日志文件。`PICRO_LOG=debug` 时把请求摘要（不含 key、不含完整消息体）写到 stderr。
 

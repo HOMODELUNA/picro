@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--mode rpc`：常驻子进程 JSONL 协议（stdin 命令、stdout 响应与事件），供 IDE 与脚本驱动。命令：`prompt`、`follow_up`、`abort`、`new_session`、`get_state`、`get_messages`、`get_last_assistant_text`、`get_commands`、`set_model`、`cycle_model`、`get_available_models`、`set_thinking_level`、`cycle_thinking_level`、`get_available_thinking_levels`、`switch_session`、`get_session_stats`、`set_session_name`、`compact`、`set_auto_compaction`、`set_auto_retry`、`set_follow_up_mode`、`abort_retry`、`bash`、`abort_bash`。事件在 JSON 模式基础上增加 `bash_execution_update`、`queue_update`、`compaction_start`/`compaction_end`。
+- `docs/spec/11-rpc.md`（第 18 章）：帧规则、响应信封、命令表、事件、并发与关闭语义。
+
+### Limitations
+
+- RPC 不支持 `steer`（轮内注入）、`set_steering_mode`、`fork`、`clone`、`get_fork_messages`、`get_entries`、`get_tree`、`export_html` 与扩展 UI 子协议；`bash` 只发一条完整输出而非增量分块。
+
 ## [0.1.0] - 2026-12-15
 
 首个可发布版本。目标是在 Rust 中交付 pi 兼容的 OpenAI-compatible 编码代理：可用交互、print 与 JSON 三种模式，会话与 pi 双向可读。

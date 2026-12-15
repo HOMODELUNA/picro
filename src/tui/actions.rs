@@ -22,9 +22,9 @@ use crate::tools::{self, ShellSettings, ToolSet};
 use super::UiState;
 use super::commands;
 use super::footer;
-use super::shell;
 use super::status::{format_cost, format_tokens};
 use super::transcript::LineKind;
+use crate::shell;
 
 /// List available models as a numbered selection and return them.
 pub fn list_models(base: &PreparedBase, ui: &UiState) -> Vec<Model> {

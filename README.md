@@ -4,7 +4,7 @@ picro 是用 Rust 重写的 [pi](https://pi.dev) 兼容编码代理：单二进�
 
 - **与 pi 共用配置**：`~/.pi/agent`（settings、`models.json`、`auth.json`、`trust.json`、skills、prompts、sessions）。
 - **会话双向可读**：读写 pi v3 JSONL 会话；picro 能继续 pi 的会话，pi 也能继续 picro 的会话。
-- **三种运行方式**：交互 TUI（默认 fullscreen，可切 inline）、`-p/--print` 单次输出、`--mode json` JSONL 事件流。
+- **四种运行方式**：交互 TUI（默认 fullscreen，可切 inline）、`-p/--print` 单次输出、`--mode json` JSONL 事件流、`--mode rpc` 常驻命令协议。
 - **四个内置工具**：`read`、`bash`、`edit`、`write`，输入 schema 与截断语义与 pi 对齐。
 - **无 Node.js 依赖**：Provider 只实现 OpenAI-compatible（`openai-completions`）。
 
@@ -88,6 +88,7 @@ picro                          # 交互 TUI
 picro --tui-mode inline        # 用 v1 的 inline 视口
 picro -p "解释这个仓库的结构"    # 单次输出
 picro --mode json "跑一下测试"  # JSONL 事件流
+picro --mode rpc               # 子进程 JSONL 协议（见 docs/spec/11-rpc.md）
 picro @src/main.rs 解释入口     # @file 内容随首条消息注入
 echo "解释这段错误" | picro     # stdin 作为首条消息
 ```
@@ -219,7 +220,7 @@ Slash 命令：
 | 运行时 | Node.js | Rust 单二进制 |
 | 扩展 | TypeScript 扩展 | 不支持 |
 | MCP | 内置 | 不支持（规划中） |
-| RPC / SDK | 有 | 不支持 |
+| RPC / SDK | 有 | `--mode rpc` 支持 24 条命令（无 `steer`/`fork`/`tree`/`export_html`）；无 SDK |
 | 全屏 TUI | 默认全屏 | 默认 fullscreen；`--tui-mode inline` / `tuiMode: "inline"` 保留 v1 inline 视口 |
 | 模型来源 | 内置目录 + pi.dev catalog | 只读 `models.json` |
 | Provider | 全部 | 只有 `openai-completions`；`anthropic-messages` 条目被忽略并警告 |
@@ -241,7 +242,7 @@ Slash 命令：
 
 ## 9. 已知限制
 
-- 无 TypeScript 扩展、无 Pi packages、无 MCP、无 RPC/SDK。
+- 无 TypeScript 扩展、无 Pi packages、无 MCP、无 SDK。
 - 只有 OpenAI-compatible API；Anthropic Messages、Bedrock、Vertex、OAuth 均不支持。
 - 无图片输入、图片粘贴、文件拖放、终端图片协议。
 - 无分支导航与 fork；会话只按线性链读写。
@@ -250,6 +251,7 @@ Slash 命令：
 - pending 消息只做展示，运行中的 follow-up/steering 队列尚未实现（运行中仍只能中止）。
 - 无模型目录网络请求；模型必须在 `models.json` 中声明。
 - `/login` 未实现；`/model`（无参）与 `/resume` 仍是编号选择，不是列表选择器。
+- RPC 模式没有 `steer`（轮内注入）、`fork`/`clone`/`tree`、`export_html`、扩展 UI 子协议与图片输入；`bash` 只发一条完整输出而不是增量分块。
 
 更细的差距清单见 [docs/extension-gaps.md](docs/extension-gaps.md)。
 
@@ -287,6 +289,7 @@ cargo build --release
 | [docs/spec/08-tui.md](docs/spec/08-tui.md) | 交互模式、按键、样式、v0.2 parity 契约 |
 | [docs/spec/09-protocol.md](docs/spec/09-protocol.md) | JSON 模式事件、错误处理 |
 | [docs/spec/10-architecture.md](docs/spec/10-architecture.md) | 模块划分与依赖方向 |
+| [docs/spec/11-rpc.md](docs/spec/11-rpc.md) | RPC 模式：帧、命令、事件、关闭语义 |
 | [docs/tui.md](docs/tui.md) | TUI 使用说明：模式、按键、选择器、限制 |
 | [docs/extension-gaps.md](docs/extension-gaps.md) | 与 pi 的扩展能力差距清单 |
 

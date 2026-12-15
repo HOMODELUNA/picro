@@ -157,6 +157,8 @@ struct HostState {
     snapshot: Option<Value>,
     /// Cancels the retry backoff of the running turn.
     retry_cancel: Option<CancellationToken>,
+    /// Set while a `bash` command runs.
+    bash_cancel: Option<CancellationToken>,
 }
 
 /// The command loop.
@@ -182,6 +184,7 @@ impl<'a> Host<'a> {
                 pending_follow_ups: Vec::new(),
                 snapshot: None,
                 retry_cancel: None,
+                bash_cancel: None,
             },
         }
     }
@@ -255,6 +258,7 @@ impl<'a> Host<'a> {
 
         match command.name.clone().as_str() {
             "prompt" => self.prompt(command, input).await,
+            "bash" => self.bash(command, input).await,
             "follow_up" => {
                 let message = match command.string("message") {
                     Ok(message) => message.to_string(),
@@ -406,6 +410,105 @@ impl<'a> Host<'a> {
         (closed, aborted)
     }
 
+    /// `bash`: run a shell command, stream one update, and record the result.
+    ///
+    /// The command runs outside the agent turn, like `!command` in the UI: it
+    /// has no `PI_*` injection and keeps the untruncated output. Its output
+    /// reaches the model on the next `prompt`, exactly like pi's
+    /// `BashExecutionMessage`.
+    async fn bash<R>(&mut self, command: Command, input: &mut Lines<R>) -> Result<bool, AppError>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        let text = match command.string("command") {
+            Ok(text) => text.to_string(),
+            Err(message) => {
+                self.respond_failure(command.id.clone(), "bash", message)?;
+                return Ok(false);
+            }
+        };
+        let into_context = !command
+            .body
+            .get("excludeFromContext")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let cancel = CancellationToken::new();
+        self.state.bash_cancel = Some(cancel.clone());
+        let cwd = self.base.context.cwd.clone();
+        let shell = self.base.context.shell.clone();
+        let mut future = Box::pin(crate::shell::execute(&cwd, &shell, &text, cancel.clone()));
+
+        let mut closed = false;
+        let outcome = loop {
+            tokio::select! {
+                result = &mut future => break result,
+                line = input.next_line(), if !closed => {
+                    match line {
+                        Ok(Some(line)) => {
+                            if handle_during_bash(line, &self.out)? {
+                                cancel.cancel();
+                            }
+                        }
+                        Ok(None) => {
+                            closed = true;
+                            cancel.cancel();
+                        }
+                        Err(err) => {
+                            failure(&*self.out, None, "parse", err.to_string())?;
+                            closed = true;
+                            cancel.cancel();
+                        }
+                    }
+                }
+            }
+        };
+        self.state.bash_cancel = None;
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.respond_failure(command.id, "bash", err.to_string())?;
+                return Ok(closed);
+            }
+        };
+
+        self.out.record(&json!({
+            "type": "bash_execution_update",
+            "id": command.id,
+            "delta": outcome.output,
+        }))?;
+
+        if into_context && !outcome.output.is_empty() {
+            let message = crate::shell::context_message(&text, &outcome);
+            match self.base.session.append_user(&message) {
+                Ok(_) => {
+                    self.base
+                        .request
+                        .messages
+                        .push(crate::provider::Message::User { content: message });
+                }
+                Err(err) => {
+                    self.respond_failure(command.id, "bash", err.to_string())?;
+                    return Ok(closed);
+                }
+            }
+        }
+
+        success(
+            &*self.out,
+            command.id.as_ref(),
+            "bash",
+            json!({
+                "output": outcome.output,
+                "exitCode": outcome.exit_code,
+                "cancelled": outcome.cancelled,
+                "truncated": false,
+            }),
+        )?;
+        Ok(closed)
+    }
+
     /// Handle a command that only runs while idle.
     async fn idle_command(&mut self, command: &Command, name: &str) -> Result<(), AppError> {
         match name {
@@ -545,6 +648,25 @@ impl<'a> Host<'a> {
                 }
                 Err(message) => {
                     self.respond_failure(command.id.clone(), "set_auto_compaction", message)
+                }
+            },
+            "set_follow_up_mode" => match command.string("mode") {
+                Ok(mode @ ("one-at-a-time" | "all")) => {
+                    self.state.follow_up_mode = mode.to_string();
+                    success(
+                        &*self.out,
+                        command.id.as_ref(),
+                        "set_follow_up_mode",
+                        Value::Null,
+                    )
+                }
+                Ok(other) => self.respond_failure(
+                    command.id.clone(),
+                    "set_follow_up_mode",
+                    format!("unknown follow-up mode '{other}'; use one-at-a-time or all"),
+                ),
+                Err(message) => {
+                    self.respond_failure(command.id.clone(), "set_follow_up_mode", message)
                 }
             },
             "abort_retry" => {
@@ -920,6 +1042,50 @@ impl<'a> Host<'a> {
     }
 }
 
+/// Answer a command that arrives while `bash` runs.
+///
+/// Only `abort_bash` does anything; the token it carries stops the process
+/// group. Every other command is refused so the client knows the host is busy.
+fn handle_during_bash(line: Line, out: &SharedWriter) -> Result<bool, AppError> {
+    let Line::Record(text) = line else {
+        failure(out, None, "parse", "Failed to parse command: bad record")?;
+        return Ok(false);
+    };
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let command = match Command::parse(&text) {
+        Ok(command) => command,
+        Err(message) => {
+            failure(out, None, "parse", message)?;
+            return Ok(false);
+        }
+    };
+    match command.name.as_str() {
+        "abort_bash" => {
+            success(out, command.id.as_ref(), "abort_bash", Value::Null)?;
+            Ok(true)
+        }
+        other if UNSUPPORTED.iter().any(|(name, _)| *name == other) => {
+            let (_, reason) = UNSUPPORTED
+                .iter()
+                .find(|(name, _)| *name == other)
+                .expect("checked above");
+            failure(out, command.id.as_ref(), other, *reason)?;
+            Ok(false)
+        }
+        other => {
+            failure(
+                out,
+                command.id.as_ref(),
+                other,
+                format!("`{other}` cannot run while a bash command is running"),
+            )?;
+            Ok(false)
+        }
+    }
+}
+
 /// Emit `queue_update` for the pending follow-up queue.
 fn emit_queue(state: &HostState, out: &SharedWriter) -> Result<(), AppError> {
     out.record(&json!({
@@ -997,12 +1163,18 @@ fn handle_streaming(
                 "the agent is running; retry get_state after agent_settled",
             ),
         },
-        "abort_bash" => failure(
-            out,
-            command.id.as_ref(),
-            "abort_bash",
-            "no bash command is running",
-        ),
+        "abort_bash" => match &state.bash_cancel {
+            Some(token) => {
+                token.cancel();
+                success(out, command.id.as_ref(), "abort_bash", Value::Null)
+            }
+            None => failure(
+                out,
+                command.id.as_ref(),
+                "abort_bash",
+                "no bash command is running",
+            ),
+        },
         other if UNSUPPORTED.iter().any(|(name, _)| *name == other) => {
             let (_, reason) = UNSUPPORTED
                 .iter()

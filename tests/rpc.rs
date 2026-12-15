@@ -1180,3 +1180,175 @@ fn compact_summarizes_an_existing_conversation() {
         assert!(response["data"]["tokensBefore"].is_number());
     });
 }
+
+#[test]
+fn bash_runs_streams_one_update_and_reaches_the_next_prompt() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let provider_for_host: Arc<dyn Provider> = provider.clone();
+        let mut harness = Harness::start(cli, provider_for_host);
+
+        harness
+            .send(r#"{"id":"run","type":"bash","command":"echo hello-from-bash"}"#)
+            .await;
+        harness.wait_for("bash_execution_update").await;
+        harness.wait_for("hello-from-bash").await;
+
+        harness
+            .send(r#"{"type":"prompt","message":"what did the shell say?"}"#)
+            .await;
+        provider.wait_for_request(0).await;
+        for event in text_events("ok") {
+            provider.channel(0).send(event).unwrap();
+        }
+        harness.wait_for("\"agent_settled\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+
+        let update = records
+            .iter()
+            .find(|record| record["type"] == json!("bash_execution_update"))
+            .expect("bash_execution_update");
+        assert_eq!(update["id"], json!("run"));
+        assert!(
+            update["delta"]
+                .as_str()
+                .unwrap()
+                .contains("hello-from-bash")
+        );
+
+        let response = responses(&records)
+            .into_iter()
+            .find(|response| response["id"] == json!("run"))
+            .expect("bash response");
+        assert_eq!(response["success"], json!(true), "{}", response);
+        assert_eq!(response["data"]["exitCode"], json!(0));
+        assert_eq!(response["data"]["cancelled"], json!(false));
+        assert_eq!(response["data"]["truncated"], json!(false));
+
+        // The output is part of the next request, like pi's bash message.
+        let request = &provider.requests()[0];
+        let user = request
+            .messages
+            .iter()
+            .filter(|message| matches!(message, picro::provider::Message::User { .. }))
+            .count();
+        assert_eq!(user, 2, "bash output plus the prompt");
+    });
+}
+
+#[test]
+fn bash_excluding_the_output_keeps_it_out_of_the_conversation() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let provider_for_host: Arc<dyn Provider> = provider.clone();
+        let mut harness = Harness::start(cli, provider_for_host);
+
+        harness
+            .send(r#"{"id":"run","type":"bash","command":"echo hidden","excludeFromContext":true}"#)
+            .await;
+        harness.wait_for("bash_execution_update").await;
+        harness
+            .send(r#"{"id":"messages","type":"get_messages"}"#)
+            .await;
+        harness.wait_for("\"messages\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        let responses = responses(&records);
+        let run = responses
+            .iter()
+            .find(|response| response["id"] == json!("run"))
+            .expect("bash response");
+        assert_eq!(run["success"], json!(true), "{}", run);
+        let messages = responses
+            .iter()
+            .find(|response| response["id"] == json!("messages"))
+            .expect("get_messages response");
+        assert_eq!(messages["data"]["messages"], json!([]));
+    });
+}
+
+#[test]
+fn bash_reports_a_failing_exit_code() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let provider_for_host: Arc<dyn Provider> = provider.clone();
+        let mut harness = Harness::start(cli, provider_for_host);
+
+        harness
+            .send(r#"{"id":"run","type":"bash","command":"exit 7"}"#)
+            .await;
+        harness.wait_for("\"exitCode\":7").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        let response = responses(&records)
+            .into_iter()
+            .find(|response| response["id"] == json!("run"))
+            .expect("bash response");
+        assert_eq!(response["success"], json!(true), "the command ran");
+        assert_eq!(response["data"]["exitCode"], json!(7));
+    });
+}
+
+#[test]
+fn a_command_during_bash_is_refused() {
+    run_local(async {
+        let agent = agent_dir();
+        let cli = cli(agent.path(), &[]);
+        let provider = GatedProvider::new();
+        let provider_for_host: Arc<dyn Provider> = provider.clone();
+        let mut harness = Harness::start(cli, provider_for_host);
+
+        harness
+            .send(r#"{"type":"bash","command":"echo a; sleep 5; echo b"}"#)
+            .await;
+        harness.send(r#"{"id":"q","type":"get_state"}"#).await;
+        harness.send(r#"{"id":"stop","type":"abort_bash"}"#).await;
+        harness.wait_for("\"abort_bash\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        let responses = responses(&records);
+        let stop = responses
+            .iter()
+            .find(|response| response["id"] == json!("stop"))
+            .expect("abort_bash response");
+        assert_eq!(stop["success"], json!(true));
+    });
+}
+
+#[test]
+fn the_follow_up_mode_is_validated() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &[]);
+    let (result, records) = serve(
+        &cli,
+        r#"{"id":"a","type":"set_follow_up_mode","mode":"all"}
+{"id":"state","type":"get_state"}
+{"id":"b","type":"set_follow_up_mode","mode":"sometimes"}
+"#,
+    );
+
+    assert_eq!(result.expect("clean exit"), 0);
+    let responses = responses(&records);
+    assert_eq!(responses[0]["success"], json!(true));
+    assert_eq!(responses[1]["data"]["followUpMode"], json!("all"));
+    assert_eq!(responses[2]["success"], json!(false));
+    assert!(
+        responses[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown follow-up mode"),
+        "{}",
+        responses[2]["error"]
+    );
+}

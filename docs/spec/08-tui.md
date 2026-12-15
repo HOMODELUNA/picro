@@ -156,3 +156,64 @@ resources: AGENTS.md, 2 skills, 3 prompts
 - 退出时按 `fullscreenExitOutput` 打印 transcript 摘要或恢复提示。
 
 迁移不得改变 `Transcript`、`Editor`、agent 事件和会话格式；只替换 `tui/render` 的视口实现。
+
+### 11.11 v0.2 parity 目标
+
+本节只记录 v0.2（TUI parity）的目标契约，**不改变** 11.1–11.10 描述的 v1 行为，也不切换运行时默认模式；切换默认值属于后续实现 ticket。
+
+#### 11.11.1 模式
+
+| 模式 | v0.2 |
+|---|---|
+| `Fullscreen` | 默认模式。alternate screen，根布局是 transcript fill + 固定 dock |
+| `Inline` | 兼容模式。`tuiMode` 的 `regular` 和 `inline` 都映射到这里，保持 11.2 的 inline viewport 行为 |
+
+- Fullscreen 根布局：transcript 占满 dock 之上的全部剩余高度；dock 固定在底部，高度随内容收缩。
+- Inline 继续用 `insert_before` 把离开 tail 的行提交到终端 scrollback。
+
+#### 11.11.2 元素差异
+
+| 元素 | Fullscreen | Inline（兼容） |
+|---|---|---|
+| completion | 渲染在 editor 下方 | 保留在 editor 上方 |
+| editor | 有上下水平边框，无左右竖边框 | 保留现有无边框布局 |
+| 用户消息 | 不使用 `> ` 前缀，按消息块渲染 | 保留 `> ` 前缀 |
+
+#### 11.11.3 dock 与 footer
+
+dock 自上而下固定为：
+
+```text
+pending messages
+status
+widgets above
+editor
+widgets below
+footer
+```
+
+- footer 固定两行：
+  - 第一行：cwd（home 显示为 `~`）、git branch、session name。
+  - 第二行：左侧 usage / context 统计，右侧 model 与 thinking level。
+- 宽度不足时按 footer 各行规则截断；v0.2 仍不引入主题系统。
+
+#### 11.11.4 终端恢复
+
+进入 Fullscreen 后，退出、panic、SIGINT 都必须恢复：
+
+- alternate screen
+- 鼠标捕获
+- raw mode
+- bracketed paste
+
+恢复顺序错误或遗漏任一项都视为 parity 回归。
+
+#### 11.11.5 快照基线
+
+TUI parity 用 `TestBackend` 的可见 frame 快照固定：
+
+- 尺寸：`120x40`、`80x24`、`40x15`。
+- 目录：`tests/fixtures/tui/<width>x<height>/`。
+- 快照只比较可见 frame，不比较终端 scrollback。
+
+`inline-*.txt` 是 Inline 当前行为的基线；后续 ticket 在同一目录增加 Fullscreen 快照，不重写 Inline 基线。

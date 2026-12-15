@@ -13,6 +13,7 @@ pub mod actions;
 pub mod commands;
 pub mod completion;
 pub mod editor;
+pub mod golden;
 pub mod keys;
 pub mod render;
 pub mod shell;

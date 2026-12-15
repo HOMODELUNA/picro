@@ -37,19 +37,7 @@ fn snapshot(ui: &UiState, width: u16, height: u16) -> (String, ratatui::layout::
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| render::draw(frame, ui)).unwrap();
     let cursor = terminal.get_cursor_position().unwrap();
-    let buffer = terminal.backend().buffer();
-    let mut text = String::new();
-    for y in 0..height {
-        let mut row = String::new();
-        for x in 0..width {
-            row.push_str(buffer[(x, y)].symbol());
-        }
-        text.push_str(row.trim_end());
-        if y + 1 < height {
-            text.push('\n');
-        }
-    }
-    (text, cursor)
+    (golden::frame_text(terminal.backend().buffer()), cursor)
 }
 
 fn rows(text: &str) -> Vec<&str> {
@@ -811,4 +799,167 @@ fn a_scheduled_retry_is_visible_in_the_transcript() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("recovered after 1 retry"));
+}
+
+/// Terminal sizes with golden frames (spec section 11.11).
+const GOLDEN_SIZES: [(&str, u16, u16); 3] =
+    [("120x40", 120, 40), ("80x24", 80, 24), ("40x15", 40, 15)];
+
+/// One Inline parity scenario. Each scenario is a fixed fixture: it never
+/// depends on the clock, the filesystem, a provider, or the user's real agent
+/// directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoldenScenario {
+    Startup,
+    User,
+    AssistantStream,
+    Thinking,
+    ToolCallResult,
+    Error,
+    Completion,
+    Running,
+}
+
+impl GoldenScenario {
+    const ALL: [Self; 8] = [
+        Self::Startup,
+        Self::User,
+        Self::AssistantStream,
+        Self::Thinking,
+        Self::ToolCallResult,
+        Self::Error,
+        Self::Completion,
+        Self::Running,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::User => "user",
+            Self::AssistantStream => "assistant-stream",
+            Self::Thinking => "thinking",
+            Self::ToolCallResult => "tool-call-result",
+            Self::Error => "error",
+            Self::Completion => "completion",
+            Self::Running => "running",
+        }
+    }
+
+    /// Build the state rendered for this scenario.
+    fn state(self) -> UiState {
+        let mut ui = ui(false, false);
+        startup_lines(&ui);
+        match self {
+            Self::Startup => {}
+            Self::User => {
+                ui.transcript
+                    .borrow_mut()
+                    .push_user("explain the inline viewport\nin two lines");
+            }
+            Self::AssistantStream => {
+                ui.transcript.borrow_mut().push_user("explain the tail");
+                // The last line is still streaming and must stay in the tail.
+                ui.transcript
+                    .borrow_mut()
+                    .stream(LineKind::Assistant, "the tail keeps eight rows\nand wraps");
+            }
+            Self::Thinking => {
+                let observer = observer_for(&ui);
+                observer.stream_event(&StreamEvent::ThinkingDelta {
+                    index: 0,
+                    delta: "the spec fixes the tail at eight lines".to_string(),
+                });
+                observer.message_end(&AssistantResult {
+                    thinking: "the spec fixes the tail at eight lines".to_string(),
+                    text: "only the tail stays in the viewport".to_string(),
+                    ..AssistantResult::default()
+                });
+            }
+            Self::ToolCallResult => {
+                let observer = observer_for(&ui);
+                let call = ToolCall {
+                    id: "call-1".to_string(),
+                    name: "read".to_string(),
+                    arguments: serde_json::json!({ "path": "notes.txt" }),
+                };
+                observer.tool_start(&call);
+                observer.tool_end(
+                    &call,
+                    &crate::tools::ToolOutput::success("first line\nsecond line"),
+                    std::time::Duration::from_millis(1),
+                );
+            }
+            Self::Error => {
+                ui.push(LineKind::Error, "error: provider request failed");
+            }
+            Self::Completion => {
+                ui.transcript
+                    .borrow_mut()
+                    .push(LineKind::Assistant, "TAIL-TEXT-UNDER-THE-OVERLAY");
+                ui.editor.set_text("/m");
+                ui.refresh_completion(std::path::Path::new("/nowhere"));
+            }
+            Self::Running => {
+                ui.status.running = true;
+                ui.transcript.borrow_mut().push_user("list the files");
+                ui.transcript
+                    .borrow_mut()
+                    .stream(LineKind::Assistant, "reading the working tree");
+            }
+        }
+        ui
+    }
+}
+
+fn observer_for(ui: &UiState) -> UiObserver {
+    UiObserver::new(
+        ui.transcript.clone(),
+        Rc::new(RefCell::new(Vec::new())),
+        ui.tools.clone(),
+        ui.hide_thinking.clone(),
+    )
+}
+
+/// Compare one scenario against its checked-in frame. Only the visible frame is
+/// compared; lines an Inline run committed to the terminal scrollback are not
+/// part of the snapshot.
+fn assert_inline_golden(scenario: GoldenScenario, size: &str, width: u16, height: u16) {
+    let ui = scenario.state();
+    let text = golden::snapshot_frame(width, height, |frame| render::draw(frame, &ui));
+    golden::assert_matches(
+        &text,
+        &golden::fixture_path(size, &format!("inline-{}.txt", scenario.name())),
+    );
+}
+
+#[test]
+fn inline_golden_frames_match_every_parity_size() {
+    for (size, width, height) in GOLDEN_SIZES {
+        for scenario in GoldenScenario::ALL {
+            assert_inline_golden(scenario, size, width, height);
+        }
+    }
+}
+
+#[test]
+fn inline_golden_scenarios_cover_the_parity_elements() {
+    // A new scenario must be added to ALL and to the golden run above.
+    let names = GoldenScenario::ALL.map(GoldenScenario::name);
+    assert_eq!(
+        names,
+        [
+            "startup",
+            "user",
+            "assistant-stream",
+            "thinking",
+            "tool-call-result",
+            "error",
+            "completion",
+            "running",
+        ]
+    );
+    assert_eq!(
+        GOLDEN_SIZES.map(|(size, _, _)| size),
+        ["120x40", "80x24", "40x15"]
+    );
 }

@@ -1,0 +1,9 @@
+[
+  { "role": "user", "content": "Start here." },
+  { "role": "assistant", "content": "Working on it.", "toolCalls": [] },
+  {
+    "role": "user",
+    "content": "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nThe abandoned branch renamed the module and broke imports.</summary>"
+  },
+  { "role": "user", "content": "Continue on the main branch." }
+]

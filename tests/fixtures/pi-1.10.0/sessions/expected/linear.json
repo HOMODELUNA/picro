@@ -1,0 +1,26 @@
+[
+  { "role": "user", "content": "List the files." },
+  {
+    "role": "assistant",
+    "content": "Running ls.",
+    "toolCalls": [
+      {
+        "id": "call_1",
+        "name": "bash",
+        "arguments": { "command": "ls" }
+      }
+    ]
+  },
+  {
+    "role": "toolResult",
+    "toolCallId": "call_1",
+    "name": "bash",
+    "content": "a.txt\nb.txt",
+    "isError": false
+  },
+  {
+    "role": "assistant",
+    "content": "Two files: a.txt and b.txt.",
+    "toolCalls": []
+  }
+]

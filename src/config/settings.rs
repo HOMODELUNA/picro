@@ -206,7 +206,7 @@ pub fn load_with_project(
     if let Some(project_dir) = project_dir {
         let project_path = project_dir.join(".pi").join("settings.json");
         if let Some(project) = read_optional_value(&project_path)? {
-            value = merge(value, project);
+            value = merge_project(value, project);
         }
     }
 
@@ -227,6 +227,27 @@ fn read_optional_value(path: &PathBuf) -> Result<Option<Value>, AppError> {
             path.display()
         ))),
     }
+}
+
+/// Keys that only the user-level settings file may set (spec section 5.3).
+const USER_ONLY_KEYS: &[&str] = &["defaultProjectTrust"];
+
+/// Merge trusted project settings over user settings.
+///
+/// User-only keys (currently `defaultProjectTrust`) keep the user value: a
+/// project cannot change how picro decides to trust it. Every other key follows
+/// [`merge`].
+pub fn merge_project(base: Value, overlay: Value) -> Value {
+    let overlay = match overlay {
+        Value::Object(mut map) => {
+            for key in USER_ONLY_KEYS {
+                map.remove(*key);
+            }
+            Value::Object(map)
+        }
+        other => other,
+    };
+    merge(base, overlay)
 }
 
 /// Deep-merge `overlay` onto `base` and return the result.
@@ -662,6 +683,16 @@ mod tests {
                 "shellPath": "/bin/zsh"
             })
         );
+    }
+
+    #[test]
+    fn project_settings_cannot_override_user_only_keys() {
+        let merged = merge_project(
+            json!({ "defaultProjectTrust": "never", "defaultModel": "user-model" }),
+            json!({ "defaultProjectTrust": "always", "defaultModel": "project-model" }),
+        );
+        assert_eq!(merged["defaultProjectTrust"], "never");
+        assert_eq!(merged["defaultModel"], "project-model");
     }
 
     #[test]

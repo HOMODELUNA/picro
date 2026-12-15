@@ -1,0 +1,14 @@
+[
+  {
+    "role": "system",
+    "content": "You are pi.\n\n<tools>\n- bash: Run a command\n</tools>"
+  },
+  {
+    "role": "user",
+    "content": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThe parser was refactored and lexer tests were added.\n</summary>"
+  },
+  { "role": "user", "content": "Now add tests." },
+  { "role": "assistant", "content": "Added tests for the lexer.", "toolCalls": [] },
+  { "role": "user", "content": "Now run the tests." },
+  { "role": "assistant", "content": "All tests pass.", "toolCalls": [] }
+]

@@ -290,6 +290,131 @@ fn session_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn object_keys(value: &Value) -> Vec<String> {
+    let mut keys = value
+        .as_object()
+        .expect("JSON object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn json_events_match_the_pi_1_10_0_session_and_agent_shape() {
+    let fixture_header: Value = serde_json::from_str(
+        include_str!("fixtures/pi-1.10.0/sessions/linear.jsonl")
+            .lines()
+            .next()
+            .expect("fixture header line"),
+    )
+    .expect("fixture header JSON");
+
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &["hi"]);
+    let provider = FauxProvider::new(vec![text_end("Hello"), done(StopReason::Stop)]);
+    let (result, events, _) = run(&cli, &provider);
+    assert_eq!(result.unwrap(), 0);
+
+    // The emitted session header uses the checked-in pi 1.10.0 v3 key set.
+    let header = &events[0];
+    assert_eq!(object_keys(header), object_keys(&fixture_header));
+    assert_eq!(header["type"], "session");
+    assert_eq!(header["version"], 3);
+    assert!(header["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(
+        header["timestamp"]
+            .as_str()
+            .is_some_and(|timestamp| timestamp.ends_with('Z')),
+        "ISO 8601 UTC header timestamp"
+    );
+    assert_eq!(fixture_header["version"], 3);
+
+    // Agent lifecycle: header, agent_start, turns, agent_end, agent_settled.
+    let event_types = types(&events);
+    assert_eq!(event_types[0..2], ["session", "agent_start"]);
+    assert_eq!(
+        event_types[event_types.len() - 2..],
+        ["agent_end", "agent_settled"]
+    );
+    assert_eq!(event_types.last(), Some(&"agent_settled"));
+    assert_eq!(events.last().unwrap()["aborted"], false);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "agent_start")
+            .count(),
+        1
+    );
+
+    // Turn and message boundaries nest cleanly; one user and one assistant
+    // message per turn.
+    let mut open_message: Option<String> = None;
+    let mut message_pairs = Vec::new();
+    let mut turns = 0;
+    for (index, event) in events.iter().enumerate() {
+        match event["type"].as_str().expect("event type") {
+            "turn_start" => {
+                assert!(
+                    open_message.is_none(),
+                    "turn_start inside a message: {index}"
+                );
+                turns += 1;
+            }
+            "turn_end" => {
+                assert!(open_message.is_none(), "turn_end inside a message: {index}");
+            }
+            "message_start" => {
+                assert!(
+                    open_message.is_none(),
+                    "message_start before the previous message_end: {index}"
+                );
+                open_message = Some(
+                    event["message"]["role"]
+                        .as_str()
+                        .expect("message role")
+                        .to_string(),
+                );
+            }
+            "message_end" => {
+                let role = event["message"]["role"].as_str().expect("message role");
+                assert_eq!(
+                    open_message.take().as_deref(),
+                    Some(role),
+                    "message_end matches its message_start: {index}"
+                );
+                assert!(
+                    event["message"]["timestamp"].is_i64(),
+                    "pi message timestamps are epoch milliseconds"
+                );
+                message_pairs.push(role.to_string());
+            }
+            _ => {}
+        }
+    }
+    assert!(open_message.is_none(), "every message is closed");
+    assert_eq!(turns, 1, "one provider round is one turn");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "turn_end")
+            .count(),
+        1
+    );
+    assert_eq!(message_pairs, ["user", "assistant"]);
+
+    let user_start = events
+        .iter()
+        .position(|event| event["type"] == "message_start")
+        .expect("user message_start");
+    let assistant_end = events
+        .iter()
+        .position(|event| event["type"] == "message_end" && event["message"]["role"] == "assistant")
+        .expect("assistant message_end");
+    assert!(user_start < assistant_end);
+}
+
 #[test]
 fn stdout_is_strict_jsonl_with_the_session_header_first_and_settled_last() {
     let agent = agent_dir();

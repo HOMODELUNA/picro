@@ -1,0 +1,4 @@
+{"type":"session","version":3,"id":"0194a000-0000-7000-8000-000000000007","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/work/project"}
+{"type":"message","id":"00000001","parentId":null,"timestamp":"2026-01-01T00:00:00.100Z","message":{"role":"system","content":"","timestamp":1767225600100,"sections":{"preamble":"You are pi.","tools":"<tools>\n- bash: Run a command\n</tools>"},"toolsAdded":[{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{}}}]}}
+{"type":"message","id":"00000002","parentId":"00000001","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"system","content":"","timestamp":1767225601000,"sections":{"tools":null,"skills":"<skills>\n- fixture: Loaded after reload.\n</skills>"},"toolsRemoved":[{"name":"bash"}]}}
+{"type":"message","id":"00000003","parentId":"00000002","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":"After reload.","timestamp":1767225602000}}

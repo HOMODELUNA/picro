@@ -1055,12 +1055,14 @@ enum FullscreenScenario {
     ToolWriteExpanded,
     ToolWriteError,
     ToolSequence,
+    Pending,
+    PendingCollapsed,
     Replay,
     Resume,
 }
 
 impl FullscreenScenario {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 27] = [
         Self::Startup,
         Self::Transcript,
         Self::Scrolled,
@@ -1084,6 +1086,8 @@ impl FullscreenScenario {
         Self::ToolWriteExpanded,
         Self::ToolWriteError,
         Self::ToolSequence,
+        Self::Pending,
+        Self::PendingCollapsed,
         Self::Replay,
         Self::Resume,
     ];
@@ -1113,6 +1117,8 @@ impl FullscreenScenario {
             Self::ToolWriteExpanded => "tool-write-expanded",
             Self::ToolWriteError => "tool-write-error",
             Self::ToolSequence => "tool-sequence",
+            Self::Pending => "pending",
+            Self::PendingCollapsed => "pending-collapsed",
             Self::Replay => "replay",
             Self::Resume => "resume",
         }
@@ -1319,6 +1325,17 @@ impl FullscreenScenario {
                     ui.expand_last_tool();
                 }
             }
+            Self::Pending | Self::PendingCollapsed => {
+                ui.transcript.borrow_mut().push_user("summarise the diff");
+                ui.transcript
+                    .borrow_mut()
+                    .push(LineKind::Assistant, "Working on the diff.");
+                ui.pending
+                    .set_messages(["also check the tui tests", "and update the spec"]);
+                if self == Self::PendingCollapsed {
+                    ui.pending.set_collapsed(true);
+                }
+            }
             Self::Replay | Self::Resume => {
                 let (fixture_dir, session) = if self == Self::Replay {
                     open_fixture_session("linear.jsonl")
@@ -1484,10 +1501,11 @@ fn fullscreen_transcript_rows(ui: &UiState, width: u16, height: u16) -> u16 {
     let content_rows = ui
         .editor
         .wrapped_line_count(dock::editor_content_width(width) as usize);
+    let pending_rows = ui.pending.lines(width as usize).len();
     height
         - dock::dock_layout(
             height,
-            dock::DockRequest::new(content_rows, ui.completion.len()),
+            dock::DockRequest::new(content_rows, ui.completion.len()).with_pending(pending_rows),
         )
         .height()
 }
@@ -2819,4 +2837,300 @@ fn inline_status_lines_keep_their_text_and_get_status_colors() {
         Some(Color::Red),
         "a length/truncated status stays red like the v1 error line"
     );
+}
+
+/// Left-button click at a fullscreen frame cell.
+fn mouse_click(column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    }
+}
+
+/// First frame row that contains `needle`.
+fn row_of(text: &str, needle: &str) -> usize {
+    rows(text)
+        .iter()
+        .position(|row| row.contains(needle))
+        .unwrap_or_else(|| panic!("row with {needle:?} not found in\n{text}"))
+}
+
+#[test]
+fn fullscreen_pending_messages_render_in_order_above_the_editor() {
+    let mut ui = FullscreenScenario::Pending.state();
+    assert_eq!(ui.pending.len(), 2);
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let frame_rows = rows(&text);
+    let header = row_of(&text, "▾ pending (2 messages)");
+    assert_eq!(frame_rows[header + 1], "  1. also check the tui tests");
+    assert_eq!(frame_rows[header + 2], "  2. and update the spec");
+
+    // Three pending rows sit between the transcript and the editor.
+    let editor_top = header + 3;
+    assert!(frame_rows[editor_top].starts_with('─'), "{editor_top}");
+    assert_eq!(fullscreen_transcript_rows(&ui, 80, 24), 19 - 3);
+    assert_eq!(text.split('\n').count(), 24);
+
+    // The block is part of the dock, never the transcript document.
+    let document = render::fullscreen_lines(&ui, 80)
+        .iter()
+        .map(markdown::StyledLine::text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!document.contains("pending (2 messages)"), "{document}");
+}
+
+#[test]
+fn empty_and_collapsed_pending_blocks_change_the_dock_height() {
+    let mut ui = FullscreenScenario::Startup.state();
+    assert!(ui.pending.is_empty());
+    let (empty, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(!empty.contains("pending ("));
+    assert_eq!(fullscreen_transcript_rows(&ui, 80, 24), 19);
+
+    // A queued message takes a header row plus a message row.
+    ui.set_pending(["queued follow-up"]);
+    let (shown, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(shown.contains("▾ pending (1 message)"));
+    assert!(shown.contains("  1. queued follow-up"));
+    assert_eq!(fullscreen_transcript_rows(&ui, 80, 24), 19 - 2);
+
+    // Folding keeps one summary row and gives the rest back to the transcript.
+    assert!(ui.pending.toggle());
+    let (collapsed, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(collapsed.contains("▸ pending (1 message)"));
+    assert!(!collapsed.contains("queued follow-up"));
+    assert_eq!(fullscreen_transcript_rows(&ui, 80, 24), 19 - 1);
+
+    // Clearing collapses the section completely.
+    ui.clear_pending();
+    let (cleared, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(!cleared.contains("pending ("));
+    assert_eq!(fullscreen_transcript_rows(&ui, 80, 24), 19);
+
+    // Inline keeps the v1 viewport: pending state is a dock-only feature.
+    let mut inline = self::ui(false, false);
+    inline.mode = ViewportMode::Inline;
+    inline.set_pending(["queued follow-up"]);
+    assert_eq!(inline.pending.len(), 1);
+    let (inline_text, _) = snapshot(&inline, 80, 10);
+    assert!(!inline_text.contains("pending ("), "{inline_text}");
+}
+
+#[test]
+fn pending_rows_fit_every_parity_size() {
+    for (size, width, height) in GOLDEN_SIZES {
+        for scenario in [
+            FullscreenScenario::Pending,
+            FullscreenScenario::PendingCollapsed,
+        ] {
+            let mut ui = scenario.state();
+            let (text, _) = fullscreen_snapshot(&mut ui, width, height);
+            assert_eq!(text.split('\n').count(), height as usize, "{size}");
+            for row in rows(&text) {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(row) <= width as usize,
+                    "{size} {}: {row:?}",
+                    scenario.name()
+                );
+            }
+            // The footer keeps its two rows and the editor keeps its border.
+            assert!(
+                rows(&text)[height as usize - 2].starts_with("~/src/picro"),
+                "{size}"
+            );
+            assert!(
+                rows(&text)[height as usize - 5].starts_with('─')
+                    || rows(&text)[height as usize - 4].starts_with('─'),
+                "{size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_appearing_keeps_a_scrolled_viewport_anchored() {
+    let mut ui = FullscreenScenario::Transcript.state();
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    ui.scroll.scroll_up(5);
+    let top = ui.scroll.top();
+    assert!(!ui.scroll.follow_end());
+
+    // The dock grows, the transcript shrinks, but the absolute top row stays.
+    ui.set_pending(["one queued follow-up", "another one"]);
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), top);
+    assert!(!ui.scroll.follow_end());
+
+    // Folding the block back does not snap either.
+    ui.pending.set_collapsed(true);
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), top);
+    assert!(!ui.scroll.follow_end());
+
+    // Returning to the end resumes following new pending-driven layout.
+    ui.scroll.end();
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(ui.scroll.follow_end());
+    assert_eq!(ui.scroll.offset_from_bottom(), 0);
+}
+
+#[test]
+fn fullscreen_click_expands_and_collapses_a_tool_card() {
+    let mut ui = FullscreenScenario::ToolRead.state();
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let header = row_of(&text, "✓ read src/tui/transcript.rs") as u16;
+    assert!(!ui.tools_expanded.borrow().is_expanded(0));
+
+    assert!(ui.apply_mouse(mouse_click(2, header)));
+    assert!(ui.tools_expanded.borrow().is_expanded(0));
+    let (expanded, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(expanded.contains("step_28"), "{expanded}");
+
+    // A click anywhere on the card body collapses it again.
+    let body = row_of(&expanded, "step_28") as u16;
+    assert!(ui.apply_mouse(mouse_click(3, body)));
+    assert!(!ui.tools_expanded.borrow().is_expanded(0));
+    let (collapsed, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(collapsed.contains("Ctrl+O to expand"));
+
+    // Other buttons and releases are not clicks.
+    let right_click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 2,
+        row: header,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    assert!(!ui.apply_mouse(right_click));
+    let release = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 2,
+        row: header,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    assert!(!ui.apply_mouse(release));
+    assert!(!ui.tools_expanded.borrow().is_expanded(0));
+}
+
+#[test]
+fn fullscreen_click_folds_thinking_blocks_and_resources() {
+    let mut ui = FullscreenScenario::Thinking.state();
+    let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let row = row_of(&text, "The spec keeps the tail") as u16;
+    assert!(ui.apply_mouse(mouse_click(2, row)));
+    let (collapsed, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(collapsed.contains("▸ thinking (3 lines)"));
+    assert!(!collapsed.contains("The spec keeps the tail"));
+
+    // The summary row is still part of the block, so one more click reopens it.
+    let summary = row_of(&collapsed, "▸ thinking (3 lines)") as u16;
+    assert!(ui.apply_mouse(mouse_click(2, summary)));
+    let (expanded, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(expanded.contains("The spec keeps the tail"));
+
+    // The header line toggles the loaded-resources block.
+    let mut resources = FullscreenScenario::Resources.state();
+    assert!(resources.header.resources_expanded);
+    let _ = fullscreen_snapshot(&mut resources, 80, 24);
+    assert!(resources.apply_mouse(mouse_click(0, 0)));
+    assert!(!resources.header.resources_expanded);
+    let (folded, _) = fullscreen_snapshot(&mut resources, 80, 24);
+    assert!(folded.contains("▸ resources: AGENTS.md, 2 skills, 3 prompts"));
+    assert!(!folded.contains("context files:"));
+
+    assert!(resources.apply_mouse(mouse_click(0, 0)));
+    assert!(resources.header.resources_expanded);
+    let (opened, _) = fullscreen_snapshot(&mut resources, 80, 24);
+    assert!(opened.contains("context files: AGENTS.md"));
+}
+
+#[test]
+fn fullscreen_clicks_never_change_the_editor_or_dock() {
+    let mut state = FullscreenScenario::Startup.state();
+    state.editor.set_text("draft stays");
+    let (text, _) = fullscreen_snapshot(&mut state, 80, 24);
+
+    // A transcript row without a clickable block is ignored.
+    let empty_row = row_of(&text, "Enter send") + 3;
+    assert!(!state.apply_mouse(mouse_click(1, empty_row as u16)));
+    assert_eq!(state.editor.text(), "draft stays");
+
+    // So is a click in the editor or footer.
+    let dock_row = fullscreen_transcript_rows(&state, 80, 24);
+    for row in [dock_row, dock_row + 1, 23] {
+        assert!(!state.apply_mouse(mouse_click(1, row)), "row {row}");
+    }
+    assert_eq!(state.editor.text(), "draft stays");
+
+    // Inline mode ignores mouse clicks entirely.
+    let mut inline = ui(false, false);
+    inline.mode = ViewportMode::Inline;
+    assert!(!inline.apply_mouse(mouse_click(0, 0)));
+}
+
+#[test]
+fn fullscreen_click_expansion_keeps_the_scrolled_row() {
+    let mut ui = FullscreenScenario::ToolSequence.state();
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(ui.scroll.max_top() > 0, "the scenario must overflow");
+
+    // A scrolled view keeps its absolute top after a card grows below it.
+    ui.scroll.home();
+    let (top_frame, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), 0);
+    let header = row_of(&top_frame, "✓ read src/tui/transcript.rs") as u16;
+    assert!(ui.apply_mouse(mouse_click(2, header)));
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert_eq!(ui.scroll.top(), 0);
+    assert!(!ui.scroll.follow_end());
+
+    // At the end the view keeps following the newest rows.
+    ui.scroll.end();
+    let (end_frame, _) = fullscreen_snapshot(&mut ui, 80, 24);
+    let body = row_of(&end_frame, "test case_") as u16;
+    assert!(ui.apply_mouse(mouse_click(3, body)));
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    assert!(ui.scroll.follow_end());
+    assert_eq!(ui.scroll.offset_from_bottom(), 0);
+}
+
+#[test]
+fn fullscreen_g_home_end_and_page_keys_scroll_with_an_empty_editor() {
+    let mut ui = FullscreenScenario::Transcript.state();
+    let _ = fullscreen_snapshot(&mut ui, 80, 24);
+    let max_top = ui.scroll.max_top();
+    assert!(max_top > 0);
+    assert!(ui.scroll.follow_end());
+
+    let press = |ui: &mut UiState, code| {
+        let action = handle_ui_key(
+            ui,
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+            false,
+        );
+        assert_eq!(action, KeyAction::Redraw);
+    };
+
+    press(&mut ui, KeyCode::Char('g'));
+    assert_eq!(ui.scroll.top(), 0);
+    assert!(!ui.scroll.follow_end());
+    press(&mut ui, KeyCode::Char('G'));
+    assert_eq!(ui.scroll.top(), max_top);
+    assert!(ui.scroll.follow_end());
+
+    press(&mut ui, KeyCode::Home);
+    assert_eq!(ui.scroll.top(), 0);
+    press(&mut ui, KeyCode::End);
+    assert_eq!(ui.scroll.top(), max_top);
+    assert!(ui.scroll.follow_end());
+
+    press(&mut ui, KeyCode::PageUp);
+    assert!(ui.scroll.top() < max_top);
+    assert!(!ui.scroll.follow_end());
+    press(&mut ui, KeyCode::PageDown);
+    assert_eq!(ui.scroll.top(), max_top);
+    assert!(ui.scroll.follow_end());
+    assert!(ui.editor.is_empty());
 }

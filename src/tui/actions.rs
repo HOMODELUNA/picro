@@ -94,6 +94,9 @@ pub fn switch_model(
 
     ui.status.set_model(&model);
     ui.status.set_context(&base.request.messages);
+    // `Ctrl+L` and `/model` share this path, so the footer's model and thinking
+    // side must update here instead of only on the next turn (TUI-09).
+    ui.footer.thinking = thinking_level.as_str().to_string();
     ui.push(
         LineKind::Info,
         format!(
@@ -940,6 +943,13 @@ mod tests {
         assert_eq!(ui.status.model, "two");
         assert_eq!(ui.status.input, 42, "cumulative usage is not reset");
         assert_eq!(ui.status.output, 7);
+        // The footer's model side is driven by `status` and `footer.thinking`,
+        // so a selection through `Ctrl+L` is visible immediately.
+        assert_eq!(ui.footer.thinking, "medium");
+        assert_eq!(
+            footer::model_text(&ui.footer, &ui.status),
+            "alpha/two • medium"
+        );
         assert_eq!(
             base.session.entries().last().unwrap().entry_type,
             "model_change"
@@ -948,6 +958,29 @@ mod tests {
         let text = texts(&ui).join("\n");
         assert!(text.contains("model: alpha/two  thinking=medium"));
         assert!(!text.contains("sk-test"), "credentials must not be printed");
+    }
+
+    #[test]
+    fn the_model_selector_and_footer_share_the_switch_path() {
+        let models = vec![model("alpha", "one", true), model("alpha", "two", true)];
+        let (_root, mut base) = fixture(models.clone(), false);
+        let mut ui = ui(&models[0]);
+        ui.footer = footer::FooterState::new("/work", "off");
+
+        let listed = list_models(&base, &ui);
+        assert_eq!(listed, models);
+        let text = texts(&ui).join("\n");
+        assert!(text.contains("1. alpha/one (current)"), "{text}");
+        assert!(text.contains("2. alpha/two"), "{text}");
+        assert!(text.contains("select a model by number"), "{text}");
+
+        // The numbered selection calls the same switch path as `/model`.
+        switch_model(&mut base, &mut ui, &listed[1].qualified_id()).unwrap();
+        assert_eq!(ui.footer.thinking, "medium");
+        assert_eq!(
+            footer::model_text(&ui.footer, &ui.status),
+            "alpha/two • medium"
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ use super::dock;
 use super::editor::{Editor, MAX_EDITOR_LINES};
 use super::footer;
 use super::markdown::{self, StyledLine, StyledSpan};
+use super::mouse::{HitRegion, HitTarget};
 use super::status::Status;
 use super::tool_render;
 use super::transcript::{Line as TranscriptLine, LineKind, TAIL_LINES, Transcript};
@@ -39,6 +40,18 @@ pub struct Layout {
     pub editor: u16,
     pub status: u16,
     pub total: u16,
+}
+
+/// One rendered fullscreen document plus the clickable regions it contains.
+///
+/// `lines` are the logical document rows, independent of the scroll position;
+/// `hits` record which document rows belong to a tool card, a thinking block,
+/// or the header/resources block. The renderer stores the regions on
+/// [`UiState`] so a mouse click can be resolved without knowing the layout.
+#[derive(Debug, Default)]
+pub struct FullscreenDocument {
+    pub lines: Vec<StyledLine>,
+    pub hits: Vec<HitRegion>,
 }
 
 /// Split a viewport into tail, completion, editor, and status rows.
@@ -104,9 +117,10 @@ pub fn draw_fullscreen(frame: &mut Frame, ui: &mut UiState) {
     let content_rows = ui
         .editor
         .wrapped_line_count(dock::editor_content_width(area.width) as usize);
+    let pending_rows = ui.pending.lines(area.width as usize).len();
     let layout = dock::dock_layout(
         area.height,
-        dock::DockRequest::new(content_rows, ui.completion.len()),
+        dock::DockRequest::new(content_rows, ui.completion.len()).with_pending(pending_rows),
     );
 
     let transcript_area = Rect {
@@ -121,6 +135,16 @@ pub fn draw_fullscreen(frame: &mut Frame, ui: &mut UiState) {
     // the zero-height rectangles; keeping the walk explicit documents the
     // contract and makes a misplaced section a visible regression.
     let mut y = transcript_area.y + transcript_area.height;
+    draw_pending(
+        frame,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: layout.pending,
+        },
+        ui,
+    );
     y += layout.pending + layout.status + layout.widgets_above;
 
     draw_fullscreen_editor(
@@ -160,6 +184,25 @@ pub fn draw_fullscreen(frame: &mut Frame, ui: &mut UiState) {
         &ui.status,
         ui.no_color,
     );
+}
+
+/// Draw the pending-message block at the top of the dock.
+///
+/// The dock only allocates the rows measured by [`super::pending::PendingState::lines`],
+/// so an empty block draws nothing and the transcript keeps those rows.
+fn draw_pending(frame: &mut Frame, area: Rect, ui: &UiState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = area.width as usize;
+    let lines = ui
+        .pending
+        .lines(width)
+        .into_iter()
+        .take(area.height as usize)
+        .map(|line| styled_line(&line, width, ui.no_color))
+        .collect::<Vec<_>>();
+    Paragraph::new(Text::from(lines)).render(area, frame.buffer_mut());
 }
 
 /// Draw the bordered fullscreen editor and place the cursor.
@@ -305,8 +348,31 @@ fn text_width(text: &str) -> u16 {
 /// place every frame while the scroll model keeps the user's position unless
 /// the view follows the end.
 pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
+    fullscreen_document(ui, width).lines
+}
+
+/// Render the Fullscreen document together with its clickable regions.
+///
+/// The regions are document-relative row ranges; a click resolves through
+/// [`super::UiState::apply_mouse`] after mapping the screen row through the
+/// scroll view. Keeping the mapping separate from the draw means a click can
+/// never change the editor buffer.
+pub fn fullscreen_document(ui: &UiState, width: usize) -> FullscreenDocument {
     let width = width.max(1);
-    let mut lines = ui.header.render(width);
+    let mut document = FullscreenDocument::default();
+
+    let header = ui.header.render(width);
+    if !header.is_empty() {
+        let start = document.lines.len();
+        document.lines.extend(header);
+        if ui.header.show_resources {
+            document.hits.push(HitRegion::new(
+                HitTarget::Resources,
+                start..document.lines.len(),
+            ));
+        }
+    }
+
     let transcript = ui.transcript.borrow();
     let blocks = transcript.blocks();
     let tools = transcript.tools();
@@ -326,6 +392,7 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
     }
 
     let expanded = ui.tools_expanded.borrow();
+    let thinking = ui.thinking.borrow();
     let mut previous: Option<LineKind> = None;
 
     for block in blocks {
@@ -334,15 +401,20 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
             if anchors.get(&block.id) != Some(&index) {
                 continue;
             }
-            separate_block(&mut lines);
-            lines.extend(tool_render::render(
+            separate_block(&mut document.lines);
+            let start = document.lines.len();
+            document.lines.extend(tool_render::render(
                 &tools[index],
                 width,
                 expanded.is_expanded(tools[index].id),
             ));
+            document.hits.push(HitRegion::new(
+                HitTarget::Tool(tools[index].id),
+                start..document.lines.len(),
+            ));
             // Cards are separated from the next block by one blank row; the
             // trailing trim at the end removes it after the last card.
-            lines.push(StyledLine::blank());
+            document.lines.push(StyledLine::blank());
             continue;
         }
 
@@ -350,46 +422,75 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
         // blocks. `separate_block` never doubles an existing blank row, so
         // consecutive tool lines do not grow an empty row each.
         if wants_gap(block.kind) || previous.is_some_and(wants_gap) {
-            separate_block(&mut lines);
+            separate_block(&mut document.lines);
         }
         previous = Some(block.kind);
 
+        let start = document.lines.len();
         match block.kind {
             LineKind::User => {
-                lines.extend(markdown::user_message(&block.text, width));
+                document
+                    .lines
+                    .extend(markdown::user_message(&block.text, width));
             }
             LineKind::Assistant => {
-                lines.extend(markdown::render(&block.text, width));
+                document.lines.extend(markdown::render(&block.text, width));
             }
             LineKind::Thinking => {
-                let collapsed = ui.thinking.borrow().is_collapsed(block.id);
-                lines.extend(blocks::thinking(&block.text, width, collapsed));
+                let collapsed = thinking.is_collapsed(block.id);
+                document
+                    .lines
+                    .extend(blocks::thinking(&block.text, width, collapsed));
+                // A collapsed summary row stays clickable, so the same click
+                // that folded the block can expand it again.
+                if document.lines.len() > start {
+                    document.hits.push(HitRegion::new(
+                        HitTarget::Thinking(block.id),
+                        start..document.lines.len(),
+                    ));
+                }
             }
             kind @ (LineKind::Compaction | LineKind::BranchSummary) => {
-                lines.extend(blocks::summary(kind, &block.text, width));
+                document
+                    .lines
+                    .extend(blocks::summary(kind, &block.text, width));
             }
             kind if blocks::is_status(kind) => {
-                lines.extend(blocks::status(kind, &block.text, width));
+                document
+                    .lines
+                    .extend(blocks::status(kind, &block.text, width));
             }
             kind => {
                 let style = line_style(kind, false);
                 for part in block.text.split('\n') {
                     if part.is_empty() {
-                        lines.push(StyledLine::blank());
+                        document.lines.push(StyledLine::blank());
                     } else {
-                        lines.extend(markdown::wrap(&[StyledSpan::styled(part, style)], width));
+                        document
+                            .lines
+                            .extend(markdown::wrap(&[StyledSpan::styled(part, style)], width));
                     }
                 }
             }
         }
     }
 
+    drop(thinking);
     drop(expanded);
     drop(transcript);
-    while lines.last().is_some_and(StyledLine::is_blank) {
-        lines.pop();
+    while document.lines.last().is_some_and(StyledLine::is_blank) {
+        document.lines.pop();
     }
-    lines
+    // A trimmed trailing blank can shorten the last region; never point past
+    // the document.
+    let len = document.lines.len();
+    for region in &mut document.hits {
+        region.lines.end = region.lines.end.min(len);
+    }
+    document
+        .hits
+        .retain(|region| region.lines.start < region.lines.end);
+    document
 }
 
 /// Whether a block keeps one blank row before it in the Fullscreen document.
@@ -421,6 +522,7 @@ fn separate_block(lines: &mut Vec<StyledLine>) {
 fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if area.height == 0 || area.width == 0 {
         ui.scroll.set_layout(0, area.height as usize);
+        ui.hit_regions.clear();
         return;
     }
 
@@ -428,16 +530,18 @@ fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     // Measure with the full width first, then rewrap when the column is needed
     // so lines never run under the scrollbar.
     let mut width = area.width as usize;
-    let mut lines = fullscreen_lines(ui, width);
-    let scrollbar = lines.len() > area.height as usize;
+    let mut document = fullscreen_document(ui, width);
+    let scrollbar = document.lines.len() > area.height as usize;
     if scrollbar && width > 1 {
         width -= 1;
-        lines = fullscreen_lines(ui, width);
+        document = fullscreen_document(ui, width);
     }
 
-    ui.scroll.set_layout(lines.len(), area.height as usize);
+    ui.scroll
+        .set_layout(document.lines.len(), area.height as usize);
     let range = ui.scroll.visible_range();
-    let visible = lines
+    let visible = document
+        .lines
         .get(range.clone())
         .unwrap_or_default()
         .iter()
@@ -448,6 +552,7 @@ fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         ..area
     };
     Paragraph::new(Text::from(visible)).render(text_area, frame.buffer_mut());
+    ui.hit_regions = document.hits;
 
     if scrollbar && area.width > 1 {
         if let Some(bar) = ui.scroll.scrollbar() {

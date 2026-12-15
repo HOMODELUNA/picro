@@ -22,6 +22,8 @@ pub mod git;
 pub mod golden;
 pub mod keys;
 pub mod markdown;
+pub mod mouse;
+pub mod pending;
 pub mod render;
 pub mod replay;
 pub mod shell;
@@ -40,7 +42,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind,
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -64,6 +66,8 @@ use editor::Editor;
 use footer::FooterState;
 use keys::KeyAction;
 use keys::ScrollAction;
+use mouse::{HitTarget, hit_test};
+use pending::PendingState;
 use startup::HeaderState;
 use startup::StartupInfo;
 use status::Status;
@@ -98,6 +102,12 @@ pub struct UiState {
     pub footer: FooterState,
     /// Fullscreen startup header and loaded-resources block.
     pub header: HeaderState,
+    /// Queued user messages rendered at the top of the dock. Empty by default,
+    /// which collapses the section to zero rows.
+    pub pending: PendingState,
+    /// Clickable document rows recorded by the last fullscreen draw. Mouse
+    /// clicks are resolved against these regions, never against the editor.
+    pub hit_regions: Vec<mouse::HitRegion>,
     /// Fullscreen per-block thinking collapse state. `Ctrl+T` writes here; the
     /// renderer only reads it, so the state survives streaming updates and
     /// resizes because it is keyed by transcript block id.
@@ -128,6 +138,8 @@ impl UiState {
             mode: ViewportMode::Inline,
             footer: FooterState::default(),
             header: HeaderState::default(),
+            pending: PendingState::new(),
+            hit_regions: Vec::new(),
             thinking: RefCell::new(blocks::ThinkingState::new()),
             tools_expanded: RefCell::new(tool_render::ToolExpandState::new()),
             activity: Rc::new(Cell::new(activity::Activity::Idle)),
@@ -165,8 +177,16 @@ impl UiState {
         }
     }
 
-    /// Apply a mouse event. Only wheel scrolling is handled; returns whether the
-    /// frame needs a redraw.
+    /// Apply a mouse event and return whether the frame needs a redraw.
+    ///
+    /// The wheel scrolls the transcript. A left click resolves the document row
+    /// under the pointer against the regions recorded by the last draw and
+    /// toggles a tool card, a thinking block, or the header/resources block.
+    /// Clicks on the dock, on empty transcript rows, or with any other button
+    /// are ignored, so the editor buffer never changes because of a mouse
+    /// event. picro never implements its own copy selection: drags and button
+    /// releases are ignored, and the terminal's selection modifier (usually
+    /// Shift) keeps native text selection available while capture is on.
     pub fn apply_mouse(&mut self, mouse: MouseEvent) -> bool {
         if !self.mode.is_fullscreen() {
             return false;
@@ -180,8 +200,53 @@ impl UiState {
                 self.scroll.wheel_down();
                 true
             }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.click(mouse.column as usize, mouse.row as usize)
+            }
             _ => false,
         }
+    }
+
+    fn click(&mut self, _column: usize, row: usize) -> bool {
+        // The transcript occupies the rows above the dock. `viewport_height`
+        // is measured by the last draw, so a click below it belongs to the
+        // dock and never to a transcript block.
+        if row >= self.scroll.viewport_height() {
+            return false;
+        }
+        let line = self.scroll.top() + row;
+        match hit_test(&self.hit_regions, line) {
+            Some(HitTarget::Tool(id)) => {
+                self.tools_expanded.borrow_mut().toggle(id);
+                true
+            }
+            Some(HitTarget::Thinking(block)) => {
+                self.thinking.borrow_mut().toggle(block);
+                true
+            }
+            Some(HitTarget::Resources) => {
+                self.header.toggle_resources();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replace the queued pending messages.
+    ///
+    /// Follow-up/steering submission is still disabled while a turn runs (spec
+    /// 11.4); this is the presentation state used by the dock and tests.
+    pub fn set_pending<I, S>(&mut self, messages: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.pending.set_messages(messages);
+    }
+
+    /// Clear the pending block, collapsing it to zero rows.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
     }
 
     /// Record the startup summary for the active viewport.
@@ -216,6 +281,8 @@ impl UiState {
         *self.thinking.borrow_mut() = blocks::ThinkingState::new();
         *self.tools_expanded.borrow_mut() = tool_render::ToolExpandState::new();
         *self.tools.borrow_mut() = None;
+        self.pending.clear();
+        self.hit_regions.clear();
 
         if !self.mode.is_fullscreen() {
             if let Some(info) = self.header.info.clone() {

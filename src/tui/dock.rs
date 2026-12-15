@@ -15,10 +15,12 @@
 //! ```
 //!
 //! TUI-03 renders the editor, the completion list, and the two-line footer, and
-//! embeds the agent activity in the editor's top border. Pending messages, the
-//! standalone status row, and extension widgets are placeholders with zero
-//! height: the running/retry/compaction indicator lives on the editor border
-//! (see [`super::activity`]), so a separate status row would only duplicate it.
+//! embeds the agent activity in the editor's top border. TUI-09 renders the
+//! pending user messages in the first section; an empty (or cleared) pending
+//! block keeps zero rows. The standalone status row and extension widgets stay
+//! placeholders with zero height: the running/retry/compaction indicator lives
+//! on the editor border (see [`super::activity`]), so a separate status row
+//! would only duplicate it.
 //!
 //! The editor grows with its wrapped content up to `max(5, terminal_rows * 30%)`
 //! rows, including the two horizontal borders. The dock always leaves at least
@@ -49,6 +51,9 @@ pub const EDITOR_HEIGHT_PERCENT: u16 = 30;
 
 /// Completion rows the editor shows under its bottom border.
 pub const MAX_COMPLETION_ROWS: u16 = 5;
+
+/// Pending rows the dock gives the queued-message block.
+pub const MAX_PENDING_ROWS: u16 = super::pending::MAX_PENDING_ROWS;
 
 /// Horizontal padding inside the editor borders.
 pub const EDITOR_PADDING: u16 = 1;
@@ -127,6 +132,8 @@ pub struct DockRequest {
     pub content_rows: usize,
     /// Completion candidates to show.
     pub completion_rows: usize,
+    /// Rendered pending-message rows; zero collapses the section.
+    pub pending_rows: usize,
 }
 
 impl DockRequest {
@@ -134,7 +141,14 @@ impl DockRequest {
         Self {
             content_rows,
             completion_rows,
+            pending_rows: 0,
         }
+    }
+
+    /// Request rows for the pending-message block.
+    pub fn with_pending(mut self, pending_rows: usize) -> Self {
+        self.pending_rows = pending_rows;
+        self
     }
 }
 
@@ -160,8 +174,10 @@ pub fn editor_content_width(width: u16) -> u16 {
 /// Split the terminal into transcript fill and dock sections.
 ///
 /// The footer keeps its two rows first because it carries the session context,
-/// then the editor takes up to its cap, then the completion list gets whatever
-/// is left. The transcript always keeps [`MIN_TRANSCRIPT_ROWS`].
+/// then the editor takes up to its cap, then pending messages, then the
+/// completion list gets whatever is left. The transcript always keeps
+/// [`MIN_TRANSCRIPT_ROWS`], so an empty pending block costs nothing and a full
+/// one still leaves the newest transcript row visible.
 pub fn dock_layout(height: u16, request: DockRequest) -> DockLayout {
     let total = height.max(1);
     let footer = FOOTER_ROWS.min(total.saturating_sub(MIN_TRANSCRIPT_ROWS));
@@ -169,13 +185,18 @@ pub fn dock_layout(height: u16, request: DockRequest) -> DockLayout {
     let available = budget.saturating_sub(MIN_TRANSCRIPT_ROWS);
 
     let editor = editor_height(total, request.content_rows).min(available);
+    let remaining = available - editor;
+    let pending = u16::try_from(request.pending_rows)
+        .unwrap_or(u16::MAX)
+        .min(MAX_PENDING_ROWS)
+        .min(remaining);
     let completion = u16::try_from(request.completion_rows)
         .unwrap_or(u16::MAX)
         .min(MAX_COMPLETION_ROWS)
-        .min(available - editor);
+        .min(remaining - pending);
 
     DockLayout {
-        pending: 0,
+        pending,
         status: 0,
         widgets_above: 0,
         editor,
@@ -205,7 +226,7 @@ mod tests {
                 DockSection::Footer,
             ]
         );
-        // Placeholders take no height in TUI-03.
+        // An empty pending block takes no height; placeholders stay at zero.
         assert_eq!(layout.pending, 0);
         assert_eq!(layout.status, 0);
         assert_eq!(layout.widgets_above, 0);
@@ -283,6 +304,47 @@ mod tests {
         let capped = dock_layout(24, DockRequest::new(20, 0));
         assert_eq!(capped.editor, 7);
         assert_eq!(capped.editor_content_rows(), 5);
+    }
+
+    #[test]
+    fn pending_rows_render_above_the_editor_and_collapse_to_zero() {
+        let empty = dock_layout(24, DockRequest::new(1, 0));
+        assert_eq!(empty.pending, 0);
+
+        let layout = dock_layout(24, DockRequest::new(1, 0).with_pending(3));
+        assert_eq!(layout.pending, 3);
+        assert_eq!(layout.editor, MIN_EDITOR_ROWS);
+        assert_eq!(layout.footer, FOOTER_ROWS);
+        assert_eq!(24 - layout.height(), 16);
+        assert!(24 - layout.height() >= MIN_TRANSCRIPT_ROWS);
+
+        // The section order is fixed: pending comes before the editor.
+        let sections = layout.sections();
+        let pending = sections
+            .iter()
+            .position(|(section, _)| *section == DockSection::Pending)
+            .unwrap();
+        let editor = sections
+            .iter()
+            .position(|(section, _)| *section == DockSection::Editor)
+            .unwrap();
+        assert!(pending < editor);
+
+        // More messages than the cap never eat the whole transcript.
+        let capped = dock_layout(40, DockRequest::new(1, 0).with_pending(50));
+        assert_eq!(capped.pending, MAX_PENDING_ROWS);
+    }
+
+    #[test]
+    fn pending_rows_shrink_before_the_transcript_loses_its_last_row() {
+        let tight = dock_layout(5, DockRequest::new(20, 0).with_pending(5));
+        assert_eq!(tight.pending, 0);
+        assert_eq!(5 - tight.height(), MIN_TRANSCRIPT_ROWS);
+
+        // Pending gets rows before the completion list, which is transient.
+        let shared = dock_layout(10, DockRequest::new(1, 5).with_pending(2));
+        assert_eq!(shared.pending, 2);
+        assert!(shared.completion < MAX_COMPLETION_ROWS);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 
 相关文档：
 
-- 本地计划：`wang/tui-pi-parity-plan.md`（不随仓库提交）
+- 本地计划：`wang/old-plans/tui-pi-parity-plan.md`（已完成并归档，不随仓库提交）
 - `docs/spec/README.md` 附录 C
 - pi 1.10.0 源码：`/tmp/pi110-src/package`、`/tmp/pi-ai-110/package`
 
@@ -785,7 +785,7 @@ picro：
 - 无自定义 editor
 - 无自定义 autocomplete provider
 
-更详细的窗口差距见本地计划 `wang/tui-pi-parity-plan.md`（不随仓库提交）。
+更详细的窗口差距见本地计划 `wang/old-plans/tui-pi-parity-plan.md`（已完成并归档，不随仓库提交）。
 
 ---
 

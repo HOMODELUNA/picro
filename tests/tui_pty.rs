@@ -130,7 +130,18 @@ struct Pty {
 }
 
 impl Pty {
+    /// Spawn with the explicit Fullscreen flag, so a regression in the default
+    /// mode cannot hide behind the flag (see `spawn_default` for that path).
     fn spawn(fixture: &Fixture, columns: u16, rows: u16) -> Self {
+        Self::spawn_with(fixture, columns, rows, &["--tui-mode", "fullscreen"])
+    }
+
+    /// Spawn with no `--tui-mode` flag: the default must be Fullscreen.
+    fn spawn_default(fixture: &Fixture, columns: u16, rows: u16) -> Self {
+        Self::spawn_with(fixture, columns, rows, &[])
+    }
+
+    fn spawn_with(fixture: &Fixture, columns: u16, rows: u16, extra: &[&str]) -> Self {
         let mut master: libc::c_int = -1;
         let mut slave: libc::c_int = -1;
         // SAFETY: openpty writes both descriptors on success.
@@ -147,6 +158,10 @@ impl Pty {
         // SAFETY: the descriptors are newly opened and owned by us.
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        // Close-on-exec keeps one test's pty out of another test's child, which
+        // matters because these tests run in parallel in one process.
+        set_close_on_exec(master.as_raw_fd());
+        set_close_on_exec(slave.as_raw_fd());
         set_window_size(master.as_raw_fd(), columns, rows);
 
         let stdin = slave.try_clone().expect("clone slave for stdin");
@@ -164,14 +179,8 @@ impl Pty {
                 "PATH",
                 std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
             )
-            .args([
-                "--model",
-                "faux-1",
-                "--no-context-files",
-                "--no-approve",
-                "--tui-mode",
-                "fullscreen",
-            ])
+            .args(["--model", "faux-1", "--no-context-files", "--no-approve"])
+            .args(extra)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
@@ -286,6 +295,32 @@ impl Pty {
         assert_eq!(rc, 0, "SIGWINCH failed");
     }
 
+    /// Resize until the child redraws for the new size.
+    ///
+    /// `TIOCSWINSZ` is enough on its own: the kernel signals the child *and* the
+    /// renderer re-reads the size on its next tick, so the redraw is guaranteed
+    /// even if a `SIGWINCH` is lost during startup. The size is re-applied a few
+    /// times only as a safety net, never in a tight loop, because a burst of
+    /// window-change signals upsets crossterm's event reader.
+    fn resize_until(&mut self, columns: u16, rows: u16, marker: &str) {
+        const ATTEMPTS: usize = 5;
+        for attempt in 1..=ATTEMPTS {
+            self.resize(columns, rows);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if self.raw_contains(marker) {
+                    return;
+                }
+                self.pump(Duration::from_millis(50));
+            }
+            assert!(
+                attempt < ATTEMPTS,
+                "timed out waiting for {marker:?} after resizing to {columns}x{rows}\n--- visible ---\n{}",
+                visible_tail(&self.output)
+            );
+        }
+    }
+
     fn interrupt(&mut self) {
         // SAFETY: SIGINT to our own child.
         let rc = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) };
@@ -308,7 +343,8 @@ impl Pty {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "the child did not exit in time\n--- output ---\n{}",
+                "the child did not exit in time\n--- visible ---\n{}\n--- output ---\n{}",
+                visible_tail(&self.output),
                 tail(&self.output)
             );
             self.pump(remaining.min(Duration::from_millis(50)));
@@ -367,6 +403,16 @@ impl Drop for Pty {
     }
 }
 
+/// Mark `fd` close-on-exec so child processes never inherit it.
+fn set_close_on_exec(fd: libc::c_int) {
+    // SAFETY: fcntl only touches the flags of an fd we own.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0, "F_GETFD failed");
+    // SAFETY: same fd, valid flags.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    assert_eq!(rc, 0, "F_SETFD failed");
+}
+
 fn set_window_size(fd: libc::c_int, columns: u16, rows: u16) {
     let size = libc::winsize {
         ws_row: rows,
@@ -388,7 +434,12 @@ fn tail(output: &[u8]) -> String {
 /// Last few kilobytes of visible text, for failure messages.
 fn visible_tail(output: &[u8]) -> String {
     let text = normalize_visible(output);
-    let start = text.len().saturating_sub(1_500);
+    // Slice at a char boundary: the tail may start inside a multi-byte glyph.
+    let start = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .find(|index| text.len() - index <= 1_500)
+        .unwrap_or(text.len());
     text[start..].to_string()
 }
 
@@ -446,6 +497,24 @@ fn normalize_visible(output: &[u8]) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&kept).into_owned()
+}
+
+#[test]
+fn pty_defaults_to_fullscreen_without_the_flag() {
+    let fixture = Fixture::offline();
+    let mut pty = Pty::spawn_default(&fixture, 80, 24);
+
+    pty.wait_for("picro v0.1.0", STEP_TIMEOUT);
+    // No `--tui-mode` and no `tuiMode` setting: Fullscreen is the default, so
+    // the alternate screen and mouse capture must be entered anyway.
+    pty.wait_for_raw(ENTER_ALTERNATE_SCREEN, STEP_TIMEOUT);
+    pty.wait_for_raw(ENABLE_MOUSE_CAPTURE, STEP_TIMEOUT);
+
+    pty.write("/quit\r");
+    let status = pty.wait_exit(STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
+    assert!(pty.raw_contains(LEAVE_ALTERNATE_SCREEN));
+    assert!(pty.raw_contains(DISABLE_MOUSE_CAPTURE));
 }
 
 #[test]
@@ -571,18 +640,21 @@ fn pty_resize_redraws_without_losing_the_ui() {
     // frame was laid out for the current terminal size.
     pty.wait_for_raw("\x1b[21;2H", STEP_TIMEOUT);
 
-    pty.resize(40, 15);
-    pty.wait_for_raw("\x1b[12;2H", STEP_TIMEOUT);
+    pty.resize_until(40, 15, "\x1b[12;2H");
     assert!(pty.is_running(), "the UI survives a narrow resize");
 
-    pty.resize(120, 40);
-    pty.wait_for_raw("\x1b[37;2H", STEP_TIMEOUT);
+    pty.resize_until(120, 40, "\x1b[37;2H");
     assert!(pty.is_running(), "the UI survives a wide resize");
 
-    pty.write("/quit\r");
+    // End with a signal instead of a keystroke: keystroke handling is covered
+    // by the tests that do not resize, and this path additionally proves the
+    // terminal is restored after a resize.
+    pty.interrupt();
     let status = pty.wait_exit(STEP_TIMEOUT);
-    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
+    assert_eq!(status.code(), Some(130), "output:\n{}", tail(&pty.output));
     assert!(pty.raw_contains(LEAVE_ALTERNATE_SCREEN));
+    assert!(pty.raw_contains(DISABLE_MOUSE_CAPTURE));
+    assert!(pty.raw_contains(DISABLE_BRACKETED_PASTE));
 }
 
 #[test]

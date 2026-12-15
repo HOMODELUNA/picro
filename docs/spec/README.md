@@ -36,7 +36,7 @@
 | D2 | v1 接口 | 交互 + `-p/--print` + `--mode json` | 不做 RPC/SDK |
 | D3 | Provider | v1 只实现 `openai-completions`；`models.json` 中 `anthropic` 条目直接忽略；仅 API key | M1 只交付 OpenAI-compatible |
 | D4 | 模型元数据 | **只读 `models.json`** | 不内置模型、不访问 pi.dev、不读写 `models-store.json` |
-| D5 | 终端 UI | ratatui 实现；先滚动式，之后迁移全屏 | v1 用 inline viewport，后续切 fullscreen |
+| D5 | 终端 UI | ratatui 实现；v1 inline，v0.2 起默认 fullscreen | v1 用 inline viewport；v0.2 默认 fullscreen，inline 保留为兼容模式 |
 | D6 | 会话 | 读写 pi v3 JSONL；只写线性链 | 读分支会话只走最后叶子 |
 | D7 | 扩展 | 读取 skills 目录与 `SKILL.md`；不执行脚本；不做 TS 扩展 | prompt templates 保留；MCP 后续 |
 | D8 | 平台与栈 | Linux/macOS；tokio + reqwest + ratatui | 二进制名 `picro`；沿用 `PI_*`；`AI_AGENT=picro` |
@@ -61,7 +61,8 @@
 - RPC 模式、TypeScript SDK。
 - pi 扩展（extension）加载、Pi packages、npm/git 资源安装。
 - MCP 服务器；计划在 v1.1。
-- 图片输入、内联图片、主题、全屏 TUI、鼠标、剪贴板。
+- 图片输入、内联图片、剪贴板。
+- 用户可配置的主题系统（v0.2 只有一套内置颜色 token 和 `NO_COLOR`）。
 - 分支导航 `/tree`、`/fork`、`/clone`，`/share`，HTML 导出。
 - OAuth 登录与订阅账号；Bedrock、Vertex 云凭证。
 - Anthropic Messages provider（v1.1）；v1 的 `models.json` 中 `anthropic` 条目被忽略。
@@ -122,7 +123,9 @@
 | M3 | ratatui inline 交互、JSON 模式、压缩、thinking | 人工冒烟 + 事件/渲染快照 |
 | M4 | skills、prompt templates、项目信任、重试、`@file` | 兼容性矩阵全部通过 |
 
-v1.1：Anthropic Messages provider、MCP（stdio）、`-r/--resume`、steering/follow-up、图片输入、`openai-responses`、ratatui fullscreen 视口。
+v0.2：ratatui fullscreen 视口、Markdown 消息、工具卡片、session 回放、pending UI、鼠标滚动与点击、颜色 token（11.11）。
+
+v1.1：Anthropic Messages provider、MCP（stdio）、`-r/--resume`、steering/follow-up、图片输入、`openai-responses`。
 
 ---
 
@@ -135,7 +138,7 @@ v1.1：Anthropic Messages provider、MCP（stdio）、`-r/--resume`、steering/f
 | 共享会话文件被两个 agent 同时写 | 独占 flock；第二个进程报错 |
 | OpenAI-compatible 端点差异大 | `compat` 子集 + 明确报错；不猜测 |
 | 只支持 `models.json` 导致零配置启动不可用 | 启动错误给出示例路径；README 提供最小配置；文档明确这是 v1 的取舍 |
-| ratatui inline 视口的 scrollback 限制 | 已提交行不重写；用 tail 窗口 + `insert_before`；全屏迁移保留同一 Transcript 模型 |
+| ratatui inline 视口的 scrollback 限制 | 已提交行不重写；用 tail 窗口 + `insert_before`；fullscreen 复用同一 Transcript 模型 |
 | Rust 异步取消导致子进程泄漏 | 进程组 + `kill_on_drop` + 显式清理；测试覆盖 |
 | 终端按键差异 | slash command 等价物；文档列出组合键 |
 | 用户期望 pi 全功能 | CLI 明确拒绝 + README 兼容矩阵 |
@@ -150,7 +153,7 @@ v1.1：Anthropic Messages provider、MCP（stdio）、`-r/--resume`、steering/f
 | 扩展 | TypeScript | 无 |
 | MCP | 内置 | 无（v1.1） |
 | RPC/SDK | 有 | 无 |
-| 全屏 TUI | 默认全屏 | ratatui inline（滚动式）；fullscreen 后续 |
+| 全屏 TUI | 默认全屏 | v1 默认 ratatui inline（滚动式）；v0.2 起默认 fullscreen，inline 保留 |
 | 模型来源 | 内置目录 + pi.dev catalog | 只读 `models.json` |
 | Provider 首期 | 全部 | v1 只有 `openai-completions`；`anthropic-messages` 配置被忽略，v1.1 生效 |
 | 分支/fork/tree | 有 | 无；只读最后叶子 |
@@ -158,7 +161,7 @@ v1.1：Anthropic Messages provider、MCP（stdio）、`-r/--resume`、steering/f
 | skills | 支持，可含脚本 | 只读 `SKILL.md`；不执行脚本 |
 | OAuth | 支持 | 不支持 |
 | prompt cache | 支持 | 不支持 |
-| 主题 | 支持 | 不支持 |
+| 主题 | 支持（主题文件、切换） | 只有一套内置颜色 token + `NO_COLOR`，不支持主题文件 |
 | 包管理 | 支持 | 不支持 |
 | `AI_AGENT` | `pi` | `picro` |
 | 默认 preamble | “inside pi” | “inside picro” |

@@ -61,11 +61,23 @@ src/
     json.rs
     events.rs
   tui/
-    mod.rs             TuiApp、视口模式、事件循环
+    mod.rs             TuiApp、事件循环、单轮执行
+    viewport.rs        视口模式（来自 config）与 fullscreen 滚动模型
+    terminal.rs        raw mode、alternate screen、鼠标、panic/SIGINT 恢复
     editor.rs          多行编辑、光标、历史
-    transcript.rs      逻辑行、样式、换行缓存
-    render.rs          Inline / Fullscreen 渲染
-    keymap.rs          按键映射
+    transcript.rs      逻辑行、块、样式、换行缓存
+    markdown.rs        Markdown 与宽度换行
+    blocks.rs          thinking 与状态块
+    dock.rs            pending/editor/footer 的 dock 布局
+    footer.rs          两行 footer 与截断
+    activity.rs        spinner、重试倒计时、压缩状态
+    pending.rs         pending 消息区
+    tool_render/       工具卡片（read/bash/edit/write 专用）
+    replay.rs          session 回放
+    mouse.rs           点击命中区域
+    theme.rs           颜色 token 与 NO_COLOR
+    golden.rs          TestBackend 快照助手
+    keys.rs            按键映射
     completion.rs      命令与路径补全
   util/
     text.rs json.rs time.rs fs.rs

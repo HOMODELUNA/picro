@@ -11,10 +11,41 @@ use serde_json::{Map, Value};
 use crate::config::{Diagnostics, paths};
 use crate::error::AppError;
 use crate::model::ThinkingLevel;
-use crate::tui::viewport::ViewportMode;
 
 /// Built-in default tools (spec section 8.1).
 pub const DEFAULT_TOOLS: [&str; 4] = ["read", "bash", "edit", "write"];
+
+/// How the interactive UI presents the transcript (spec section 11.11).
+///
+/// The value is resolved from `tuiMode` (spec section 5.3) or `--tui-mode`
+/// (spec section 4.6). It lives here, with the other settings enums, so the
+/// `config` layer never depends on `tui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportMode {
+    /// Alternate screen with a transcript that fills the area above the dock.
+    #[default]
+    Fullscreen,
+    /// The v1 inline viewport that commits finished lines to the scrollback.
+    Inline,
+}
+
+impl ViewportMode {
+    /// Parse a `tuiMode` setting or `--tui-mode` value.
+    ///
+    /// `regular` is pi's legacy name for the inline viewport and maps to
+    /// [`ViewportMode::Inline`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fullscreen" => Some(Self::Fullscreen),
+            "inline" | "regular" => Some(Self::Inline),
+            _ => None,
+        }
+    }
+
+    pub fn is_fullscreen(self) -> bool {
+        self == Self::Fullscreen
+    }
+}
 
 /// `quietStartup` values (spec section 11.7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -171,4 +171,34 @@ mod tests {
         assert!(take_mouse_capture());
         assert!(!take_mouse_capture());
     }
+
+    /// The panic path must restore the terminal instead of aborting with raw
+    /// mode, mouse capture, and the alternate screen still active.
+    ///
+    /// The hook is global, so the test swaps in a quiet hook first and puts the
+    /// previous one back before asserting, keeping the failure message.
+    #[test]
+    fn the_panic_hook_restores_every_terminal_capability() {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        install_panic_hook();
+
+        mark_active();
+        mark_alternate_screen();
+        mark_mouse_capture();
+        let caught = std::panic::catch_unwind(|| panic!("simulated panic in the UI loop"));
+
+        std::panic::set_hook(previous);
+
+        assert!(caught.is_err(), "the panic must unwind to the caller");
+        assert!(!take_active(), "the panic hook must restore raw mode");
+        assert!(
+            !take_alternate_screen(),
+            "the panic hook must leave the alternate screen"
+        );
+        assert!(
+            !take_mouse_capture(),
+            "the panic hook must release mouse capture"
+        );
+    }
 }

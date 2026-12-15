@@ -1,7 +1,9 @@
 //! Viewport mode and fullscreen scroll state (spec section 11.11).
 //!
 //! [`ViewportMode`] is the resolved `tuiMode`/`--tui-mode` value. Fullscreen is
-//! the v0.2 default; Inline keeps the v1 `insert_before` viewport.
+//! the v0.2 default; Inline keeps the v1 `insert_before` viewport. The enum is
+//! defined in `config::settings` so the settings layer never depends on the UI;
+//! it is re-exported here for the renderer.
 //!
 //! [`ScrollView`] is the pure scroll model used by the fullscreen transcript:
 //! it tracks the absolute top row, whether the view is pinned to the newest
@@ -9,33 +11,7 @@
 //! last frame. New output keeps the user's position unless the view follows the
 //! end, and every operation is clamped to the current scroll range.
 
-/// How the interactive UI presents the transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ViewportMode {
-    /// Alternate screen with a transcript that fills the area above the dock.
-    #[default]
-    Fullscreen,
-    /// The v1 inline viewport that commits finished lines to the scrollback.
-    Inline,
-}
-
-impl ViewportMode {
-    /// Parse a `tuiMode` setting or `--tui-mode` value.
-    ///
-    /// `regular` is pi's legacy name for the inline viewport and maps to
-    /// [`ViewportMode::Inline`].
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "fullscreen" => Some(Self::Fullscreen),
-            "inline" | "regular" => Some(Self::Inline),
-            _ => None,
-        }
-    }
-
-    pub fn is_fullscreen(self) -> bool {
-        self == Self::Fullscreen
-    }
-}
+pub use crate::config::settings::ViewportMode;
 
 /// Scroll position of a fullscreen transcript.
 ///

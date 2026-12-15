@@ -7,6 +7,7 @@
 //! snapshots.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -49,6 +50,9 @@ pub struct Layout {
 /// `hits` record which document rows belong to a tool card, a thinking block,
 /// or the header/resources block. The renderer stores the regions on
 /// [`UiState`] so a mouse click can be resolved without knowing the layout.
+///
+/// The cache hands out an [`Rc`] so a frame that only scrolls reuses the
+/// document instead of copying every row.
 #[derive(Debug, Default, Clone)]
 pub struct FullscreenDocument {
     pub lines: Vec<StyledLine>,
@@ -375,7 +379,7 @@ struct ToolKey {
 #[derive(Debug, Default)]
 pub struct DocumentCache {
     key: Option<DocumentKey>,
-    documents: Vec<(usize, FullscreenDocument)>,
+    documents: Vec<(usize, Rc<FullscreenDocument>)>,
     blocks: BTreeMap<BlockKey, Vec<StyledLine>>,
     tools: BTreeMap<ToolKey, Vec<StyledLine>>,
     block_renders: usize,
@@ -408,14 +412,14 @@ impl DocumentCache {
         }
     }
 
-    fn cached_document(&self, width: usize) -> Option<FullscreenDocument> {
+    fn cached_document(&self, width: usize) -> Option<Rc<FullscreenDocument>> {
         self.documents
             .iter()
             .find(|(cached, _)| *cached == width)
-            .map(|(_, document)| document.clone())
+            .map(|(_, document)| Rc::clone(document))
     }
 
-    fn store_document(&mut self, width: usize, document: FullscreenDocument) {
+    fn store_document(&mut self, width: usize, document: Rc<FullscreenDocument>) {
         self.documents.push((width, document));
         // A frame measures at most two widths (with and without the scrollbar
         // column). Keeping a small window bounds memory without thrashing.
@@ -439,7 +443,7 @@ const MAX_CACHED_DOCUMENTS: usize = 4;
 /// place every frame while the scroll model keeps the user's position unless
 /// the view follows the end.
 pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
-    fullscreen_document(ui, width).lines
+    fullscreen_document(ui, width).lines.clone()
 }
 
 /// Render the Fullscreen document together with its clickable regions.
@@ -451,15 +455,15 @@ pub fn fullscreen_lines(ui: &UiState, width: usize) -> Vec<StyledLine> {
 ///
 /// The assembled document and every finished block layout are cached on
 /// [`super::UiState`], so a scroll-only frame returns the previous document.
-pub fn fullscreen_document(ui: &UiState, width: usize) -> FullscreenDocument {
+pub fn fullscreen_document(ui: &UiState, width: usize) -> Rc<FullscreenDocument> {
     let width = width.max(1);
     let mut cache = ui.document_cache.borrow_mut();
     cache.prepare(ui);
     if let Some(document) = cache.cached_document(width) {
         return document;
     }
-    let document = build_fullscreen_document(ui, width, &mut cache);
-    cache.store_document(width, document.clone());
+    let document = Rc::new(build_fullscreen_document(ui, width, &mut cache));
+    cache.store_document(width, Rc::clone(&document));
     document
 }
 
@@ -701,7 +705,7 @@ fn draw_fullscreen_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         ..area
     };
     Paragraph::new(Text::from(visible)).render(text_area, frame.buffer_mut());
-    ui.hit_regions = document.hits;
+    ui.hit_regions.clone_from(&document.hits);
 
     if scrollbar && area.width > 1 {
         if let Some(bar) = ui.scroll.scrollbar() {

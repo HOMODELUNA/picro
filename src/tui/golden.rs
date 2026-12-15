@@ -71,10 +71,12 @@ pub fn fixture_path(size: &str, name: &str) -> PathBuf {
 
 /// Compare `actual` with the fixture at `path`.
 ///
-/// With [`UPDATE_ENV`] set the fixture is rewritten and the comparison is
-/// skipped; otherwise a missing fixture is a failure, never a silent pass.
+/// With [`UPDATE_ENV`] set to `1` the fixture is rewritten and the comparison is
+/// skipped; otherwise a missing fixture is a failure, never a silent pass. Any
+/// other value (including a stray `0`) compares as usual, so an inherited
+/// environment cannot turn the whole suite green.
 pub fn assert_matches(actual: &str, path: &Path) {
-    if std::env::var_os(UPDATE_ENV).is_some_and(|value| value != "0") {
+    if std::env::var(UPDATE_ENV).is_ok_and(|value| value == "1") {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create fixture directory");
         }

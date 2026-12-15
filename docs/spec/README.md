@@ -24,6 +24,8 @@
 
 跨模块引用使用章节号，例如“见 8.1”。
 
+非规范说明：[pi 扩展能力与 picro 差距](../extension-gaps.md)，重点覆盖自定义工具、事件 hook 和命令。
+
 ---
 
 ## 0. 已确认的决策
@@ -165,3 +167,5 @@ v1.1：Anthropic Messages provider、MCP（stdio）、`-r/--resume`、steering/f
 | `models-store.json` | 读写 | 不读不写 |
 
 以上差异必须在项目 README 的兼容矩阵中重复列出。
+
+自定义工具、事件 hook、命令、package、MCP 和 codemode 的逐项差距见 [pi 扩展能力与 picro 差距](../extension-gaps.md)。

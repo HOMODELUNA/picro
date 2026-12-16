@@ -140,6 +140,25 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - `/healthz` 返回 JSON 状态；`/api/*` 只返回 JSON，绝不回退到 `index.html`。
 - `/assets/*` 使用长期缓存；`index.html` 不缓存；`sw.js` 与 `manifest.webmanifest` 每次重验证。
 - 默认只监听回环地址，并校验回环绑定下的 `Host`。
+- `PICRO_WEB_HEARTBEAT_MS` 覆盖 SSE 心跳间隔（默认 30000），供端到端测试观察心跳。
+
+#### 聊天 API
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `POST` | `/api/agent/new` | 在 `cwd` 下新建会话；请求体可带一条命令，`ensure_session` 只开会话 |
+| `POST` | `/api/agent/:id` | 向会话发送一条命令：`prompt`、`abort`、`get_state`、`follow_up`、`bash` 等 |
+| `GET` | `/api/agent/:id` | 会话状态；会话不在运行时返回 `{"running":false}` |
+| `GET` | `/api/agent/:id/events` | `text/event-stream` 事件流 |
+| `GET` | `/api/agent/running` | 正在运行的会话 id 列表 |
+
+- 成功响应为 `{"success":true,"data":…}`；失败为 `{"error":…}`，必要时附带 `code`。
+- 命令被拒绝时返回 `400` 并保留可读原因；`prompt` 类错误带 `"code":"prompt_rejected"`。
+- 未实现的 `/api/*` 统一返回 `501` 与 `"code":"unsupported"`。
+- 每个会话一个独立 actor 任务，同一会话同时只运行一轮；多个 SSE 客户端都会收到事件。
+- 事件流以注释行开头，随后是 `connected`，空闲时每 30 秒一个 `heartbeat`。
+- 客户端断开 SSE 不取消正在运行的 turn；落后的客户端收到 `session_ended` 后重连。
+- 事件带 `seq` 与 `sessionId`；pi-web 不消费的 `turn_start`、`turn_end`、`entry_appended`、`bash_execution_update` 不下发。
 
 ---
 

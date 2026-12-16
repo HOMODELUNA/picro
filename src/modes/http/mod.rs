@@ -1,12 +1,19 @@
-//! HTTP mode: an axum server that hosts the Web UI and a minimal JSON API.
+//! HTTP mode: an axum server that hosts the Web UI, its static assets, and the
+//! JSON API behind the page.
 //!
-//! Ticket 01 covers the server and static-asset slice only. Chat, session, and
-//! model endpoints belong to later tickets; `/api/*` currently returns a JSON
-//! 404 so it can never fall back to the SPA HTML.
+//! Ticket 01 built the server and the static slice; ticket 03 adds the chat loop:
+//! create a session, send a command, read its state, and stream its events. Every
+//! other `/api/*` path answers `501` in the plan's `unsupported` shape, so the
+//! page can tell a missing feature from a wrong request.
 
+mod api;
 mod assets;
 mod auth;
 mod cli;
+mod session;
+mod sse;
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -14,24 +21,32 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::json;
 
 use crate::cli::Cli;
 use crate::config::Diagnostics;
 use crate::error::AppError;
 use crate::exit;
+use crate::provider::HttpProvider;
 
 pub use assets::WebAssets;
 pub use cli::{
     DEFAULT_HOST, DEFAULT_PORT, HOST_ENV, HttpEnv, HttpSettings, PORT_ENV, WEBUI_ASSETS_ENV,
 };
+pub use session::{Registry as SessionRegistry, SessionHandle};
 
 /// Shared server state.
 #[derive(Clone)]
 pub struct AppState {
     assets: Option<WebAssets>,
     bind_host: String,
+    /// Live session actors, one thread each.
+    sessions: Arc<SessionRegistry>,
+    /// The provider every session streams through.
+    provider: Arc<dyn crate::provider::Provider>,
+    /// The command line a new session is prepared from.
+    cli: Arc<Cli>,
 }
 
 /// Build the router with the default loopback host policy.
@@ -41,13 +56,74 @@ pub fn app(assets: Option<WebAssets>) -> Router {
 
 /// Build the router for a specific bind host.
 pub fn app_with_host(assets: Option<WebAssets>, bind_host: impl Into<String>) -> Router {
-    let state = AppState {
+    router(state_for(assets, bind_host, Arc::new(UnavailableProvider)))
+}
+
+/// Build the router around a provider and a command line, which is what the
+/// tests and [`run_blocking`] need.
+pub fn app_with(
+    assets: Option<WebAssets>,
+    bind_host: impl Into<String>,
+    cli: &Cli,
+    provider: Arc<dyn crate::provider::Provider>,
+) -> Router {
+    let mut state = state_for(assets, bind_host, provider);
+    state.cli = Arc::new(cli.clone());
+    router(state)
+}
+
+fn state_for(
+    assets: Option<WebAssets>,
+    bind_host: impl Into<String>,
+    provider: Arc<dyn crate::provider::Provider>,
+) -> AppState {
+    AppState {
         assets,
         bind_host: bind_host.into(),
-    };
+        sessions: Arc::new(SessionRegistry::new()),
+        provider,
+        cli: Arc::new(default_cli()),
+    }
+}
 
+/// A command line with no arguments, for routers built without [`run_blocking`].
+///
+/// The static-asset routes never read it; only a session actor does, and that
+/// path always has the real one.
+fn default_cli() -> Cli {
+    Cli::try_parse_normalized_from(["picro"]).expect("the bare command line parses")
+}
+
+/// A provider that refuses every request, for routers no session actor uses.
+struct UnavailableProvider;
+
+impl crate::provider::Provider for UnavailableProvider {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a crate::provider::ChatRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<crate::provider::EventStream, AppError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async {
+            Err(AppError::unsupported(
+                "this server was built without a provider",
+            ))
+        })
+    }
+}
+
+/// Build the router around a prepared state.
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/agent/running", get(api::running))
+        .route("/api/agent/new", post(api::new_session))
+        .route("/api/agent/{id}", get(api::state).post(api::command))
+        .route("/api/agent/{id}/events", get(api::events))
         .fallback(static_handler)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -68,15 +144,21 @@ pub fn run_blocking(cli: &Cli, _diagnostics: &mut Diagnostics) -> Result<i32, Ap
         );
     }
 
+    let provider = HttpProvider::new()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| AppError::runtime(format!("cannot start the async runtime: {err}")))?;
-    runtime.block_on(serve(settings, assets))?;
+    runtime.block_on(serve(settings, assets, cli, provider))?;
     Ok(exit::OK)
 }
 
-async fn serve(settings: HttpSettings, assets: Option<WebAssets>) -> Result<(), AppError> {
+async fn serve(
+    settings: HttpSettings,
+    assets: Option<WebAssets>,
+    cli: &Cli,
+    provider: HttpProvider,
+) -> Result<(), AppError> {
     let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port))
         .await
         .map_err(|err| {
@@ -91,10 +173,21 @@ async fn serve(settings: HttpSettings, assets: Option<WebAssets>) -> Result<(), 
 
     eprintln!("picro: Web UI listening on http://{address}");
 
-    axum::serve(listener, app_with_host(assets, settings.host.clone()))
+    let state = AppState {
+        assets,
+        bind_host: settings.host.clone(),
+        sessions: Arc::new(SessionRegistry::new()),
+        provider: Arc::new(provider),
+        cli: Arc::new(cli.clone()),
+    };
+    let sessions = state.sessions.clone();
+
+    axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|err| AppError::runtime(format!("HTTP server failed: {err}")))
+        .map_err(|err| AppError::runtime(format!("HTTP server failed: {err}")))?;
+    sessions.close_all();
+    Ok(())
 }
 
 async fn shutdown_signal() {
@@ -166,15 +259,10 @@ fn accept_html(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn api_not_found() -> Response {
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(r#"{"error":"not found"}"#))
-        .unwrap_or_else(|_| {
-            assets::plain_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot build response")
-        })
+    // An API path that no route matched is a feature this build does not have
+    // yet, not a missing file: answer in the plan's `unsupported` shape so the
+    // page hides the entry instead of showing an empty panel.
+    api::unsupported("this API path")
 }
 
 fn missing_assets(path: &str) -> Response {
@@ -330,9 +418,11 @@ mod tests {
         let (_dir, web) = fixture();
         let router = app(Some(web));
 
-        for path in ["/api", "/api/sessions", "/api/agent/1/events"] {
+        for path in ["/api", "/api/sessions", "/api/mcp/status"] {
             let response = request(router.clone(), Method::GET, path, Some("text/html")).await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            // A path no route serves is a feature this build lacks, so the page
+            // can hide it instead of showing an empty panel.
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
             assert_eq!(
                 response.headers().get(header::CONTENT_TYPE).unwrap(),
                 "application/json"
@@ -341,8 +431,54 @@ mod tests {
                 response.headers().get(header::CACHE_CONTROL).unwrap(),
                 "no-store"
             );
-            assert!(!body_text(response).await.contains("<html"));
+            let body = body_text(response).await;
+            assert!(body.contains("\"code\":\"unsupported\""), "{body}");
+            assert!(!body.contains("<html"));
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_agent_id_reports_no_running_session() {
+        let (_dir, web) = fixture();
+        let router = app(Some(web));
+
+        // pi-web polls this endpoint for a session it may not have started yet,
+        // so an absent session is an answer, not an error.
+        let response = request(
+            router.clone(),
+            Method::GET,
+            "/api/agent/does-not-exist",
+            Some("text/html"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(value, serde_json::json!({ "running": false }));
+
+        // Opening a stream for a session that does not exist is an error.
+        let response = request(
+            router,
+            Method::GET,
+            "/api/agent/does-not-exist/events",
+            Some("text/html"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert!(!body_text(response).await.contains("<html"));
+    }
+
+    #[tokio::test]
+    async fn running_reports_no_sessions_before_any_open() {
+        let (_dir, web) = fixture();
+        let response = request(app(Some(web)), Method::GET, "/api/agent/running", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(value["runningSessionIds"], serde_json::json!([]));
+        assert!(value["serverNow"].is_number());
     }
 
     #[tokio::test]
@@ -380,8 +516,16 @@ mod tests {
         let response = request(router.clone(), Method::GET, "/healthz", None).await;
         assert_eq!(response.status(), StatusCode::OK);
 
+        // The API keeps working without any Web UI assets.
+        let response = request(router.clone(), Method::GET, "/api/agent/running", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+
         let response = request(router, Method::GET, "/api/sessions", None).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "application/json"

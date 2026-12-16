@@ -1,0 +1,513 @@
+//! The JSON API pi-web's page calls.
+//!
+//! Ticket 03 covers the chat loop: create a session, send a command, read its
+//! state and running flag, and stream its events. Session listing, models, and
+//! the optional panels belong to later tickets and answer `501` for now, so the
+//! page can tell "not implemented yet" from "wrong request".
+
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use serde_json::{Map, Value, json};
+use tokio::sync::broadcast::error::RecvError;
+
+use super::AppState;
+use super::session;
+use crate::error::AppError;
+
+/// Largest command body accepted, in bytes.
+///
+/// The biggest legitimate command is a pasted message; a megabyte is far above
+/// any prompt and far below what a stray upload would cost.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Build a success body: pi-web reads `{success: true, data}`.
+pub fn success(data: Value) -> Response {
+    json_response(StatusCode::OK, json!({ "success": true, "data": data }))
+}
+
+/// Build an error body: pi-web reads `{error}`.
+pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    json_response(status, json!({ "error": message.into() }))
+}
+
+/// An error with pi-web's optional machine-readable `code`.
+pub fn error_with_code(status: StatusCode, message: impl Into<String>, code: &str) -> Response {
+    json_response(status, json!({ "error": message.into(), "code": code }))
+}
+
+/// A feature picro does not implement, in the shape the plan fixes.
+pub fn unsupported(feature: &str) -> Response {
+    error_with_code(
+        StatusCode::NOT_IMPLEMENTED,
+        format!("{feature} is not supported by picro Web UI yet"),
+        "unsupported",
+    )
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// `GET /api/agent/running`: the sessions with a turn in progress.
+pub async fn running(State(state): State<AppState>) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "runningSessionIds": state.sessions.running(),
+            "awaitingInputSessionIds": [],
+            "completionNotificationSuppressedSessionIds": [],
+            "subagentsActiveSessionIds": [],
+            "serverNow": crate::session::now_ms(),
+        }),
+    )
+}
+
+/// `POST /api/agent/new`: open a session and optionally send its first command.
+///
+/// The body carries `cwd` plus one command, which is how pi-web's page creates a
+/// session and prompts it in one request. `type: "ensure_session"` only opens
+/// the session, so the page can read its commands before the first message.
+pub async fn new_session(State(state): State<AppState>, body: Bytes) -> Response {
+    let body = match parse_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+
+    let cwd = match body.get("cwd").and_then(Value::as_str) {
+        Some(cwd) if !cwd.trim().is_empty() => std::path::PathBuf::from(cwd),
+        _ => {
+            return error_with_code(
+                StatusCode::BAD_REQUEST,
+                "cwd is required",
+                prompt_rejected(&body),
+            );
+        }
+    };
+    if !cwd.is_dir() {
+        return error_with_code(
+            StatusCode::BAD_REQUEST,
+            format!("working directory does not exist: {}", cwd.display()),
+            prompt_rejected(&body),
+        );
+    }
+
+    let command = match command_of(&body) {
+        Ok(command) => command,
+        Err(response) => return response,
+    };
+
+    let opened = match session::start(
+        &state.sessions,
+        session::Open {
+            cli: &state.cli,
+            provider: state.provider.clone(),
+            file: None,
+            cwd: Some(cwd),
+        },
+    )
+    .await
+    {
+        Ok(handle) => handle,
+        Err(err) => return session_error(err, Some(&body)),
+    };
+
+    let state_value = match opened.send("get_state", Map::new()).await {
+        Ok(response) => match response.result {
+            Ok(data) => data,
+            Err(message) => {
+                return error_with_code(StatusCode::BAD_REQUEST, message, prompt_rejected(&body));
+            }
+        },
+        Err(err) => return session_error(err, Some(&body)),
+    };
+
+    let model = state_value.get("model").cloned().unwrap_or(Value::Null);
+    let thinking = state_value
+        .get("thinkingLevel")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    if command.is_none() {
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "success": true,
+                "sessionId": opened.id,
+                "data": Value::Null,
+                "model": model,
+                "thinkingLevel": thinking,
+            }),
+        );
+    }
+
+    let (name, fields) = command.expect("checked above");
+    let data = match opened.send(&name, fields).await {
+        Ok(response) => match response.result {
+            Ok(data) => data,
+            Err(message) => {
+                return error_with_code(StatusCode::BAD_REQUEST, message, prompt_rejected(&body));
+            }
+        },
+        Err(err) => return session_error(err, Some(&body)),
+    };
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "success": true,
+            "sessionId": opened.id,
+            "data": data,
+            "model": model,
+            "thinkingLevel": thinking,
+        }),
+    )
+}
+
+/// `POST /api/agent/:id`: send one command to a session.
+pub async fn command(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let body = match parse_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let (name, fields) = match command_of(&body) {
+        Ok(Some(command)) => command,
+        Ok(None) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "a command type is required, for example \"prompt\"",
+            );
+        }
+        Err(response) => return response,
+    };
+
+    let handle = match state.sessions.get(&id) {
+        Some(handle) => handle,
+        None => {
+            return error_with_code(
+                StatusCode::NOT_FOUND,
+                "Session not found",
+                prompt_rejected(&body),
+            );
+        }
+    };
+
+    match handle.send(&name, fields).await {
+        Ok(response) => match response.result {
+            Ok(data) => success(data),
+            // The control layer refused the command; pi-web reads the message.
+            Err(message) => {
+                error_with_code(StatusCode::BAD_REQUEST, message, prompt_rejected(&body))
+            }
+        },
+        Err(err) => session_error(err, Some(&body)),
+    }
+}
+
+/// `GET /api/agent/:id`: the session's state.
+pub async fn state(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    let Some(handle) = state.sessions.get(&id) else {
+        return json_response(StatusCode::OK, json!({ "running": false }));
+    };
+
+    match handle.send("get_state", Map::new()).await {
+        Ok(response) => match response.result {
+            Ok(mut data) => {
+                // The system prompt is large and a status poll does not need
+                // it; pi-web asks for it explicitly when it does.
+                if let Value::Object(map) = &mut data {
+                    map.remove("systemPrompt");
+                }
+                json_response(StatusCode::OK, json!({ "running": true, "state": data }))
+            }
+            Err(message) => error(StatusCode::BAD_REQUEST, message),
+        },
+        Err(err) => session_error(err, None),
+    }
+}
+
+/// `GET /api/agent/:id/events`: the session's event stream.
+///
+/// The stream outlives the request that opened it only as long as the client
+/// keeps reading: dropping this response drops the subscription. The turn keeps
+/// running either way, because it belongs to the actor, not to the stream.
+pub async fn events(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    let Some(handle) = state.sessions.get(&id) else {
+        return error(StatusCode::NOT_FOUND, "Session not found");
+    };
+    let subscriber = handle.events();
+    let session_id = handle.id.clone();
+    let streaming = handle.is_running();
+
+    let stream = futures::stream::unfold(
+        StreamState {
+            subscriber,
+            session_id,
+            streaming,
+            started: false,
+            heartbeat: tokio::time::interval(super::sse::heartbeat_interval()),
+            events: Vec::new(),
+            lagged: false,
+        },
+        |mut state| async move {
+            state
+                .next_chunk()
+                .await
+                .map(|chunk| (Ok::<_, std::convert::Infallible>(chunk), state))
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        // `no-transform` keeps a proxy from buffering or rewriting the stream.
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
+        .header(header::CONNECTION, "keep-alive")
+        .header("X-Accel-Buffering", "no")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "cannot open the stream"))
+}
+
+/// Per-stream state while the client is connected.
+struct StreamState {
+    subscriber: tokio::sync::broadcast::Receiver<Arc<Value>>,
+    session_id: String,
+    /// Whether a turn was running when the stream opened.
+    streaming: bool,
+    /// Whether the opening comment and `connected` went out.
+    started: bool,
+    heartbeat: tokio::time::Interval,
+    /// Chunks ready to write, so one wakeup can carry a batch.
+    events: Vec<String>,
+    lagged: bool,
+}
+
+impl StreamState {
+    /// The next chunk to write, or `None` when the stream must end.
+    async fn next_chunk(&mut self) -> Option<String> {
+        if !self.started {
+            self.started = true;
+            let connected = super::sse::connected(&self.session_id, self.streaming);
+            self.events
+                .push(super::sse::opening_comment() + &super::sse::frame(&connected));
+        }
+        if !self.events.is_empty() {
+            return Some(self.events.drain(..).collect());
+        }
+
+        // A reader that fell too far behind is told to reconnect rather than
+        // served a transcript with a hole in it.
+        if self.lagged {
+            return Some(self.ending_frame("the client fell behind; reconnect"));
+        }
+
+        loop {
+            tokio::select! {
+                received = self.subscriber.recv() => match received {
+                    Ok(record) => {
+                        let Some(event) = super::sse::wire_event((*record).clone()) else {
+                            continue;
+                        };
+                        self.events.push(super::sse::frame(&event));
+                        self.drain_ready();
+                        return Some(self.events.drain(..).collect());
+                    }
+                    Err(RecvError::Lagged(missed)) => {
+                        self.lagged = true;
+                        return Some(self.ending_frame(&format!(
+                            "the client missed {missed} events; reconnect"
+                        )));
+                    }
+                    Err(RecvError::Closed) => {
+                        return Some(self.ending_frame("the session ended"));
+                    }
+                },
+                _ = self.heartbeat.tick() => {
+                    return Some(super::sse::frame(&json!({ "type": "heartbeat" })));
+                }
+            }
+        }
+    }
+
+    /// Collect events that already arrived, without waiting for more.
+    fn drain_ready(&mut self) {
+        while let Ok(record) = self.subscriber.try_recv() {
+            if let Some(event) = super::sse::wire_event((*record).clone()) {
+                self.events.push(super::sse::frame(&event));
+            }
+        }
+    }
+
+    /// The last frame of a stream that is ending, in pi-web's vocabulary.
+    fn ending_frame(&self, reason: &str) -> String {
+        super::sse::frame(&json!({
+            "type": "session_ended",
+            "sessionId": self.session_id,
+            "reason": reason,
+        }))
+    }
+}
+
+/// Read a JSON object body, answering `{error}` when it is not one.
+fn parse_body(bytes: &Bytes) -> Result<Map<String, Value>, Response> {
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {MAX_BODY_BYTES} bytes"),
+        ));
+    }
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "Request body must be JSON"))?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(error(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+        )),
+    }
+}
+
+/// A command name with the fields the control layer dispatches.
+type Command = (String, Map<String, Value>);
+
+/// The command a request body carries, if any.
+///
+/// `cwd` and the session-selection fields are request metadata, not part of the
+/// command the control layer dispatches.
+fn command_of(body: &Map<String, Value>) -> Result<Option<Command>, Response> {
+    let Some(Value::String(name)) = body.get("type") else {
+        return match body.get("type") {
+            None => Ok(None),
+            Some(_) => Err(error(
+                StatusCode::BAD_REQUEST,
+                "the command type must be a string",
+            )),
+        };
+    };
+    if name == "ensure_session" {
+        // Not a command: it only opens the session.
+        return Ok(None);
+    }
+
+    let mut fields = Map::new();
+    for (key, value) in body {
+        if matches!(
+            key.as_str(),
+            "type" | "cwd" | "id" | "provider" | "modelId" | "thinkingLevel" | "toolNames"
+        ) {
+            continue;
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+    Ok(Some((name.clone(), fields)))
+}
+
+/// `code` field for a prompt that never reached the agent.
+///
+/// pi-web reads it to tell a rejected prompt from a failed one, which decides
+/// whether the page may retry the message.
+fn prompt_rejected(body: &Map<String, Value>) -> &'static str {
+    if body.get("type").and_then(Value::as_str) == Some("prompt") {
+        "prompt_rejected"
+    } else {
+        "request_failed"
+    }
+}
+
+fn session_error(err: AppError, body: Option<&Map<String, Value>>) -> Response {
+    let code = body.map_or("request_failed", prompt_rejected);
+    error_with_code(StatusCode::INTERNAL_SERVER_ERROR, err.to_string(), code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bodies_must_be_json_objects() {
+        assert!(parse_body(&Bytes::from_static(b"{\"type\":\"prompt\"}")).is_ok());
+        assert!(parse_body(&Bytes::from_static(b"[1,2]")).is_err());
+        assert!(parse_body(&Bytes::from_static(b"not json")).is_err());
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused_before_parsing() {
+        let big = Bytes::from(vec![b'{'; MAX_BODY_BYTES + 1]);
+        let response = parse_body(&big).unwrap_err();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn session_metadata_is_not_part_of_the_command() {
+        let body = serde_json::from_str::<Value>(
+            r#"{"cwd":"/tmp","type":"prompt","message":"hi","id":"x","provider":"p","modelId":"m"}"#,
+        )
+        .unwrap();
+        let body = body.as_object().unwrap().clone();
+        let (name, fields) = command_of(&body).unwrap().unwrap();
+        assert_eq!(name, "prompt");
+        assert_eq!(fields.get("message").unwrap(), &json!("hi"));
+        assert!(fields.get("cwd").is_none());
+        assert!(fields.get("id").is_none());
+        assert!(fields.get("provider").is_none());
+    }
+
+    #[test]
+    fn ensure_session_is_not_a_command() {
+        let body =
+            serde_json::from_str::<Value>(r#"{"cwd":"/tmp","type":"ensure_session"}"#).unwrap();
+        let body = body.as_object().unwrap().clone();
+        assert!(command_of(&body).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_missing_type_means_no_command_but_a_wrong_type_is_refused() {
+        let body = serde_json::from_str::<Value>(r#"{"cwd":"/tmp"}"#).unwrap();
+        assert!(command_of(body.as_object().unwrap()).unwrap().is_none());
+
+        let body = serde_json::from_str::<Value>(r#"{"type":5}"#).unwrap();
+        assert!(command_of(body.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_rejected_prompt_is_marked_so_the_page_may_retry() {
+        let prompt = serde_json::from_str::<Value>(r#"{"type":"prompt"}"#).unwrap();
+        assert_eq!(
+            prompt_rejected(prompt.as_object().unwrap()),
+            "prompt_rejected"
+        );
+
+        let other = serde_json::from_str::<Value>(r#"{"type":"abort"}"#).unwrap();
+        assert_eq!(
+            prompt_rejected(other.as_object().unwrap()),
+            "request_failed"
+        );
+    }
+
+    #[test]
+    fn errors_carry_the_pi_web_shape() {
+        let response = error(StatusCode::NOT_FOUND, "Session not found");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+
+        let response = unsupported("Terminal");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+}

@@ -79,8 +79,10 @@ async fn spa_routes_fall_back_only_for_html_navigation() {
 #[tokio::test]
 async fn api_paths_never_receive_html() {
     let (_dir, web) = fixture();
+    // A path the API does not serve yet answers in the plan's `unsupported`
+    // shape, never with the SPA shell.
     let response = request(app(Some(web)), "/api/sessions", Some("text/html")).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),
         "application/json"

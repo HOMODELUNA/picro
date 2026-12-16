@@ -23,6 +23,11 @@ export function pathForSession(id: string | null): string {
   return id ? `${SESSION_PREFIX}${encodeURIComponent(id)}` : "/";
 }
 
+/** Whether a path belongs to the chat view rather than another page. */
+export function isChatPath(pathname: string): boolean {
+  return sessionIdFromPath(pathname) !== null || pathname === "/";
+}
+
 /**
  * Keep the address bar in step with the open session without reloading.
  *

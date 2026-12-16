@@ -24,6 +24,8 @@
 - Web UI 项目栏：显示当前目录与信任状态，支持输入并校验目录、显式信任/撤销信任，并说明继承自父目录的决定。
 - 设置与外观（ticket 09）：`GET/PUT /api/settings`（`scope=user|project`）读写会话默认模型、默认思考级别、默认工具预设与 `hideThinkingBlock`；只接受 picro 真正实现的键，非法值在落盘前被拒绝，未提及的键原样保留。
 - Web UI 设置面板：外观（主题/字号/聊天宽度，存于浏览器，刷新后保持）与会话默认（写入 picro 的 settings.json，与终端一致）分区展示，未实现的设置分区不显示入口。
+- 能力边界（ticket 10）：`src/modes/http/capabilities.rs` 是能力清单的唯一来源，路由与 `GET /api/capabilities` 都由它驱动。未实现的能力返回 `501` 与 `"code":"unsupported"`，消息使用产品功能名；不属于任何能力的 `/api/*` 路径返回 `404` 与 `"code":"unknown_route"`，避免把拼错地址当成缺失功能。
+- Web UI 能力清单集中在 `lib/capabilities.ts`：为 false 的入口不渲染；直接访问 `/files`、`/terminal`、`/settings/mcp` 等地址显示明确说明页并可返回聊天，不出现白屏或未捕获异常。
 
 ### Changed
 

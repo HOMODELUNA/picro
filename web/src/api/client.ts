@@ -9,6 +9,8 @@
 
 import type {
   AgentMessage,
+  ModelsData,
+  ToolSettings,
   AgentState,
   AgentWireEvent,
   ApiError,
@@ -144,6 +146,16 @@ export async function renewLease(
     `/api/agent/${encodeURIComponent(sessionId)}/lease`,
     { method: "POST" },
   );
+}
+
+/** The models a session may switch between. */
+export async function readModels(): Promise<ModelsData> {
+  return request<ModelsData>("/api/models");
+}
+
+/** The tool selection the next turn will use. */
+export async function readToolSettings(): Promise<ToolSettings> {
+  return request<ToolSettings>("/api/tools/settings");
 }
 
 /** Ids of sessions with a turn in progress. */

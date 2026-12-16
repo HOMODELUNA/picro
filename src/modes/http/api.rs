@@ -16,9 +16,13 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::AppState;
 use super::catalog;
+use super::models;
 use super::session::{self, Replay};
 use super::session_detail;
+use crate::config::Diagnostics;
+use crate::config::trust::TrustContext;
 use crate::error::AppError;
+use crate::modes::setup;
 
 /// Largest command body accepted, in bytes.
 ///
@@ -58,6 +62,89 @@ fn json_response(status: StatusCode, body: Value) -> Response {
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(body.to_string()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// The settings resolution every model and tool answer is built from.
+///
+/// Reading it touches the filesystem, so it runs on the blocking pool and is
+/// cached by the registry afterwards.
+async fn settings(
+    state: &AppState,
+) -> Result<std::sync::Arc<crate::modes::setup::PreparedBase>, Response> {
+    let cli = state.cli.clone();
+    let registry = state.sessions.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        registry.settings(|| {
+            let mut scoped = (*cli).clone();
+            // The server itself needs no session; a settings answer is about
+            // models and tools, and opening a file for it would be a side effect.
+            scoped.no_session = true;
+            scoped.continue_session = false;
+            scoped.session = None;
+            scoped.session_id = None;
+            let mut diagnostics = Diagnostics::new();
+            setup::prepare_base(&scoped, TrustContext::NON_INTERACTIVE, &mut diagnostics)
+        })
+    })
+    .await;
+
+    match built {
+        Ok(Ok(base)) => Ok(base),
+        Ok(Err(err)) => Err(session_error(err, None)),
+        Err(err) => Err(session_error(
+            AppError::runtime(format!("cannot read the settings: {err}")),
+            None,
+        )),
+    }
+}
+
+/// `GET /api/models`: the models a session may switch between.
+pub async fn list_models(State(state): State<AppState>) -> Response {
+    let base = match settings(&state).await {
+        Ok(base) => base,
+        Err(response) => return response,
+    };
+    json_response(StatusCode::OK, models::models(&base))
+}
+
+/// `GET /api/models/default`: the default model and thinking level.
+pub async fn default_model(State(state): State<AppState>) -> Response {
+    let base = match settings(&state).await {
+        Ok(base) => base,
+        Err(response) => return response,
+    };
+    let (model, thinking) = models::defaults(&base);
+    json_response(
+        StatusCode::OK,
+        json!({ "model": model, "thinkingLevel": thinking }),
+    )
+}
+
+/// `GET /api/models/enabled`: the models `--models` or `enabledModels` allow.
+///
+/// picro narrows `models` when it resolves them, so this is the same list the
+/// selector shows, plus the scope flag the page uses to explain the narrowing.
+pub async fn enabled_models(State(state): State<AppState>) -> Response {
+    let base = match settings(&state).await {
+        Ok(base) => base,
+        Err(response) => return response,
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "models": base.models.iter().map(models::model_entry).collect::<Vec<_>>(),
+            "scoped": base.cli.models.is_some(),
+        }),
+    )
+}
+
+/// `GET /api/tools/settings`: the tool selection the next turn will use.
+pub async fn tool_settings(State(state): State<AppState>) -> Response {
+    let base = match settings(&state).await {
+        Ok(base) => base,
+        Err(response) => return response,
+    };
+    json_response(StatusCode::OK, models::tools(&base))
 }
 
 /// Query for `GET /api/sessions`.
@@ -627,12 +714,18 @@ fn command_of(body: &Map<String, Value>) -> Result<Option<Command>, Response> {
         return Ok(None);
     }
 
+    // Only the fields a prompt's creation request carries as metadata are
+    // dropped. The same names are command arguments for other commands —
+    // `set_model` takes `provider`/`modelId`, `set_tools` takes `toolNames` —
+    // so the removal is keyed on the command, not on the field.
+    let metadata: &[&str] = match name.as_str() {
+        "prompt" | "encode_session" => &["cwd", "provider", "modelId", "thinkingLevel", "toolNames"],
+        _ => &["cwd"],
+    };
+
     let mut fields = Map::new();
     for (key, value) in body {
-        if matches!(
-            key.as_str(),
-            "type" | "cwd" | "id" | "provider" | "modelId" | "thinkingLevel" | "toolNames"
-        ) {
+        if key == "type" || key == "id" || metadata.contains(&key.as_str()) {
             continue;
         }
         fields.insert(key.clone(), value.clone());

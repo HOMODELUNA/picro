@@ -18,6 +18,8 @@
 - Web UI 侧边栏按项目分组显示全部 pi/picro 会话，运行中会话带标记，点击打开历史会话并继续对话，可向上加载更早消息。
 - 事件流恢复与会话租约（ticket 06）：`POST /api/agent/:id/lease` 续租；SSE 重连后重放仍在运行的工具调用与流式回复；空闲超时后回收会话 actor 并释放文件锁；页面在运行期间定期校准状态，`agent_end` 后重读会话历史。
 - `PICRO_WEB_IDLE_TIMEOUT_MS` 覆盖空闲回收超时（默认 10 分钟，`0` 关闭）。
+- 模型、思考级别与工具选择（ticket 07）：`GET /api/models`（含 `modelList`、`models`、`thinkingLevels`、默认值与 `isScoped`）、`GET /api/models/default`、`GET /api/models/enabled`、`GET /api/tools/settings`；新增 `get_tools`、`set_tools` 命令。三者都作用于下一轮请求。
+- Web UI 设置栏：模型选择器按 provider 分组，思考级别只列出当前模型支持的级别并显示服务端实际生效的值，工具预设可逐项开关。
 
 ### Changed
 

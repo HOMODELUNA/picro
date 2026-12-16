@@ -206,3 +206,32 @@ export type ProjectGroup = {
   cwd: string;
   sessions: SessionInfo[];
 };
+
+/** One model in `GET /api/models`. */
+export type ModelEntry = {
+  provider: string;
+  providerName: string;
+  id: string;
+  name: string;
+  reasoning: boolean;
+  input: string[];
+  contextWindow: number;
+  maxTokens: number;
+};
+
+/** The model and thinking answer `GET /api/models` returns. */
+export type ModelsData = {
+  /** Names keyed by `provider:id`. */
+  models: Record<string, string>;
+  modelList: ModelEntry[];
+  defaultModel: { provider: string; modelId: string } | null;
+  defaultThinkingLevel: string | null;
+  thinkingLevels: Record<string, string[]>;
+  isScoped: boolean;
+};
+
+/** The tool selection. */
+export type ToolSettings = {
+  tools: string[];
+  available: string[];
+};

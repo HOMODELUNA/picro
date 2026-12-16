@@ -4,15 +4,15 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `GET /api/models` 返回 pi-web 形状的模型列表
-- [ ] `GET /api/models/default` 和 `GET /api/models/enabled` 可用
-- [ ] 模型选择器复用 pi-web 组件，显示 provider、模型名和当前选择
-- [ ] 切换模型调用 `set_model`，并影响下一轮对话
-- [ ] 思考级别选择器显示模型支持的级别，并调用 `set_thinking_level`
-- [ ] 工具预设可以切换；HTTP 层补齐 pi-web 使用的 `get_tools` / `set_tools` 语义，并作用于后续轮次
-- [ ] 新会话使用 picro 的默认模型和默认思考级别
-- [ ] 未知模型、不可用 provider、缺少凭证时显示明确错误
-- [ ] 刷新页面后当前会话的模型和思考级别保持正确
-- [ ] 测试覆盖模型列表、切换、enabledModels 过滤和错误路径
+- [x] `GET /api/models` 返回 pi-web 形状的模型列表
+- [x] `GET /api/models/default` 和 `GET /api/models/enabled` 可用
+- [x] 模型选择器复用 pi-web 组件，显示 provider、模型名和当前选择
+- [x] 切换模型调用 `set_model`，并影响下一轮对话
+- [x] 思考级别选择器显示模型支持的级别，并调用 `set_thinking_level`
+- [x] 工具预设可以切换；HTTP 层补齐 pi-web 使用的 `get_tools` / `set_tools` 语义，并作用于后续轮次
+- [x] 新会话使用 picro 的默认模型和默认思考级别
+- [x] 未知模型、不可用 provider、缺少凭证时显示明确错误
+- [x] 刷新页面后当前会话的模型和思考级别保持正确
+- [x] 测试覆盖模型列表、切换、enabledModels 过滤和错误路径

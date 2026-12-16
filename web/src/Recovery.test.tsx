@@ -79,6 +79,9 @@ function install() {
       if (url === "/healthz") {
         return response({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
       }
+      if (url.startsWith("/api/project-trust")) {
+        return response({ requiresTrust: false, trusted: true, decision: null, inherited: false });
+      }
       if (url === "/api/models") {
         return response({
           models: { "faux:faux-1": "Faux One" },
@@ -176,6 +179,9 @@ describe("stream recovery", () => {
   it("re-subscribes after `connected` and rebuilds the run from the replay", async () => {
     render(<App />);
     await screen.findByLabelText("Message");
+    // The stream is only open once the effect that creates it has run, and the
+    // page's other first-load reads can delay that.
+    await waitFor(() => expect(CONTROL.subscribed()).toBe(true));
 
     // The server's replay for a reconnect: the run is going, and a reply is
     // already streaming.

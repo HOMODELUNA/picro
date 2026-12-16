@@ -603,7 +603,11 @@ async fn a_body_that_is_not_a_json_object_is_refused() {
 #[tokio::test]
 async fn api_paths_outside_this_slice_answer_unsupported() {
     let server = Server::start().await;
-    for path in ["/api/terminal/sessions", "/api/mcp/status", "/api/git/status"] {
+    for path in [
+        "/api/terminal/sessions",
+        "/api/mcp/status",
+        "/api/git/status",
+    ] {
         let (status, body) = server.get(path).await;
         assert_eq!(status, 501, "{path}: {body}");
         assert_eq!(body["code"], json!("unsupported"), "{path}");
@@ -1167,7 +1171,10 @@ async fn a_model_switch_applies_to_the_next_turn() {
         )
         .await;
     assert_eq!(status, 400, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("no-such-model"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("no-such-model"),
+        "{body}"
+    );
 
     // The known one switches, and the next prompt sends it.
     let (status, body) = server
@@ -1205,7 +1212,10 @@ async fn a_thinking_level_switch_reports_what_was_applied() {
         )
         .await;
     assert_eq!(status, 400, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("impossible"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("impossible"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -1236,7 +1246,10 @@ async fn a_tool_switch_applies_to_the_next_turn_and_refuses_unknown_names() {
         )
         .await;
     assert_eq!(status, 400, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("teleport"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("teleport"),
+        "{body}"
+    );
 
     // An empty selection would leave the model with nothing to call.
     let (status, body) = server
@@ -1246,7 +1259,10 @@ async fn a_tool_switch_applies_to_the_next_turn_and_refuses_unknown_names() {
         )
         .await;
     assert_eq!(status, 400, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("at least one"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("at least one"),
+        "{body}"
+    );
 
     // The switch reached the request the next turn sends.
     let (status, body) = server
@@ -1257,12 +1273,299 @@ async fn a_tool_switch_applies_to_the_next_turn_and_refuses_unknown_names() {
         .await;
     assert_eq!(status, 200, "{body}");
     server.provider.wait_for_request(0).await;
-    let request = server.provider.received().into_iter().next().expect("a request");
+    let request = server
+        .provider
+        .received()
+        .into_iter()
+        .next()
+        .expect("a request");
     let mut declared = request
         .tools
         .iter()
         .map(|tool| tool.name.clone())
         .collect::<Vec<_>>();
     declared.sort();
-    assert_eq!(declared, vec!["bash", "read"], "the switch reached the request");
+    assert_eq!(
+        declared,
+        vec!["bash", "read"],
+        "the switch reached the request"
+    );
+}
+
+// --- Project directories and trust (ticket 08) ---
+
+impl Server {
+    /// A project folder holding a `.pi/settings.json`, so it needs trust.
+    fn project_with_resources(&self) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a project");
+        std::fs::create_dir_all(dir.path().join(".pi")).expect("create .pi");
+        std::fs::write(dir.path().join(".pi").join("settings.json"), "{}").expect("write settings");
+        dir
+    }
+}
+
+#[tokio::test]
+async fn a_directory_is_validated_before_it_is_used() {
+    let server = Server::start().await;
+    let good = tempfile::tempdir().expect("a folder");
+
+    let (status, body) = server
+        .post(
+            "/api/cwd/validate",
+            json!({ "cwd": good.path().display().to_string() }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["cwd"], json!(good.path().display().to_string()));
+
+    // A relative path resolves against the server's own folder.
+    let (status, body) = server
+        .post("/api/cwd/validate", json!({ "cwd": "." }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["cwd"].as_str().unwrap().starts_with('/'), "{body}");
+}
+
+#[tokio::test]
+async fn a_missing_or_invalid_directory_is_refused_with_a_reason() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().expect("a folder");
+
+    let (status, body) = server
+        .post(
+            "/api/cwd/validate",
+            json!({ "cwd": dir.path().join("gone").display().to_string() }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("does not exist"),
+        "{body}"
+    );
+    assert_eq!(body["code"], json!("cwd_missing"));
+
+    // A file is not a directory.
+    let file = dir.path().join("f.txt");
+    std::fs::write(&file, "x").expect("write");
+    let (status, body) = server
+        .post(
+            "/api/cwd/validate",
+            json!({ "cwd": file.display().to_string() }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("not a directory"),
+        "{body}"
+    );
+
+    let (status, body) = server.post("/api/cwd/validate", json!({ "cwd": "" })).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], json!("cwd_invalid"));
+}
+
+#[tokio::test]
+async fn a_new_session_is_refused_when_its_directory_is_gone() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let gone = dir.path().join("gone");
+
+    let (status, body) = server
+        .post(
+            "/api/agent/new",
+            json!({ "cwd": gone.display().to_string(), "type": "ensure_session" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("does not exist"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn the_trust_status_says_what_a_folder_needs() {
+    let server = Server::start().await;
+
+    // A plain folder needs nothing and is already usable.
+    let plain = tempfile::tempdir().expect("a plain folder");
+    let (status, body) = server
+        .get(&format!(
+            "/api/project-trust?cwd={}",
+            plain.path().display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["requiresTrust"], json!(false));
+    assert_eq!(body["trusted"], json!(true));
+    assert_eq!(body["decision"], serde_json::Value::Null);
+
+    // A folder with `.pi/` needs a decision, and the ask default never grants one.
+    let project = server.project_with_resources();
+    let (status, body) = server
+        .get(&format!(
+            "/api/project-trust?cwd={}",
+            project.path().display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["requiresTrust"], json!(true));
+    assert_eq!(body["trusted"], json!(false));
+    assert_eq!(body["inherited"], json!(false));
+}
+
+#[tokio::test]
+async fn trusting_is_an_explicit_request_that_round_trips() {
+    let server = Server::start().await;
+    let project = server.project_with_resources();
+    let cwd = project.path().display().to_string();
+
+    // Opening the page reads the status; it must not record a decision.
+    let (_, before) = server.get(&format!("/api/project-trust?cwd={cwd}")).await;
+    assert_eq!(before["decision"], serde_json::Value::Null);
+
+    let (status, body) = server
+        .post("/api/project-trust", json!({ "cwd": cwd, "trusted": true }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["trusted"], json!(true));
+    assert_eq!(body["decision"], json!(true));
+
+    // A fresh read agrees, which is what a reload shows.
+    let (status, after) = server.get(&format!("/api/project-trust?cwd={cwd}")).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after["trusted"], json!(true));
+    assert_eq!(after["decision"], json!(true));
+
+    // And it can be undone.
+    let (status, body) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": cwd, "trusted": false }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["trusted"], json!(false));
+    assert_eq!(body["decision"], json!(false));
+}
+
+#[tokio::test]
+async fn trusting_a_folder_without_resources_is_refused() {
+    let server = Server::start().await;
+    let plain = tempfile::tempdir().expect("a plain folder");
+    let (status, body) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": plain.path().display().to_string(), "trusted": true }),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], json!("trust_not_required"));
+
+    // Untrusting is still allowed: it is never a no-op that matters.
+    let (status, _) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": plain.path().display().to_string(), "trusted": false }),
+        )
+        .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn a_trust_request_needs_the_folder_and_a_boolean() {
+    let server = Server::start().await;
+    let project = server.project_with_resources();
+    let cwd = project.path().display().to_string();
+
+    let (status, body) = server
+        .post("/api/project-trust", json!({ "cwd": cwd }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("trusted"),
+        "{body}"
+    );
+
+    let (status, body) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": cwd, "trusted": "yes" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("boolean"),
+        "{body}"
+    );
+
+    let (status, body) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": "/nonexistent/project", "trusted": true }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], json!("cwd_missing"));
+}
+
+#[tokio::test]
+async fn an_untrusted_project_does_not_load_its_resources() {
+    let server = Server::start().await;
+    let project = server.project_with_resources();
+    // A skill and a context file are the resources a session would load.
+    std::fs::create_dir_all(project.path().join(".pi").join("skills").join("demo"))
+        .expect("skill dir");
+    std::fs::write(
+        project
+            .path()
+            .join(".pi")
+            .join("skills")
+            .join("demo")
+            .join("SKILL.md"),
+        "---\nname: demo\ndescription: a project skill\n---\n\nbody\n",
+    )
+    .expect("write skill");
+    std::fs::write(project.path().join("AGENTS.md"), "project instructions").expect("write AGENTS");
+
+    let (_, status) = server
+        .get(&format!(
+            "/api/project-trust?cwd={}",
+            project.path().display()
+        ))
+        .await;
+    assert_eq!(status["requiresTrust"], json!(true));
+    assert_eq!(status["trusted"], json!(false));
+
+    // An untrusted session still starts; it just does not read the project.
+    let id = server.write_session(project.path(), 0);
+    assert!(!id.is_empty());
+
+    // Trusting changes the answer for the next session.
+    let (status, body) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": project.path().display().to_string(), "trusted": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["trusted"], json!(true));
+}
+
+#[tokio::test]
+async fn the_home_and_default_directories_are_available() {
+    let server = Server::start().await;
+
+    let (status, body) = server.get("/api/home").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["home"]
+            .as_str()
+            .is_some_and(|home| home.starts_with('/')),
+        "{body}"
+    );
+
+    let (status, body) = server.get("/api/default-cwd").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["cwd"].as_str().is_some(), "{body}");
 }

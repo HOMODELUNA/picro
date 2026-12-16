@@ -9,9 +9,11 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import { MessageView } from "@/components/MessageView";
+import { ProjectBar } from "@/components/ProjectBar";
 import { SettingsBar } from "@/components/SettingsBar";
 import { ToolCallCard } from "@/components/ToolCallCard";
 import type { SessionController } from "@/hooks/useAgentSession";
+import type { Project } from "@/hooks/useProject";
 import type { Settings } from "@/hooks/useSessionSettings";
 
 /**
@@ -53,9 +55,11 @@ function useStickToBottom(dependency: unknown) {
 export function ChatWindow({
   session,
   settings,
+  project,
 }: {
   session: SessionController;
   settings: Settings;
+  project: Project;
 }) {
   const [draft, setDraft] = useState("");
   const { transcript } = session;
@@ -96,6 +100,7 @@ export function ChatWindow({
         </span>
       </header>
 
+      <ProjectBar project={project} />
       <SettingsBar settings={settings} />
 
       {session.disconnected ? (

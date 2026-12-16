@@ -72,6 +72,9 @@ function installServer() {
       if (url === "/healthz") {
         return json({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
       }
+      if (url.startsWith("/api/project-trust")) {
+        return json({ requiresTrust: false, trusted: true, decision: null, inherited: false });
+      }
       if (url === "/api/models") {
         return json({
           models: { "faux:faux-1": "Faux One" },
@@ -169,7 +172,9 @@ afterEach(() => {
 describe("the chat page", () => {
   it("shows the working directory it will use once the server answers", async () => {
     render(<App />);
-    expect(await screen.findByText(/\/work/)).toBeTruthy();
+    // The project bar names the folder, and the footer repeats its full path.
+    const path = await screen.findByTitle("/work");
+    expect(path.textContent).toContain("work");
   });
 
   it("opens a session and streams a reply into the transcript", async () => {

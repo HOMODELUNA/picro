@@ -12,6 +12,7 @@ mod auth;
 mod catalog;
 mod cli;
 mod models;
+mod project;
 mod session;
 mod session_detail;
 mod sse;
@@ -152,6 +153,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agent/{id}", get(api::state).post(api::command))
         .route("/api/agent/{id}/events", get(api::events))
         .route("/api/agent/{id}/lease", post(api::lease))
+        .route("/api/cwd/validate", post(api::validate_cwd))
+        .route(
+            "/api/project-trust",
+            get(api::project_trust).post(api::set_project_trust),
+        )
+        .route("/api/home", get(api::home_directory))
+        .route("/api/default-cwd", get(api::default_cwd))
         .route("/api/models", get(api::list_models))
         .route("/api/models/default", get(api::default_model))
         .route("/api/models/enabled", get(api::enabled_models))

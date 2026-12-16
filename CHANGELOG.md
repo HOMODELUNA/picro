@@ -20,6 +20,8 @@
 - `PICRO_WEB_IDLE_TIMEOUT_MS` 覆盖空闲回收超时（默认 10 分钟，`0` 关闭）。
 - 模型、思考级别与工具选择（ticket 07）：`GET /api/models`（含 `modelList`、`models`、`thinkingLevels`、默认值与 `isScoped`）、`GET /api/models/default`、`GET /api/models/enabled`、`GET /api/tools/settings`；新增 `get_tools`、`set_tools` 命令。三者都作用于下一轮请求。
 - Web UI 设置栏：模型选择器按 provider 分组，思考级别只列出当前模型支持的级别并显示服务端实际生效的值，工具预设可逐项开关。
+- 项目目录与信任（ticket 08）：`POST /api/cwd/validate`、`GET/POST /api/project-trust`、`GET /api/home`、`GET /api/default-cwd`。读取信任状态绝不写入决定，只有显式 `POST` 才记录；未信任项目的 settings、skills、prompt templates 与 `AGENTS.md` 不被加载。
+- Web UI 项目栏：显示当前目录与信任状态，支持输入并校验目录、显式信任/撤销信任，并说明继承自父目录的决定。
 
 ### Changed
 

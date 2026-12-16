@@ -165,6 +165,22 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 每个会话有独立的空闲 deadline：处理任何请求或收到租约都会续期；超过 `PICRO_WEB_IDLE_TIMEOUT_MS` 且没有 turn 在运行时，actor 退出并释放会话文件锁。会话文件仍保留，可再次打开。
 - 租约不会启动会话；对未打开的会话续租返回 `{"success":true,"running":false}`。
 
+#### 项目目录与信任
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `POST` | `/api/cwd/validate` | 校验候选工作目录，返回服务器解析后的绝对路径 |
+| `GET` | `/api/project-trust?cwd=` | 该项目是否需要信任、当前是否受信任、记录的决定来自哪一层 |
+| `POST` | `/api/project-trust` | 记录信任决定（`cwd` + `trusted`） |
+| `GET` | `/api/home` | 家目录，供目录选择器使用 |
+| `GET` | `/api/default-cwd` | 不指定目录时的默认工作目录（服务器启动目录） |
+
+- `cwd` 接受 `~`、`~/x` 与相对路径；相对路径按服务器启动目录解析。目录不存在、不是目录或不可读时返回 `400`；不存在与不是目录带 `"code":"cwd_missing"`。
+- `GET /api/project-trust` 只读取状态，**不记录任何决定**；打开页面或输入路径不会信任项目。
+- 只有 `POST` 会写入 `trust.json`。对没有 `.pi/` 或 `.agents/` 资源的目录请求「信任」返回 `409` 与 `"code":"trust_not_required"`；撤销信任始终允许。
+- 未信任的项目不会加载其 `.pi/settings.json`、skills、prompt templates 与 `AGENTS.md`；信任状态变化后，**新会话**使用新的结果。
+- `decision` 为最近一层记录的决定（可能来自父目录），`inherited` 表示该决定属于祖先目录。
+
 #### 模型、思考级别与工具
 
 | 方法 | 路径 | 行为 |

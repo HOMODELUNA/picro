@@ -18,6 +18,7 @@ import type {
   SessionCatalog,
   SessionContext,
   SessionInfo,
+  TrustStatus,
 } from "./types";
 
 /** A failed request, with the server's own message and optional code. */
@@ -146,6 +147,41 @@ export async function renewLease(
     `/api/agent/${encodeURIComponent(sessionId)}/lease`,
     { method: "POST" },
   );
+}
+
+/** Check a folder before a session is created in it. */
+export async function validateCwd(cwd: string): Promise<string> {
+  const body = await request<{ cwd: string }>("/api/cwd/validate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ cwd }),
+  });
+  return body.cwd;
+}
+
+/** What a folder needs before its resources are loaded. */
+export async function readTrust(cwd: string): Promise<TrustStatus> {
+  return request<TrustStatus>(`/api/project-trust?cwd=${encodeURIComponent(cwd)}`);
+}
+
+/**
+ * Record a trust decision.
+ *
+ * This is the only call that trusts a folder: reading the status never does, so a
+ * page cannot trust a project by merely opening it.
+ */
+export async function setTrust(cwd: string, trusted: boolean): Promise<TrustStatus> {
+  return request<TrustStatus>("/api/project-trust", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ cwd, trusted }),
+  });
+}
+
+/** The home directory, for a folder picker's starting point. */
+export async function readHome(): Promise<string> {
+  const body = await request<{ home: string }>("/api/home");
+  return body.home;
 }
 
 /** The models a session may switch between. */

@@ -655,12 +655,17 @@ mod tests {
         let pid = pid.trim().to_string();
         assert!(!pid.is_empty());
 
-        let check = bash(&context, &format!("kill -0 {pid}")).await;
-        assert!(
-            check.is_error,
-            "the SIGTERM-ignoring grandchild survived: {}",
-            check.content
-        );
+        // `kill -0` succeeds on a zombie, and the grandchild stays one until its
+        // new parent (init or a subreaper) reaps it. Poll instead of racing the
+        // reap, which is slow enough under load to fail an immediate check.
+        for _ in 0..200 {
+            let check = bash(&context, &format!("kill -0 {pid}")).await;
+            if check.is_error {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the SIGTERM-ignoring grandchild survived after 5s: {pid}");
     }
 
     #[tokio::test]

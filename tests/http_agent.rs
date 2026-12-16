@@ -1633,7 +1633,9 @@ async fn a_setting_written_through_the_api_is_read_back() {
 #[tokio::test]
 async fn an_unsupported_setting_is_refused_with_the_supported_ones() {
     let server = Server::start().await;
-    let (status, body) = server.put("/api/settings", json!({ "theme": "dark" })).await;
+    let (status, body) = server
+        .put("/api/settings", json!({ "theme": "dark" }))
+        .await;
     assert_eq!(status, 400, "{body}");
     assert!(body["error"].as_str().unwrap().contains("theme"), "{body}");
     assert!(
@@ -1653,10 +1655,16 @@ async fn an_invalid_setting_value_is_refused() {
     assert!(body["error"].as_str().unwrap().contains("turbo"), "{body}");
 
     let (status, body) = server
-        .put("/api/settings", json!({ "defaultTools": ["read", "teleport"] }))
+        .put(
+            "/api/settings",
+            json!({ "defaultTools": ["read", "teleport"] }),
+        )
         .await;
     assert_eq!(status, 400, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("teleport"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("teleport"),
+        "{body}"
+    );
 
     let (status, body) = server
         .put("/api/settings", json!({ "hideThinkingBlock": "yes" }))
@@ -1671,7 +1679,9 @@ async fn clearing_a_setting_returns_it_to_the_default() {
         .put("/api/settings", json!({ "defaultModel": "faux-1" }))
         .await;
 
-    let (status, body) = server.put("/api/settings", json!({ "defaultModel": null })).await;
+    let (status, body) = server
+        .put("/api/settings", json!({ "defaultModel": null }))
+        .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["effective"]["defaultModel"], Value::Null);
 }
@@ -1713,5 +1723,143 @@ async fn an_empty_change_set_is_refused() {
     let server = Server::start().await;
     let (status, body) = server.put("/api/settings", json!({})).await;
     assert_eq!(status, 400, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("no settings"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("no settings"),
+        "{body}"
+    );
+}
+
+// --- Capability boundary (ticket 10) ---
+
+/// Every path the plan lists as unimplemented, with the methods pi-web uses.
+const MISSING_PATHS: &[&str] = &[
+    "/api/files/a.txt",
+    "/api/file-index",
+    "/api/git/status",
+    "/api/worktrees",
+    "/api/terminal/sessions",
+    "/api/mcp",
+    "/api/plugins",
+    "/api/skills",
+    "/api/subagents",
+    "/api/web-plugins",
+    "/api/auth",
+    "/api/push/vapid",
+    "/api/app-update",
+];
+
+#[tokio::test]
+async fn every_unimplemented_api_path_answers_501_with_the_unsupported_code() {
+    let server = Server::start().await;
+
+    for path in MISSING_PATHS {
+        let (status, body) = server.get(path).await;
+        assert_eq!(status, 501, "{path}: {body}");
+        assert_eq!(body["code"], json!("unsupported"), "{path}: {body}");
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(message.contains("not supported"), "{path}: {body}");
+        // The message names the feature, not the route, so it reads as a product
+        // boundary rather than a stack trace.
+        assert!(!message.contains("/api/"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_belongs_to_no_capability_is_a_404_not_a_missing_feature() {
+    let server = Server::start().await;
+
+    for path in ["/api", "/api/nope", "/api/filesystem", "/api/gitz"] {
+        let (status, body) = server.get(path).await;
+        assert_eq!(status, 404, "{path}: {body}");
+        assert_eq!(body["code"], json!("unknown_route"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_post_to_a_missing_capability_is_also_501() {
+    let server = Server::start().await;
+    // A panel that posts to its route must get the same answer as one that reads
+    // it; a 405 here would read as a bug rather than a boundary.
+    let (status, body) = server.post("/api/mcp/servers", json!({})).await;
+    assert_eq!(status, 501, "{body}");
+    assert_eq!(body["code"], json!("unsupported"));
+}
+
+#[tokio::test]
+async fn the_capability_list_matches_what_the_router_answers() {
+    let server = Server::start().await;
+    let (status, body) = server.get("/api/capabilities").await;
+    assert_eq!(status, 200, "{body}");
+
+    let supported = body["supported"].as_array().expect("supported");
+    let unsupported = body["unsupported"].as_array().expect("unsupported");
+    assert!(!supported.is_empty());
+    assert!(!unsupported.is_empty());
+    assert_eq!(body["product"], json!("picro Web UI"));
+
+    // Every published missing capability really is missing, and every published
+    // path in it answers 501. The list and the router cannot drift apart.
+    for capability in unsupported {
+        let paths = capability["paths"].as_array().expect("paths");
+        assert!(!paths.is_empty(), "{capability}");
+        for path in paths {
+            let path = path.as_str().unwrap();
+            let (status, answer) = server.get(path).await;
+            assert_eq!(status, 501, "{path}: {answer}");
+            assert_eq!(answer["code"], json!("unsupported"), "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_supported_features_still_work() {
+    let server = Server::start().await;
+
+    // The boundary must not take anything away: every implemented route answers.
+    for path in [
+        "/healthz",
+        "/api/capabilities",
+        "/api/sessions",
+        "/api/models",
+        "/api/models/default",
+        "/api/models/enabled",
+        "/api/tools/settings",
+        "/api/settings",
+        "/api/home",
+        "/api/default-cwd",
+        "/api/agent/running",
+    ] {
+        let (status, body) = server.get(path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+
+    // And the chat loop still runs end to end.
+    let id = new_session(&server).await;
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "still works" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    server.provider.wait_for_request(0).await;
+}
+
+#[tokio::test]
+async fn an_unsupported_message_reads_as_english() {
+    let server = Server::start().await;
+
+    // A plural capability name gets a plural verb; "Subagents is not supported"
+    // would read like a bug in the message rather than a deliberate boundary.
+    let (_, plural) = server.get("/api/subagents").await;
+    assert!(
+        plural["error"].as_str().unwrap().contains("are not supported"),
+        "{plural}"
+    );
+
+    let (_, singular) = server.get("/api/mcp").await;
+    assert!(
+        singular["error"].as_str().unwrap().contains("is not supported"),
+        "{singular}"
+    );
 }

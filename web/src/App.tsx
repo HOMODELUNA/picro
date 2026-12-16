@@ -9,14 +9,17 @@
 import { useEffect, useRef, useState } from "react";
 
 import { ChatWindow } from "@/components/ChatWindow";
+import { UnknownPage, UnsupportedPage } from "@/components/UnsupportedPage";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
 import { useAppearance } from "@/hooks/useAppearance";
+import { useCapabilities } from "@/hooks/useCapabilities";
 import { usePreferences } from "@/hooks/usePreferences";
 import { useProject } from "@/hooks/useProject";
 import { useSessionSettings } from "@/hooks/useSessionSettings";
 import { useSessionCatalog } from "@/hooks/useSessionCatalog";
-import { replaceSessionPath, sessionIdFromPath } from "@/lib/router";
+import { missingRouteFor } from "@/lib/capabilities";
+import { isChatPath, replaceSessionPath, sessionIdFromPath } from "@/lib/router";
 
 type Health = {
   status: string;
@@ -80,7 +83,63 @@ export default function App() {
     );
   }
 
-  return <Shell cwd={cwd} initialSession={initial} version={health?.version ?? null} />;
+  return <Content cwd={cwd} initialSession={initial} version={health?.version ?? null} />;
+}
+
+/**
+ * Send a URL to the page that answers it.
+ *
+ * The chat view is the only implemented page, so anything else is either a
+ * feature this build lacks or an address that means nothing. Both are handled
+ * before a session is opened, so a mistyped URL cannot start a turn.
+ */
+function Content({
+  cwd,
+  initialSession,
+  version,
+}: {
+  cwd: string;
+  initialSession: string | null;
+  version: string | null;
+}) {
+  const [path, setPath] = useState(() => window.location.pathname);
+  const capabilities = useCapabilities();
+
+  // A back button or a typed URL changes the path without a reload.
+  useEffect(() => {
+    const onPop = () => setPath(window.location.pathname);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const back = () => {
+    window.history.pushState(null, "", "/");
+    setPath("/");
+  };
+
+  if (isChatPath(path)) {
+    return (
+      <Shell
+        cwd={cwd}
+        initialSession={initialSession}
+        version={version}
+        path={path}
+      />
+    );
+  }
+
+  const missing = missingRouteFor(path);
+  if (missing) {
+    return (
+      <UnsupportedPage
+        capability={missing}
+        product={capabilities.product}
+        onBack={back}
+      />
+    );
+  }
+
+  return <UnknownPage path={path} onBack={back} />;
 }
 
 /**
@@ -91,15 +150,20 @@ function Shell({
   cwd,
   initialSession,
   version,
+  path,
 }: {
   cwd: string;
   initialSession: string | null;
   version: string | null;
+  /** The URL this view is rendering, which a popstate can change. */
+  path: string;
 }) {
   // `undefined` means "follow whatever the hook opened", which is how a session
   // created by the first prompt reaches the URL. `null` is an explicit "New":
   // the next prompt must create a session rather than reopen the last one.
-  const [active, setActive] = useState<string | null | undefined>(initialSession);
+  const [active, setActive] = useState<string | null | undefined>(
+    sessionIdFromPath(path) ?? initialSession,
+  );
   const fresh = useRef(false);
   const catalog = useSessionCatalog();
   // The folder a new session starts in; the trust decision belongs to it.

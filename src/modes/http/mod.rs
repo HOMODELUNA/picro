@@ -9,6 +9,7 @@
 mod api;
 mod assets;
 mod auth;
+mod capabilities;
 mod catalog;
 mod cli;
 mod models;
@@ -149,6 +150,7 @@ impl crate::provider::Provider for UnavailableProvider {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/capabilities", get(api::capabilities))
         .route("/api/agent/running", get(api::running))
         .route("/api/agent/new", post(api::new_session))
         .route("/api/agent/{id}", get(api::state).post(api::command))
@@ -290,7 +292,7 @@ async fn static_handler(State(state): State<AppState>, request: Request) -> Resp
     let path = request.uri().path();
 
     if assets::is_api_path(path) {
-        return api_not_found();
+        return api_not_found(path);
     }
 
     let method = request.method();
@@ -313,11 +315,19 @@ fn accept_html(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-fn api_not_found() -> Response {
-    // An API path that no route matched is a feature this build does not have
-    // yet, not a missing file: answer in the plan's `unsupported` shape so the
-    // page hides the entry instead of showing an empty panel.
-    api::unsupported("this API path")
+/// Answer an `/api/*` path no route matched.
+///
+/// Two different things can land here, and the plan's single `501` for both would
+/// mislead: a path belonging to a feature this build lacks (the file explorer, the
+/// terminal) is a capability boundary the page should explain, while a path that
+/// belongs to nothing is a typo the client should fix. The capability table
+/// decides which is which.
+fn api_not_found(path: &str) -> Response {
+    let api_path = path.trim_start_matches("/api").trim_start_matches('/');
+    match capabilities::missing_for(api_path) {
+        Some(capability) => api::unsupported_named(capability.name, capability.plural),
+        None => api::unknown_path(api_path),
+    }
 }
 
 fn missing_assets(path: &str) -> Response {
@@ -474,10 +484,13 @@ mod tests {
         let (_dir, web) = fixture();
         let router = app(Some(web));
 
-        for path in ["/api", "/api/mcp/status", "/api/terminal/sessions"] {
+        // A path belonging to a feature this build lacks says so.
+        for path in [
+            "/api/mcp/status",
+            "/api/terminal/sessions",
+            "/api/files/a.txt",
+        ] {
             let response = request(router.clone(), Method::GET, path, Some("text/html")).await;
-            // A path no route serves is a feature this build lacks, so the page
-            // can hide it instead of showing an empty panel.
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
             assert_eq!(
                 response.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -489,6 +502,16 @@ mod tests {
             );
             let body = body_text(response).await;
             assert!(body.contains("\"code\":\"unsupported\""), "{body}");
+            assert!(!body.contains("<html"));
+        }
+
+        // A path belonging to nothing is the client's mistake, not a missing
+        // feature, so a page does not hide an entry for a typo.
+        for path in ["/api", "/api/typo"] {
+            let response = request(router.clone(), Method::GET, path, Some("text/html")).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            let body = body_text(response).await;
+            assert!(body.contains("\"code\":\"unknown_route\""), "{body}");
             assert!(!body.contains("<html"));
         }
     }

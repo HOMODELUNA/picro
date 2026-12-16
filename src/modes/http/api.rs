@@ -48,12 +48,35 @@ pub fn error_with_code(status: StatusCode, message: impl Into<String>, code: &st
 }
 
 /// A feature picro does not implement, in the shape the plan fixes.
-pub fn unsupported(feature: &str) -> Response {
+///
+/// `plural` selects the verb: a capability named "Subagents" needs "are not", and
+/// a message that says "Subagents is not supported" reads like a bug in the
+/// message rather than a deliberate boundary.
+pub fn unsupported_named(feature: &str, plural: bool) -> Response {
+    let verb = if plural { "are not" } else { "is not" };
     error_with_code(
         StatusCode::NOT_IMPLEMENTED,
-        format!("{feature} is not supported by picro Web UI yet"),
+        format!("{feature} {verb} supported by picro Web UI yet"),
         "unsupported",
     )
+}
+
+/// An `/api/*` path no route serves and no capability claims.
+///
+/// This is the client's mistake rather than a missing feature, so it answers 404
+/// with its own code: a page that reacts to `unsupported` by hiding an entry must
+/// not hide one because a URL was mistyped.
+pub fn unknown_path(api_path: &str) -> Response {
+    error_with_code(
+        StatusCode::NOT_FOUND,
+        format!("no API route matches /api/{api_path}"),
+        "unknown_route",
+    )
+}
+
+/// `GET /api/capabilities`: what this build supports.
+pub async fn capabilities() -> Response {
+    json_response(StatusCode::OK, super::capabilities::to_json())
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -1035,7 +1058,11 @@ mod tests {
             "application/json"
         );
 
-        let response = unsupported("Terminal");
+        let response = unsupported_named("The terminal", false);
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+
+        // A plural name gets a plural verb, so the message reads as English.
+        let response = unsupported_named("Subagents", true);
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

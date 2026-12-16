@@ -1195,3 +1195,40 @@ code {
     border-radius: 0.8rem 0.8rem 0 0;
   }
 }
+
+/* Capability boundary: a page for a feature this build lacks */
+
+.unsupported-page {
+  max-width: 34rem;
+}
+
+.unsupported-page h1 {
+  margin-bottom: 0.75rem;
+}
+
+.unsupported-page p {
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.unsupported-page code {
+  padding: 0.1rem 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface);
+}
+
+.unsupported-hint {
+  color: var(--foreground) !important;
+  font-size: 0.85rem;
+}
+
+.unsupported-back {
+  margin-top: 0.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 0.4rem;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.85rem;
+}

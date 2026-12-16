@@ -1,0 +1,317 @@
+/**
+ * The page's behaviour, driven the way a user drives it.
+ *
+ * `fetch` and `EventSource` are stubbed so the test controls both halves of the
+ * protocol: it can answer a command with an error, or push an event as the server
+ * would. That makes the assertions about behaviour — what the user sees after
+ * sending a message — rather than about the DOM structure.
+ */
+
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import App from "@/App";
+import type { AgentWireEvent } from "@/api/types";
+
+/** A server stand-in that records requests and lets a test push events. */
+type FakeServer = {
+  /** Every fetch the page made. */
+  calls: Array<{ url: string; init?: RequestInit }>;
+  /** Push an event to the open stream. */
+  emit: (event: AgentWireEvent) => void;
+  /** Answer the next command with a failure. */
+  failNextCommand: (message: string, status?: number) => void;
+  /** Report a dropped event stream, as the browser does. */
+  fail: () => void;
+  /** Open streams so far, and how many were closed. */
+  streams: number;
+  closedStreams: number;
+};
+
+const SERVER: FakeServer = {
+  calls: [],
+  emit: () => undefined,
+  failNextCommand: () => undefined,
+  fail: () => undefined,
+  streams: 0,
+  closedStreams: 0,
+};
+
+function installServer() {
+  SERVER.calls = [];
+  SERVER.streams = 0;
+  SERVER.closedStreams = 0;
+
+  let listener: ((event: MessageEvent<string>) => void) | null = null;
+  let reportError: ((event: Event) => void) | null = null;
+  let failure: { message: string; status: number } | null = null;
+
+  SERVER.emit = (event) => {
+    act(() => {
+      listener?.({ data: JSON.stringify(event) } as MessageEvent<string>);
+    });
+  };
+  SERVER.failNextCommand = (message, status = 400) => {
+    failure = { message, status };
+  };
+  SERVER.fail = () => {
+    // Called from a test, which is outside React's batching: `act` makes the
+    // resulting state update visible before the next assertion.
+    act(() => {
+      reportError?.({} as Event);
+    });
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      SERVER.calls.push({ url, init });
+
+      if (url === "/healthz") {
+        return json({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
+      }
+      if (url === "/api/agent/new") {
+        return json({ success: true, sessionId: "session-1", model: { provider: "faux", id: "faux-1" }, thinkingLevel: "off", data: null });
+      }
+      if (url === "/api/agent/session-1" && !init?.method) {
+        return json({
+          running: true,
+          state: { model: { provider: "faux", id: "faux-1" }, thinkingLevel: "off", sessionId: "session-1" },
+        });
+      }
+      if (url === "/api/agent/session-1" && init?.method === "POST") {
+        if (failure) {
+          const { message, status } = failure;
+          failure = null;
+          return json({ error: message, code: "prompt_rejected" }, status);
+        }
+        return json({ success: true, data: null });
+      }
+      return json({ error: "unexpected request" }, 500);
+    }),
+  );
+
+  // `EventSource` has no JSDOM implementation; this stand-in exposes the same
+  // surface the client uses.
+  class FakeEventSource {
+    onmessage: ((message: MessageEvent<string>) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    closed = false;
+
+    constructor(public readonly url: string) {
+      SERVER.streams += 1;
+      listener = (message) => this.onmessage?.(message);
+      reportError = (event) => this.onerror?.(event);
+    }
+
+    close() {
+      this.closed = true;
+      SERVER.closedStreams += 1;
+      listener = null;
+      reportError = null;
+    }
+  }
+  vi.stubGlobal("EventSource", FakeEventSource);
+}
+
+function json(body: unknown, status = 200) {
+  const text = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: "",
+    text: async () => text,
+    json: async () => JSON.parse(text),
+  } as unknown as Response;
+}
+
+beforeEach(() => {
+  installServer();
+  window.history.replaceState(null, "", "/");
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("the chat page", () => {
+  it("shows the working directory it will use once the server answers", async () => {
+    render(<App />);
+    expect(await screen.findByText(/\/work/)).toBeTruthy();
+  });
+
+  it("opens a session and streams a reply into the transcript", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "hello{Enter}");
+
+    // The message appears at once, before any reply has streamed.
+    expect(await screen.findByText("hello")).toBeTruthy();
+    await waitFor(() => {
+      expect(
+        SERVER.calls.some(
+          (call) => call.url === "/api/agent/session-1" && call.init?.method === "POST",
+        ),
+      ).toBe(true);
+    });
+
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "message_start",
+      message: { role: "assistant", content: [], stopReason: "pending" },
+    });
+    SERVER.emit({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hi " },
+    });
+    SERVER.emit({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "there" },
+    });
+
+    // A streaming reply renders while it arrives, without waiting for the end.
+    expect(await screen.findByText("Hi there")).toBeTruthy();
+
+    SERVER.emit({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Hi there" }],
+        stopReason: "stop",
+      },
+    });
+    SERVER.emit({ type: "agent_settled", aborted: false });
+
+    expect(await screen.findByText("Hi there")).toBeTruthy();
+    expect(screen.getByText("idle")).toBeTruthy();
+  });
+
+  it("puts the session id in the URL so a refresh reopens it", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "hello{Enter}");
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/sessions/session-1");
+    });
+  });
+
+  it("reopens the session named in the URL instead of creating one", async () => {
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    await screen.findByLabelText("Message");
+    await waitFor(() => {
+      expect(SERVER.streams).toBe(1);
+    });
+    // No `POST /api/agent/new`: the id was already known.
+    expect(SERVER.calls.some((call) => call.url === "/api/agent/new")).toBe(false);
+  });
+
+  it("shows the reason a rejected prompt was refused", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    SERVER.failNextCommand("the agent is running; pass streamingBehavior to queue the message");
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "hello{Enter}");
+
+    const banner = await screen.findByRole("alert");
+    expect(banner.textContent).toContain("the agent is running");
+  });
+
+  it("offers a stop button only while a turn runs, and aborts on click", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "long task{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    // Nothing to stop until the run starts.
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+
+    SERVER.emit({ type: "agent_start" });
+    const stop = await screen.findByRole("button", { name: "Stop" });
+    await user.click(stop);
+
+    await waitFor(() => {
+      const commands = SERVER.calls.filter(
+        (call) => call.url === "/api/agent/session-1" && call.init?.method === "POST",
+      );
+      expect(commands.some((call) => String(call.init?.body).includes('"abort"'))).toBe(true);
+    });
+  });
+
+  it("renders a tool call as a card that reports its outcome", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "read a file{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "read",
+      args: { path: "src/main.rs" },
+    });
+
+    expect(await screen.findByText("read")).toBeTruthy();
+    expect(screen.getByText("src/main.rs")).toBeTruthy();
+    // The card shows its own state, which repeats the word the header uses.
+    expect(document.querySelector(".tool-card.tool-running")).toBeTruthy();
+
+    SERVER.emit({
+      type: "tool_execution_end",
+      toolCallId: "c1",
+      toolName: "read",
+      result: { content: [{ type: "text", text: "fn main() {}" }] },
+      isError: false,
+      durationMs: 7,
+    });
+
+    expect(await screen.findByText("fn main() {}")).toBeTruthy();
+    expect(screen.getByText("7 ms")).toBeTruthy();
+  });
+
+  it("says when the event stream dropped and clears the warning once it reconnects", async () => {
+    // A dropped stream can only be reported for a session that has one, so the
+    // page is opened on an existing session instead of the new-session URL.
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+    await screen.findByLabelText("Message");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+    expect(screen.queryByText(/disconnected/)).toBeNull();
+
+    // `EventSource` calls `onerror` for a dropped connection; the browser keeps
+    // retrying, so the page shows a warning rather than ending the session.
+    SERVER.fail();
+    expect(await screen.findByText(/disconnected/)).toBeTruthy();
+
+    // The reconnect re-sends `connected`, which clears the warning.
+    SERVER.emit({ type: "connected", sessionId: "session-1", isStreaming: false, pendingExtensionUiIds: [] });
+    await waitFor(() => expect(screen.queryByText(/disconnected/)).toBeNull());
+  });
+
+  it("explains an unreachable server instead of rendering an empty chat", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("connect ECONNREFUSED");
+      }),
+    );
+    render(<App />);
+
+    expect(await screen.findByText("picro is not reachable")).toBeTruthy();
+    expect(screen.getByText(/ECONNREFUSED/)).toBeTruthy();
+  });
+});

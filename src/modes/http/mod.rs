@@ -13,6 +13,7 @@ mod cli;
 mod session;
 mod sse;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -47,6 +48,9 @@ pub struct AppState {
     provider: Arc<dyn crate::provider::Provider>,
     /// The command line a new session is prepared from.
     cli: Arc<Cli>,
+    /// The server's working directory, reported to the page and used as the
+    /// default for a new session.
+    cwd: PathBuf,
 }
 
 /// Build the router with the default loopback host policy.
@@ -83,6 +87,7 @@ fn state_for(
         sessions: Arc::new(SessionRegistry::new()),
         provider,
         cli: Arc::new(default_cli()),
+        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     }
 }
 
@@ -159,6 +164,7 @@ async fn serve(
     cli: &Cli,
     provider: HttpProvider,
 ) -> Result<(), AppError> {
+    let cwd = crate::prompt::current_dir()?;
     let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port))
         .await
         .map_err(|err| {
@@ -179,6 +185,7 @@ async fn serve(
         sessions: Arc::new(SessionRegistry::new()),
         provider: Arc::new(provider),
         cli: Arc::new(cli.clone()),
+        cwd,
     };
     let sessions = state.sessions.clone();
 
@@ -213,10 +220,13 @@ async fn shutdown_signal() {
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
+    // `cwd` is what the page opens new sessions in: a browser cannot know where
+    // picro was started, and the API needs a real directory.
     let body = json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "webui": state.assets.is_some(),
+        "cwd": state.cwd.to_string_lossy(),
     })
     .to_string();
 
@@ -334,6 +344,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
         assert_eq!(value["status"], "ok");
         assert_eq!(value["webui"], true);
+        assert!(value["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty()));
     }
 
     #[tokio::test]

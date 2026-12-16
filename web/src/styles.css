@@ -1,95 +1,622 @@
+/*
+ * The chat page.
+ *
+ * pi-web's CSS is a 3400-line stylesheet tied to its sidebar, settings and
+ * terminal panels, none of which this slice has. Rather than copy it and delete
+ * most of it, this file styles the parts the page actually renders; the design
+ * language (colours, spacing, monospace code) follows pi-web so the later
+ * tickets can adopt its components without a visual rewrite.
+ */
+
 :root {
   color-scheme: dark light;
   --background: #101014;
+  --surface: #17171d;
+  --surface-2: #1d1d25;
   --foreground: #f3f2ef;
   --muted: #a8a6a0;
   --accent: #7dd3fc;
+  --accent-dim: #3b6b83;
   --border: #2a2a31;
   --error: #fca5a5;
-  font-family:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --error-bg: #2a1719;
+  --warn: #fcd34d;
+  --user-bg: #1a2430;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
+body,
+#root {
+  height: 100%;
+}
+
 body {
   margin: 0;
-  min-height: 100vh;
   background:
     radial-gradient(circle at top, #1d2733 0, transparent 46rem),
     var(--background);
   color: var(--foreground);
 }
 
-.placeholder {
-  max-width: 46rem;
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+code {
+  font-family: var(--mono);
+}
+
+/* The gate: no working directory yet, or the server is unreachable. */
+
+.gate {
+  max-width: 40rem;
   margin: 0 auto;
-  padding: 5rem 1.5rem 3rem;
+  padding: 5rem 1.5rem;
 }
 
-.eyebrow {
-  margin: 0 0 1rem;
-  color: var(--accent);
-  font-size: 0.8rem;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-}
-
-h1 {
-  margin: 0;
-  font-size: clamp(2rem, 6vw, 3.4rem);
-  line-height: 1.05;
-}
-
-.lede {
-  max-width: 34rem;
-  color: var(--muted);
-  font-size: 1.05rem;
-  line-height: 1.65;
-}
-
-.status {
-  margin-top: 2.5rem;
-  padding: 1.25rem 1.5rem;
-  border: 1px solid var(--border);
-  border-radius: 0.9rem;
-  background: rgb(255 255 255 / 3%);
-}
-
-.status h2 {
+.gate h1 {
   margin: 0 0 0.75rem;
+  font-size: 1.4rem;
+}
+
+.gate-hint {
+  color: var(--muted);
+}
+
+.gate-hint code {
+  padding: 0.15rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+}
+
+/* Layout */
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  max-width: 52rem;
+  width: 100%;
+  margin: 0 auto;
+  padding: 0 1.5rem;
+}
+
+.app-foot {
+  padding: 0.5rem 1.5rem;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.25rem 0 0.75rem;
+}
+
+.chat-head h1 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.chat-meta {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+
+.chat-state {
+  flex: none;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.chat-running {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* Scroll area */
+
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 1rem;
+}
+
+.chat-empty {
+  padding: 3rem 0;
+  color: var(--muted);
+}
+
+.chat-empty h2 {
+  margin: 0 0 0.5rem;
+  color: var(--foreground);
   font-size: 1rem;
 }
 
-.status p,
-.status dl {
+.chat-empty p {
   margin: 0;
+  max-width: 34rem;
+  line-height: 1.55;
+}
+
+.chat-waiting {
+  margin: 0.75rem 0;
   color: var(--muted);
+  font-size: 0.85rem;
 }
 
-.status dl {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.45rem 1.5rem;
+/* Banners */
+
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.5rem;
+  font-size: 0.85rem;
 }
 
-.status dt {
-  color: var(--foreground);
+.banner button {
+  flex: none;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid currentColor;
+  border-radius: 0.35rem;
+  background: transparent;
+  font-size: 0.78rem;
 }
 
-.status dd {
-  margin: 0;
-}
-
-.error {
+.banner-error {
+  border: 1px solid var(--error);
+  background: var(--error-bg);
   color: var(--error);
 }
 
-footer {
-  margin-top: 3rem;
+.banner-warn {
+  border: 1px solid var(--warn);
+  color: var(--warn);
+}
+
+/* Messages */
+
+.message {
+  margin: 0 0 1rem;
+  border-radius: 0.65rem;
+}
+
+.message-body {
+  padding: 0.85rem 1rem;
+}
+
+.message-user {
+  background: var(--user-bg);
+  border: 1px solid var(--accent-dim);
+}
+
+.message-assistant {
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.message-aborted,
+.message-error {
+  border-color: #4a2a2e;
+}
+
+.message-bash {
+  padding: 0.6rem 0.85rem;
+  border: 1px dashed var(--border);
+  background: var(--surface-2);
+}
+
+.message-label {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.bash-output {
+  margin: 0.4rem 0 0;
+  overflow-x: auto;
   color: var(--muted);
-  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+}
+
+.message-note {
+  margin: 0.5rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.message-note-error {
+  color: var(--error);
+}
+
+/* A streaming reply's caret, so a pause never looks like the end. */
+
+.cursor {
+  display: inline-block;
+  width: 0.5rem;
+  height: 1rem;
+  margin-left: 0.15rem;
+  background: var(--accent);
+  vertical-align: text-bottom;
+  animation: blink 1s steps(2, start) infinite;
+}
+
+@keyframes blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+/* Thinking */
+
+.thinking {
+  margin: 0 0 0.75rem;
+  border-left: 2px solid var(--border);
+  padding-left: 0.75rem;
+}
+
+.thinking-head {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.thinking-head:hover {
+  color: var(--accent);
+}
+
+/* Markdown */
+
+.markdown > *:first-child {
+  margin-top: 0;
+}
+
+.markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown table {
+  margin: 0 0 0.7rem;
+  line-height: 1.6;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  margin: 1.1rem 0 0.5rem;
+  font-size: 1rem;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 1.3rem;
+}
+
+.markdown li {
+  margin: 0.2rem 0;
+}
+
+.markdown a {
+  color: var(--accent);
+}
+
+.markdown blockquote {
+  padding-left: 0.8rem;
+  border-left: 2px solid var(--border);
+  color: var(--muted);
+}
+
+.markdown table {
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.markdown th,
+.markdown td {
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--border);
+}
+
+.markdown-compact {
+  font-size: 0.85rem;
+}
+
+.inline-code {
+  padding: 0.1rem 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  font-size: 0.85em;
+}
+
+.code-block {
+  position: relative;
+  margin: 0 0 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: #0c0c10;
+  overflow: hidden;
+}
+
+.code-language {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.6rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.code-block pre {
+  margin: 0;
+  padding: 0.8rem 0.9rem;
+  overflow-x: auto;
+  font-family: var(--mono);
   font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+/* A small Prism palette, matching the page rather than importing a theme. */
+
+.token.comment,
+.token.prolog,
+.token.doctype,
+.token.cdata {
+  color: #6b7280;
+}
+
+.token.string,
+.token.attr-value {
+  color: #a5d6a7;
+}
+
+.token.keyword,
+.token.tag,
+.token.selector {
+  color: #c4a7e7;
+}
+
+.token.function,
+.token.class-name {
+  color: #7dd3fc;
+}
+
+.token.number,
+.token.boolean,
+.token.constant {
+  color: #f0b67f;
+}
+
+.token.operator,
+.token.punctuation {
+  color: #a8a6a0;
+}
+
+.token.inserted {
+  color: #a5d6a7;
+}
+
+.token.deleted {
+  color: var(--error);
+}
+
+/* Tool cards */
+
+.tool-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0 0 1rem;
+}
+
+.tool-card {
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.tool-failed {
+  border-color: #4a2a2e;
+}
+
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+.tool-head:hover {
+  background: var(--surface);
+}
+
+.tool-status {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  background: var(--muted);
+}
+
+.tool-running .tool-status {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.tool-done .tool-status {
+  background: #86efac;
+}
+
+.tool-failed .tool-status {
+  background: var(--error);
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.tool-name {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}
+
+.tool-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.tool-body {
+  padding: 0 0.7rem 0.6rem;
+  border-top: 1px solid var(--border);
+  max-height: 24rem;
+  overflow: auto;
+}
+
+.tool-more {
+  margin-top: 0.4rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+/* Composer */
+
+.composer {
+  flex: none;
+  padding: 0.75rem 0 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.composer textarea {
+  width: 100%;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  resize: vertical;
+}
+
+.composer textarea:focus {
+  outline: 2px solid var(--accent-dim);
+  outline-offset: 1px;
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.5rem;
+}
+
+.composer-hint {
+  flex: 1;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.composer button {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--surface-2);
+  font-size: 0.85rem;
+}
+
+.composer .send {
+  border-color: var(--accent-dim);
+  background: var(--accent-dim);
+  color: #f8ffff;
+}
+
+.composer .send:disabled {
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.composer .stop {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+@media (max-width: 40rem) {
+  .chat {
+    padding: 0 0.75rem;
+  }
+
+  .composer-hint {
+    display: none;
+  }
 }

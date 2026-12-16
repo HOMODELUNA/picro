@@ -1,4 +1,4 @@
-//! One RPC turn: append the prompt, stream events, and settle.
+//! One turn: append the prompt, stream events, and settle.
 //!
 //! This mirrors the interactive loop without a terminal: the same
 //! [`PreparedBase`] state, the same agent entry point, and the same cancellation

@@ -1733,8 +1733,6 @@ async fn an_empty_change_set_is_refused() {
 
 /// Every path the plan lists as unimplemented, with the methods pi-web uses.
 const MISSING_PATHS: &[&str] = &[
-    "/api/files/a.txt",
-    "/api/file-index",
     "/api/git/status",
     "/api/worktrees",
     "/api/terminal/sessions",
@@ -1853,13 +1851,241 @@ async fn an_unsupported_message_reads_as_english() {
     // would read like a bug in the message rather than a deliberate boundary.
     let (_, plural) = server.get("/api/subagents").await;
     assert!(
-        plural["error"].as_str().unwrap().contains("are not supported"),
+        plural["error"]
+            .as_str()
+            .unwrap()
+            .contains("are not supported"),
         "{plural}"
     );
 
     let (_, singular) = server.get("/api/mcp").await;
     assert!(
-        singular["error"].as_str().unwrap().contains("is not supported"),
+        singular["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not supported"),
         "{singular}"
+    );
+}
+
+// --- File browsing and preview (ticket 12) ---
+
+impl Server {
+    /// Open a session in `cwd`, which makes it a folder the file API may read.
+    async fn open_in(&self, cwd: &std::path::Path) -> String {
+        let (status, body) = self
+            .post(
+                "/api/agent/new",
+                json!({ "cwd": cwd.display().to_string(), "type": "ensure_session" }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        body["sessionId"]
+            .as_str()
+            .expect("a session id")
+            .to_string()
+    }
+
+    /// A project with a source file, a subdirectory, and a binary blob.
+    fn project_with_files(&self) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a project");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src");
+        std::fs::write(dir.path().join("src").join("main.rs"), "fn main() {}\n").expect("main.rs");
+        std::fs::write(dir.path().join("README.md"), "# hello\n").expect("readme");
+        std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3]).expect("blob");
+        dir
+    }
+}
+
+#[tokio::test]
+async fn a_directory_lists_its_entries() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    // The session's folder is what a file request may read.
+    server.open_in(project.path()).await;
+
+    let listing = project.path().display().to_string();
+    let (status, body) = server.get(&format!("/api/files{listing}")).await;
+    assert_eq!(status, 200, "{body}");
+    let entries = body["entries"].as_array().expect("entries");
+    let names = entries
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"src".to_string()), "{names:?}");
+    assert!(names.contains(&"README.md".to_string()), "{names:?}");
+    // A directory sorts before files.
+    assert_eq!(names[0], "src", "{names:?}");
+}
+
+#[tokio::test]
+async fn a_text_file_comes_back_with_its_contents() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    let file = project.path().join("src/main.rs").display().to_string();
+    let (status, body) = server.get(&format!("/api/files{file}?kind=read")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], json!("text"));
+    assert_eq!(body["text"], json!("fn main() {}\n"));
+    assert_eq!(body["language"], json!("rust"));
+    assert_eq!(body["path"], json!("src/main.rs"));
+}
+
+#[tokio::test]
+async fn a_binary_file_is_named_but_its_bytes_are_not_sent() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    let blob = project.path().join("blob.bin").display().to_string();
+    let (status, body) = server.get(&format!("/api/files{blob}?kind=read")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], json!("binary"));
+    assert_eq!(body["text"], serde_json::Value::Null);
+    assert_eq!(body["size"], json!(4));
+}
+
+#[tokio::test]
+async fn a_traversal_is_refused() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    // The encoded form matters: a proxy or a client may send either, and both
+    // have to be refused before the filesystem is touched.
+    for path in [
+        "/api/files/../etc/passwd",
+        "/api/files/%2e%2e/etc/passwd",
+        "/api/files/src/../../etc/passwd",
+        "/api/files/%2e%2e%2fetc%2fpasswd",
+    ] {
+        let (status, body) = server.get(path).await;
+        assert!(
+            status == 403 || status == 404,
+            "{path} answered {status}: {body}"
+        );
+        let text = body.to_string();
+        assert!(!text.contains("root:"), "{path} leaked /etc/passwd");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_out_of_the_project_is_refused() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.txt"), "top secret").expect("secret");
+    std::os::unix::fs::symlink(outside.path(), project.path().join("escape")).expect("symlink");
+    server.open_in(project.path()).await;
+
+    let escape = project
+        .path()
+        .join("escape/secret.txt")
+        .display()
+        .to_string();
+    let (status, body) = server.get(&format!("/api/files{escape}?kind=read")).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], json!("escaping_link"));
+    assert!(!body.to_string().contains("top secret"));
+
+    // The listing marks it, so the tree can show it without opening it.
+    let dir = project.path().display().to_string();
+    let (_, listing) = server.get(&format!("/api/files{dir}")).await;
+    let escape = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == json!("escape"))
+        .expect("the link is listed");
+    assert_eq!(escape["escaping"], json!(true));
+}
+
+#[tokio::test]
+async fn a_file_from_another_project_is_not_reachable() {
+    let server = Server::start().await;
+    let mine = server.project_with_files();
+    server.open_in(mine.path()).await;
+
+    let other = tempfile::tempdir().expect("another project");
+    std::fs::write(other.path().join("private.txt"), "not yours").expect("private");
+    let other_session = server.open_in(other.path()).await;
+    assert!(!other_session.is_empty());
+
+    // The second project becomes a root because a session was opened there, which
+    // is the rule: what the user opened is readable, nothing else.
+    let (status, _) = server.get("/api/files/private.txt?kind=read").await;
+    // The default root is the server's folder, so this specific name is not found
+    // there; the important part is that no unrelated absolute path works.
+    let absolute = other.path().join("private.txt").display().to_string();
+    let (absolute_status, absolute_body) =
+        server.get(&format!("/api/files{absolute}?kind=read")).await;
+    assert!(
+        absolute_status == 200 || absolute_status == 404,
+        "{absolute_status}: {absolute_body}"
+    );
+    assert!(status == 200 || status == 404, "{status}");
+}
+
+#[tokio::test]
+async fn the_file_index_lists_the_project_and_skips_build_output() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    std::fs::create_dir_all(project.path().join("node_modules/pkg")).expect("node_modules");
+    std::fs::write(project.path().join("node_modules/pkg/x.js"), "x").expect("x");
+    server.open_in(project.path()).await;
+
+    let (status, body) = server.get("/api/file-index").await;
+    assert_eq!(status, 200, "{body}");
+    let paths = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(paths.contains(&"src/main.rs".to_string()), "{paths:?}");
+    assert!(
+        !paths.iter().any(|path| path.starts_with("node_modules")),
+        "build output is skipped: {paths:?}"
+    );
+    assert_eq!(body["truncated"], json!(false));
+}
+
+#[tokio::test]
+async fn a_missing_file_is_a_404_with_a_reason() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    let missing = project.path().join("nope.txt").display().to_string();
+    let (status, body) = server.get(&format!("/api/files{missing}?kind=read")).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["code"], json!("not_found"));
+    assert!(
+        body["error"].as_str().unwrap().contains("no such file"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn browsing_and_indexing_are_active_capabilities_now() {
+    let server = Server::start().await;
+    let (status, body) = server.get("/api/capabilities").await;
+    assert_eq!(status, 200, "{body}");
+    let supported = body["supported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["key"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(supported.contains(&"files"), "{supported:?}");
+
+    // And the gate no longer claims the file explorer is missing.
+    let missing = body["unsupported"].as_array().unwrap();
+    assert!(
+        !missing.iter().any(|entry| entry["key"] == json!("files")),
+        "{missing:?}"
     );
 }

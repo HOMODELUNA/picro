@@ -32,12 +32,6 @@ pub struct Missing {
 /// picro does not, in the order a user is likely to look for them.
 pub const MISSING: &[Missing] = &[
     Missing {
-        key: "files",
-        name: "The file explorer",
-        prefixes: &["files", "file-index"],
-        plural: false,
-    },
-    Missing {
         key: "git",
         name: "Git integration",
         prefixes: &["git", "worktrees"],
@@ -111,6 +105,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("projects", "Choose the project folder and decide its trust"),
     ("settings", "Change the session defaults"),
     ("appearance", "Theme, font size, and chat width"),
+    ("files", "Browse the project's files and preview them"),
 ];
 
 /// The capability a path below `/api` belongs to, when it is missing.
@@ -164,18 +159,14 @@ mod tests {
 
     #[test]
     fn a_known_missing_feature_is_named() {
-        let capability = missing_for("files").expect("files is missing");
-        assert_eq!(capability.key, "files");
-        assert_eq!(capability.name, "The file explorer");
-
         let capability = missing_for("git/status").expect("git is missing");
         assert_eq!(capability.key, "git");
     }
 
     #[test]
     fn a_missing_feature_matches_only_on_whole_segments() {
-        assert!(missing_for("files/a/b").is_some());
-        // A longer first segment is a different path, not a file-explorer one.
+        // `files` is implemented, so it is no longer gated off.
+        assert!(missing_for("files/a/b").is_none());
         assert!(missing_for("filesystem").is_none());
         assert!(missing_for("gitz").is_none());
         assert!(missing_for("mcp-config").is_none());
@@ -204,6 +195,8 @@ mod tests {
             "home",
             "default-cwd",
             "capabilities",
+            "files/src/main.rs",
+            "file-index",
         ] {
             assert!(missing_for(path).is_none(), "{path} was gated off");
         }

@@ -17,6 +17,9 @@ import type {
   ProjectGroup,
   SessionCatalog,
   SessionContext,
+  FileContents,
+  FileIndex,
+  FileListing,
   SessionInfo,
   TrustStatus,
 } from "./types";
@@ -182,6 +185,37 @@ export async function setTrust(cwd: string, trusted: boolean): Promise<TrustStat
 export async function readHome(): Promise<string> {
   const body = await request<{ home: string }>("/api/home");
   return body.home;
+}
+
+/** List a directory inside the folders picro may read. */
+export async function listFiles(path: string): Promise<FileListing> {
+  return request<FileListing>(`/api/files${encodePath(path)}`);
+}
+
+/** Read a file's contents. */
+export async function readFile(path: string): Promise<FileContents> {
+  return request<FileContents>(`/api/files${encodePath(path)}?kind=read`);
+}
+
+/** The file tree of the open folder. */
+export async function readFileIndex(): Promise<FileIndex> {
+  return request<FileIndex>("/api/file-index");
+}
+
+/**
+ * Encode a path for a file route.
+ *
+ * Each segment is encoded but the separators are not: the route is a wildcard, so
+ * an encoded `/` would become part of a segment name rather than a separator. The
+ * leading `/` is always present — the server resolves a relative path against its
+ * own folder, which is not the folder the tree is showing.
+ */
+function encodePath(path: string): string {
+  const segments = path
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => encodeURIComponent(segment));
+  return `/${segments.join("/")}`;
 }
 
 /** The server's settings, and which keys a client may change. */

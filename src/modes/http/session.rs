@@ -133,6 +133,9 @@ impl CommandSource for Requests {
 #[derive(Clone)]
 pub struct SessionHandle {
     pub id: String,
+    /// The working directory this session was opened in, which is the folder a
+    /// file request may read.
+    pub cwd: PathBuf,
     sender: mpsc::UnboundedSender<Request>,
     events: broadcast::Sender<Arc<Value>>,
     running: Arc<AtomicBool>,
@@ -369,6 +372,7 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
     let provider = open.provider;
     let file = open.file;
     let cwd = open.cwd;
+    let handle_cwd = cwd.clone();
     let idle_timeout = open.idle_timeout;
     let actor_events = events.clone();
     let actor_running = running.clone();
@@ -459,6 +463,7 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
 
     let handle = SessionHandle {
         id,
+        cwd: handle_cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
         sender: commands,
         events,
         running,
@@ -662,6 +667,7 @@ mod tests {
         let (events, _) = broadcast::channel(4);
         SessionHandle {
             id: id.to_string(),
+            cwd: PathBuf::from("/work"),
             sender: commands,
             events,
             running: Arc::new(AtomicBool::new(running)),

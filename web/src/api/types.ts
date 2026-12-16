@@ -250,3 +250,35 @@ export type TrustStatus = {
   decisionPath?: string;
   inherited: boolean;
 };
+
+/** One entry of a directory listing. */
+export type FileEntry = {
+  name: string;
+  /** The path below the folder root, which the tree keys on. */
+  path: string;
+  isDir: boolean;
+  /** A link whose target is outside the folders picro may read. */
+  escaping: boolean;
+  size: number;
+};
+
+/** A listing, a file's contents, or its metadata. */
+export type FileListing = {
+  path: string;
+  entries: FileEntry[];
+};
+
+export type FileContents = {
+  path: string;
+  kind: "text" | "binary";
+  text: string | null;
+  size: number;
+  language: string | null;
+};
+
+/** The file tree of a folder. */
+export type FileIndex = {
+  root: string;
+  entries: Array<{ path: string; name: string; isDir: boolean }>;
+  truncated: boolean;
+};

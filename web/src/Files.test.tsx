@@ -1,0 +1,296 @@
+/**
+ * The file panel and the tree behind it.
+ *
+ * Two things these tests pin down. The panel appears only where the build supports
+ * it, and it repeats the server's answer when a request is refused — a preview the
+ * server declined must say why, not show an empty box.
+ */
+
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import App from "@/App";
+import { nameOf, parentOf } from "@/hooks/useFileTree";
+import type { FileEntry } from "@/api/types";
+
+type Control = {
+  /** Files under each directory path. */
+  listings: Record<string, FileEntry[]>;
+  /** File contents by path. */
+  files: Record<string, { kind: "text" | "binary"; text: string | null; size: number; language: string | null }>;
+  /** Refuse the next read of this path. */
+  refuse: { path: string; message: string; code: string } | null;
+  /** The indexed file list. */
+  index: Array<{ path: string; name: string; isDir: boolean }>;
+  /** Whether the server says the file explorer exists. */
+  supportsFiles: boolean;
+  requests: string[];
+};
+
+const CONTROL: Control = {
+  listings: {},
+  files: {},
+  refuse: null,
+  index: [],
+  supportsFiles: true,
+  requests: [],
+};
+
+function entry(name: string, isDir: boolean, path?: string): FileEntry {
+  return { name, path: path ?? name, isDir, escaping: false, size: 0 };
+}
+
+function response(body: unknown, status = 200) {
+  const text = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: "",
+    text: async () => text,
+    json: async () => JSON.parse(text),
+  } as unknown as Response;
+}
+
+function install() {
+  CONTROL.requests = [];
+  CONTROL.refuse = null;
+  CONTROL.supportsFiles = true;
+  CONTROL.listings = {
+    "": [entry("src", true), entry("README.md", false), entry("blob.bin", false)],
+    src: [entry("main.rs", false, "src/main.rs")],
+  };
+  CONTROL.files = {
+    "README.md": { kind: "text", text: "# Hello\n\nSome **markdown**.", size: 26, language: "markdown" },
+    "src/main.rs": { kind: "text", text: "fn main() {}", size: 13, language: "rust" },
+    "blob.bin": { kind: "binary", text: null, size: 4, language: null },
+  };
+  CONTROL.index = [
+    { path: "src", name: "src", isDir: true },
+    { path: "src/main.rs", name: "main.rs", isDir: false },
+    { path: "README.md", name: "README.md", isDir: false },
+  ];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      CONTROL.requests.push(url);
+
+      if (url === "/healthz") {
+        return response({ status: "ok", version: "0.1.1", webui: true, cwd: "/work/project" });
+      }
+      if (url === "/api/capabilities") {
+        const missing = CONTROL.supportsFiles
+          ? []
+          : [{ key: "files", name: "The file explorer", paths: ["/api/files"], plural: false }];
+        return response({
+          supported: [
+            { key: "chat", description: "chat" },
+            ...(CONTROL.supportsFiles ? [{ key: "files", description: "files" }] : []),
+          ],
+          unsupported: missing,
+          product: "picro Web UI",
+        });
+      }
+      if (url === "/api/file-index") {
+        return response({ root: "/work/project", entries: CONTROL.index, truncated: false });
+      }
+      if (url.startsWith("/api/files")) {
+        const at = url.indexOf("?");
+        const path = url.slice("/api/files".length, at === -1 ? undefined : at);
+        const decoded = path.startsWith("/") ? path.slice(1) : path;
+
+        if (CONTROL.refuse && decoded === CONTROL.refuse.path) {
+          const { message, code } = CONTROL.refuse;
+          CONTROL.refuse = null;
+          return response({ error: message, code }, 403);
+        }
+        if (url.includes("kind=read")) {
+          const file = CONTROL.files[decoded];
+          if (!file) {
+            return response({ error: "no such file or directory", code: "not_found" }, 404);
+          }
+          return response({ path: decoded, ...file });
+        }
+        const listing = CONTROL.listings[decoded.replace(/\/$/, "")];
+        if (!listing) {
+          return response({ error: "no such file or directory", code: "not_found" }, 404);
+        }
+        return response({ path: decoded, entries: listing });
+      }
+      if (url === "/api/models") {
+        return response({
+          models: {},
+          modelList: [],
+          defaultModel: null,
+          defaultThinkingLevel: null,
+          thinkingLevels: {},
+          isScoped: false,
+        });
+      }
+      if (url === "/api/tools/settings") {
+        return response({ tools: [], available: ["read"] });
+      }
+      if (url.startsWith("/api/project-trust")) {
+        return response({ requiresTrust: false, trusted: true, decision: null, inherited: false });
+      }
+      if (url === "/api/settings") {
+        return response({ effective: {}, raw: {}, writable: [] });
+      }
+      if (url === "/api/sessions") {
+        return response({ sessions: [], broken: [], runningSessionIds: [], sessionListVersion: "v" });
+      }
+      if (url.startsWith("/api/sessions/")) {
+        return response({
+          info: {},
+          context: { messages: [], entryIds: [], oldestEntryId: null, hasMore: false },
+          leafId: null,
+        });
+      }
+      if (url.endsWith("/lease")) {
+        return response({ success: true, running: false });
+      }
+      if (url.startsWith("/api/agent/")) {
+        return response({ running: false, state: {} });
+      }
+      return response({ error: "unexpected" }, 500);
+    }),
+  );
+
+  vi.stubGlobal(
+    "EventSource",
+    class {
+      onmessage: ((message: MessageEvent<string>) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      constructor(public readonly url: string) {}
+      close() {}
+    },
+  );
+}
+
+beforeEach(() => {
+  install();
+  window.localStorage.clear();
+  window.history.replaceState(null, "", "/");
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn(() => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined })),
+  );
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("path helpers", () => {
+  it("splits a path into its parent and name", () => {
+    expect(parentOf("src/main.rs")).toBe("src");
+    expect(parentOf("README.md")).toBe("");
+    expect(parentOf("a/b/c.rs")).toBe("a/b");
+    expect(nameOf("src/main.rs")).toBe("main.rs");
+    expect(nameOf("README.md")).toBe("README.md");
+  });
+});
+
+describe("the file panel", () => {
+  it("lists the open folder, directories first", async () => {
+    render(<App />);
+    expect(await screen.findByRole("complementary", { name: "Files" })).toBeTruthy();
+
+    const dir = await screen.findByRole("button", { name: /src/ });
+    expect(dir.className).toContain("file-dir");
+    expect(screen.getByRole("button", { name: /README\.md/ })).toBeTruthy();
+  });
+
+  it("loads a directory's children when it is opened", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const dir = await screen.findByRole("button", { name: /src/ });
+    // Children are not fetched until the directory is expanded.
+    expect(screen.queryByRole("button", { name: /main\.rs/ })).toBeNull();
+
+    await user.click(dir);
+    // The wildcard route names a nested directory with a leading slash.
+    expect(await screen.findByRole("button", { name: /main\.rs/ })).toBeTruthy();
+    expect(CONTROL.requests.some((url) => url.startsWith("/api/files/src"))).toBe(true);
+  });
+
+  it("previews a source file with its language", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    // Markdown renders as markdown, so the heading is a heading.
+    expect(await screen.findByRole("heading", { name: "Hello" })).toBeTruthy();
+  });
+
+  it("says a binary file is not shown rather than showing nothing", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /blob\.bin/ }));
+    expect(await screen.findByText(/is a binary file \(4 bytes\)/)).toBeTruthy();
+  });
+
+  it("repeats the server's reason when a preview is refused", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    CONTROL.refuse = {
+      path: "README.md",
+      message: "that path is a link to somewhere outside the folders picro may read",
+      code: "escaping_link",
+    };
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("outside the folders picro may read");
+  });
+
+  it("searches the index and previews a match", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const search = await screen.findByLabelText("Search files");
+    await user.type(search, "main{Enter}");
+
+    const match = await screen.findByRole("button", { name: "src/main.rs" });
+    await user.click(match);
+    await waitFor(() => expect(document.querySelector(".file-code")).toBeTruthy());
+    expect(document.querySelector(".file-code")?.textContent).toContain("fn main()");
+  });
+
+  it("says when nothing matches a search", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const search = await screen.findByLabelText("Search files");
+    await user.type(search, "zzz{Enter}");
+    expect(await screen.findByText("No file matches that.")).toBeTruthy();
+  });
+
+  it("closes the preview", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await screen.findByRole("heading", { name: "Hello" });
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Hello" })).toBeNull());
+  });
+
+  it("does not exist when the build lacks the file explorer", async () => {
+    CONTROL.supportsFiles = false;
+    render(<App />);
+
+    // The chat is there, the panel is not, and no file request was made.
+    expect(await screen.findByLabelText("Message")).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull(),
+    );
+    expect(CONTROL.requests.some((url) => url.startsWith("/api/files"))).toBe(false);
+  });
+});

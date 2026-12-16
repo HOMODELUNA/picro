@@ -7,6 +7,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--mode http` 的聊天 API（ticket 03）：`POST /api/agent/new` 新建会话、`POST /api/agent/:id` 发送命令、`GET /api/agent/:id` 读取状态、`GET /api/agent/:id/events` 事件流、`GET /api/agent/running` 运行中会话。每个会话一个独立 actor 任务，支持中止、多客户端订阅，断开 SSE 不影响运行中的 turn。
+- SSE 帧格式与 pi-web 对齐：注释行开头、`connected` 首帧、30 秒心跳、`seq` 与 `sessionId` 字段；pi-web 不消费的 `turn_start`/`turn_end`/`entry_appended`/`bash_execution_update` 不下发。
+- `PICRO_WEB_HEARTBEAT_MS` 覆盖 SSE 心跳间隔。
+
+### Changed
+
+- 未实现的 `/api/*` 从 `404` 改为 `501` 并带 `"code":"unsupported"`，便于前端区分“未实现”与“请求错误”。
+
 ## [0.1.1] - 2026-12-15
 
 自 0.1.0 起的变更：slash 补全模糊匹配、RPC 模式、退出时的恢复提示，以及两处行为修复。

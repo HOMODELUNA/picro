@@ -1,0 +1,599 @@
+//! The chat loop over real HTTP.
+//!
+//! These tests drive the server the way pi-web's page does — create a session,
+//! prompt it, read the event stream, abort — against a fake provider, so the
+//! assertions cover the wire shapes rather than the agent's own behavior. The
+//! server listens on a loopback port because the SSE framing and the
+//! disconnect semantics only exist over a socket.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use picro::cli::Cli;
+use picro::error::AppError;
+use picro::modes::http::app_with;
+use picro::provider::{ChatRequest, EventStream, Provider, StopReason, StreamEvent, Usage};
+use serde_json::{Value, json};
+
+const MODELS: &str = r#"{
+    "providers": {
+        "faux": {
+            "api": "openai-completions",
+            "baseUrl": "http://127.0.0.1:1/v1",
+            "apiKey": "test-key",
+            "models": [
+                { "id": "faux-1", "name": "Faux One", "reasoning": true }
+            ]
+        }
+    }
+}"#;
+
+/// A provider whose streams stay open until the test feeds events.
+struct GatedProvider {
+    senders: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<StreamEvent>>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl GatedProvider {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            senders: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn channel(&self, index: usize) -> tokio::sync::mpsc::UnboundedSender<StreamEvent> {
+        self.senders.lock().unwrap()[index].clone()
+    }
+
+    async fn wait_for_request(&self, index: usize) {
+        for _ in 0..4000 {
+            if self.requests.lock().unwrap().len() > index {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("request {index} never started");
+    }
+}
+
+impl Provider for GatedProvider {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EventStream, AppError>> + Send + 'a>> {
+        self.requests.lock().unwrap().push(request.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.senders.lock().unwrap().push(tx);
+        Box::pin(async move {
+            let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+            Ok(Box::pin(stream) as EventStream)
+        })
+    }
+}
+
+fn text_events(text: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta {
+            index: 0,
+            delta: text.to_string(),
+        },
+        StreamEvent::TextEnd {
+            index: 0,
+            text: text.to_string(),
+        },
+        StreamEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: Usage::default(),
+            response_model: None,
+        },
+    ]
+}
+
+/// A server plus the agent directory a session is created in.
+struct Server {
+    base: String,
+    /// Kept alive so the directory outlives the test.
+    _agent: tempfile::TempDir,
+    cwd: tempfile::TempDir,
+    provider: Arc<GatedProvider>,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let agent = tempfile::tempdir().expect("agent dir");
+        std::fs::write(agent.path().join("models.json"), MODELS).expect("models.json");
+        let cwd = tempfile::tempdir().expect("cwd");
+
+        let args = vec![
+            "picro".to_string(),
+            "--mode".to_string(),
+            "http".to_string(),
+            "--agent-dir".to_string(),
+            agent.path().display().to_string(),
+            "--model".to_string(),
+            "faux-1".to_string(),
+            "--no-context-files".to_string(),
+        ];
+        let cli = Cli::try_parse_normalized_from(args).expect("arguments should parse");
+
+        let provider = GatedProvider::new();
+        let router = app_with(None, "127.0.0.1", &cli, provider.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            base: format!("http://{address}"),
+            _agent: agent,
+            cwd,
+            provider,
+        }
+    }
+
+    fn cwd(&self) -> String {
+        self.cwd.path().display().to_string()
+    }
+
+    /// One HTTP request, returning the status and the parsed JSON body.
+    async fn request(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let client = reqwest::Client::new();
+        let url = format!("{}{path}", self.base);
+        let mut request = match method {
+            "POST" => client.post(&url),
+            "GET" => client.get(&url),
+            other => panic!("unsupported method {other}"),
+        };
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("request");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("body");
+        let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        self.request("POST", path, Some(body)).await
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        self.request("GET", path, None).await
+    }
+}
+
+/// A streaming SSE reader.
+///
+/// The body is read through `reqwest` rather than a raw socket so the HTTP/1.1
+/// chunked framing stays out of the test: what is asserted here is the `data:`
+/// frames the browser parses.
+struct Events {
+    response: reqwest::Response,
+    /// Bytes read but not yet consumed as a line.
+    buffer: Vec<u8>,
+    /// The response head, so a test can assert the headers pi-web depends on.
+    head: String,
+}
+
+impl Events {
+    async fn open(server: &Server, session_id: &str) -> Self {
+        let response = reqwest::Client::new()
+            .get(format!("{}/api/agent/{session_id}/events", server.base))
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .expect("open the stream");
+        assert_eq!(response.status(), 200);
+
+        let head = format!("{:?}", response.headers());
+        Self {
+            response,
+            buffer: Vec::new(),
+            head,
+        }
+    }
+
+    fn head(&self) -> &str {
+        &self.head
+    }
+
+    /// Read one line, or `None` once the body ends.
+    async fn read_line(&mut self) -> Option<String> {
+        loop {
+            if let Some(index) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let line = self.buffer.drain(..=index).collect::<Vec<_>>();
+                let line = String::from_utf8_lossy(&line);
+                return Some(line.trim_end_matches(['\r', '\n']).to_string());
+            }
+            match tokio::time::timeout(Duration::from_secs(5), self.response.chunk()).await {
+                Ok(Ok(Some(chunk))) => self.buffer.extend_from_slice(&chunk),
+                Ok(Ok(None)) => {
+                    return if self.buffer.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            String::from_utf8_lossy(&std::mem::take(&mut self.buffer)).into_owned(),
+                        )
+                    };
+                }
+                Ok(Err(err)) => panic!("the stream failed: {err}"),
+                Err(_) => panic!("no frame arrived"),
+            }
+        }
+    }
+
+    /// Read the next `data:` payload, skipping comments and blank lines.
+    async fn next(&mut self) -> Value {
+        loop {
+            let Some(line) = self.read_line().await else {
+                panic!("the stream ended while waiting for an event");
+            };
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            let payload = line
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("a data frame, got {line:?}"));
+            return serde_json::from_str(payload).expect("the frame is JSON");
+        }
+    }
+
+    /// Read until an event of `kind` arrives, returning it and every type seen.
+    async fn until(&mut self, kind: &str) -> (Value, Vec<String>) {
+        self.until_where(kind, |_| true).await
+    }
+
+    /// Read until an event of `kind` satisfying `predicate` arrives.
+    async fn until_where(
+        &mut self,
+        kind: &str,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> (Value, Vec<String>) {
+        let mut seen = Vec::new();
+        loop {
+            let event = self.next().await;
+            let event_type = event["type"].as_str().unwrap_or_default().to_string();
+            seen.push(event_type.clone());
+            if event_type == kind && predicate(&event) {
+                return (event, seen);
+            }
+        }
+    }
+
+    /// The next `message_end` for an assistant reply.
+    ///
+    /// pi announces the user message the same way, before the reply, so the
+    /// role has to be part of the predicate.
+    async fn assistant_message_end(&mut self) -> (Value, Vec<String>) {
+        self.until_where("message_end", |event| {
+            event["message"]["role"] == json!("assistant")
+        })
+        .await
+    }
+}
+
+/// Create a session and return its id.
+async fn new_session(server: &Server) -> String {
+    let (status, body) = server
+        .post(
+            "/api/agent/new",
+            json!({ "cwd": server.cwd(), "type": "ensure_session" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    body["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_new_session_reports_its_real_id_and_startup_state() {
+    let server = Server::start().await;
+    let (status, body) = server
+        .post(
+            "/api/agent/new",
+            json!({ "cwd": server.cwd(), "type": "ensure_session" }),
+        )
+        .await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], json!(true));
+    assert_eq!(body["data"], Value::Null);
+    let id = body["sessionId"].as_str().expect("a session id");
+    assert!(!id.is_empty(), "{body}");
+    assert_eq!(body["model"]["id"], json!("faux-1"));
+    assert!(body["thinkingLevel"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn a_new_session_requires_an_existing_working_directory() {
+    let server = Server::start().await;
+    let missing = server.cwd.path().join("gone");
+
+    let (status, body) = server
+        .post(
+            "/api/agent/new",
+            json!({ "cwd": missing.display().to_string(), "type": "prompt", "message": "hi" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("does not exist"));
+    assert_eq!(body["code"], json!("prompt_rejected"));
+
+    let (status, body) = server.post("/api/agent/new", json!({})).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("cwd is required"));
+}
+
+#[tokio::test]
+async fn a_prompt_streams_the_full_event_sequence_to_an_open_stream() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+    let mut events = Events::open(&server, &id).await;
+
+    // The stream opens with a comment so a buffering proxy forwards the head,
+    // then names the session.
+    assert!(
+        events.head().to_lowercase().contains("text/event-stream"),
+        "{}",
+        events.head()
+    );
+    assert!(events.head().contains("no-transform"), "{}", events.head());
+    let (connected, _) = events.until("connected").await;
+    assert_eq!(connected["sessionId"], json!(id));
+    assert_eq!(connected["isStreaming"], json!(false));
+    assert_eq!(connected["pendingExtensionUiIds"], json!([]));
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "hello" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], json!(true));
+
+    let (start, seen) = events.until("agent_start").await;
+    assert!(start["seq"].is_number(), "{start}");
+    assert_eq!(start["sessionId"], json!(id));
+
+    // pi-web never receives the records it would only drop.
+    assert!(!seen.contains(&"turn_start".to_string()), "{seen:?}");
+
+    server.provider.wait_for_request(0).await;
+    for event in text_events("hi there") {
+        server.provider.channel(0).send(event).unwrap();
+    }
+
+    let (end, seen) = events.assistant_message_end().await;
+    assert_eq!(end["message"]["role"], json!("assistant"));
+    assert!(
+        serde_json::to_string(&end["message"])
+            .unwrap()
+            .contains("hi there"),
+        "{end}"
+    );
+    assert!(seen.iter().any(|kind| kind == "message_update"), "{seen:?}");
+
+    events.until("agent_end").await;
+    let (settled, _) = events.until("agent_settled").await;
+    assert_eq!(settled["aborted"], json!(false));
+
+    // `agent_end` no longer repeats the whole transcript.
+    let (status, body) = server.get(&format!("/api/agent/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"], json!(true));
+    assert_eq!(body["state"]["isStreaming"], json!(false));
+}
+
+#[tokio::test]
+async fn every_client_of_one_session_receives_the_events() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let mut first = Events::open(&server, &id).await;
+    let mut second = Events::open(&server, &id).await;
+    first.until("connected").await;
+    second.until("connected").await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "hello" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    server.provider.wait_for_request(0).await;
+    for event in text_events("shared") {
+        server.provider.channel(0).send(event).unwrap();
+    }
+
+    for events in [&mut first, &mut second] {
+        let (message, _) = events.assistant_message_end().await;
+        assert!(
+            serde_json::to_string(&message["message"])
+                .unwrap()
+                .contains("shared"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abort_cancels_the_running_turn_and_the_session_stays_usable() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+    let mut events = Events::open(&server, &id).await;
+    events.until("connected").await;
+
+    let (status, _) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "long task" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.provider.wait_for_request(0).await;
+    events.until("agent_start").await;
+
+    // The running flag is visible while the turn owns the session.
+    let (status, body) = server.get("/api/agent/running").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["runningSessionIds"], json!([id]));
+
+    let (status, body) = server
+        .post(&format!("/api/agent/{id}"), json!({ "type": "abort" }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], json!(true));
+
+    let (settled, _) = events.until("agent_settled").await;
+    assert_eq!(settled["aborted"], json!(true));
+
+    let (_, body) = server.get("/api/agent/running").await;
+    assert_eq!(body["runningSessionIds"], json!([]));
+
+    // A second prompt runs: abort settles the run instead of ending the session.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "second" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn dropping_the_event_stream_does_not_cancel_the_turn() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+    let mut events = Events::open(&server, &id).await;
+    events.until("connected").await;
+
+    let (status, _) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "keep going" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.provider.wait_for_request(0).await;
+    events.until("agent_start").await;
+
+    // The browser tab goes away mid-turn.
+    drop(events);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The turn is still running: the run belongs to the session, not the stream.
+    let (_, body) = server.get("/api/agent/running").await;
+    assert_eq!(body["runningSessionIds"], json!([id]));
+
+    // Finishing it still works, and a reconnected stream sees the end.
+    let mut reconnected = Events::open(&server, &id).await;
+    reconnected.until("connected").await;
+    for event in text_events("finished") {
+        server.provider.channel(0).send(event).unwrap();
+    }
+    reconnected.until("agent_settled").await;
+    let (_, body) = server.get("/api/agent/running").await;
+    assert_eq!(body["runningSessionIds"], json!([]));
+}
+
+#[tokio::test]
+async fn a_command_the_running_turn_cannot_serve_is_refused_with_a_message() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let (status, _) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "busy" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.provider.wait_for_request(0).await;
+
+    // `set_session_name` is an idle-only command; pi-web reads the message to
+    // explain why the action did not apply.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_session_name", "name": "nope" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("cannot run"));
+
+    // `get_state` is allowed mid-turn, from the snapshot taken at turn start.
+    let (status, body) = server.get(&format!("/api/agent/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"], json!(true));
+    assert_eq!(body["state"]["isStreaming"], json!(true));
+}
+
+#[tokio::test]
+async fn an_unknown_session_cannot_be_prompted() {
+    let server = Server::start().await;
+    let (status, body) = server
+        .post(
+            "/api/agent/no-such-session",
+            json!({ "type": "prompt", "message": "hello" }),
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], json!("Session not found"));
+    assert_eq!(body["code"], json!("prompt_rejected"));
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_a_json_object_is_refused() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/agent/{id}", server.base))
+        .header("content-type", "application/json")
+        .body("not json")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"], json!("Request body must be JSON"));
+}
+
+#[tokio::test]
+async fn api_paths_outside_this_slice_answer_unsupported() {
+    let server = Server::start().await;
+    for path in ["/api/sessions", "/api/models", "/api/terminal/sessions"] {
+        let (status, body) = server.get(path).await;
+        assert_eq!(status, 501, "{path}: {body}");
+        assert_eq!(body["code"], json!("unsupported"), "{path}");
+        assert!(body["error"].as_str().unwrap().contains("not supported"));
+    }
+}
+
+#[tokio::test]
+async fn an_idle_stream_sends_heartbeats() {
+    // The production beat is 30 seconds; the interval is configurable so this
+    // test can watch one without sleeping for half a minute.
+    unsafe { std::env::set_var("PICRO_WEB_HEARTBEAT_MS", "20") };
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let mut events = Events::open(&server, &id).await;
+    events.until("connected").await;
+
+    let (beat, _) = events.until("heartbeat").await;
+    assert_eq!(beat["type"], json!("heartbeat"));
+}

@@ -12,6 +12,8 @@
 - `--mode http` 的聊天 API（ticket 03）：`POST /api/agent/new` 新建会话、`POST /api/agent/:id` 发送命令、`GET /api/agent/:id` 读取状态、`GET /api/agent/:id/events` 事件流、`GET /api/agent/running` 运行中会话。每个会话一个独立 actor 任务，支持中止、多客户端订阅，断开 SSE 不影响运行中的 turn。
 - SSE 帧格式与 pi-web 对齐：注释行开头、`connected` 首帧、30 秒心跳、`seq` 与 `sessionId` 字段；pi-web 不消费的 `turn_start`/`turn_end`/`entry_appended`/`bash_execution_update` 不下发。
 - `PICRO_WEB_HEARTBEAT_MS` 覆盖 SSE 心跳间隔。
+- Web UI 聊天界面（ticket 04）：新建会话、发送 prompt、流式渲染回复、工具调用卡片、停止运行；会话 id 写入 URL，刷新重开同一会话；`/healthz` 增加 `cwd` 字段供页面确定工作目录。
+- 前端测试：`pnpm --dir web test`（Vitest + jsdom）覆盖事件 reducer 与页面关键流程。
 
 ### Changed
 

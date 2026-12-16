@@ -184,6 +184,26 @@ export async function readHome(): Promise<string> {
   return body.home;
 }
 
+/** The server's settings, and which keys a client may change. */
+export async function readSettings(): Promise<{
+  effective: Record<string, unknown>;
+  raw: Record<string, unknown>;
+  writable: string[];
+}> {
+  return request("/api/settings");
+}
+
+/** Change server-side settings; the body is the change set alone. */
+export async function writeSettings(
+  changes: Record<string, unknown>,
+): Promise<{ effective: Record<string, unknown> }> {
+  return request<{ effective: Record<string, unknown> }>("/api/settings", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+}
+
 /** The models a session may switch between. */
 export async function readModels(): Promise<ModelsData> {
   return request<ModelsData>("/api/models");

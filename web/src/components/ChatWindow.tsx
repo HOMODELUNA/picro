@@ -10,9 +10,11 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 
 import { MessageView } from "@/components/MessageView";
 import { ProjectBar } from "@/components/ProjectBar";
+import { SettingsPanel, type PreferenceState } from "@/components/SettingsPanel";
 import { SettingsBar } from "@/components/SettingsBar";
 import { ToolCallCard } from "@/components/ToolCallCard";
 import type { SessionController } from "@/hooks/useAgentSession";
+import type { AppearanceStore } from "@/hooks/useAppearance";
 import type { Project } from "@/hooks/useProject";
 import type { Settings } from "@/hooks/useSessionSettings";
 
@@ -56,10 +58,14 @@ export function ChatWindow({
   session,
   settings,
   project,
+  preferences,
+  appearance,
 }: {
   session: SessionController;
   settings: Settings;
   project: Project;
+  preferences: PreferenceState;
+  appearance: AppearanceStore;
 }) {
   const [draft, setDraft] = useState("");
   const { transcript } = session;
@@ -95,9 +101,12 @@ export function ChatWindow({
             {session.sessionId ? session.sessionId.slice(0, 8) : "not started"}
           </p>
         </div>
-        <span className={`chat-state chat-${session.running ? "running" : "idle"}`}>
-          {session.running ? "running" : "idle"}
-        </span>
+        <div className="chat-head-actions">
+          <span className={`chat-state chat-${session.running ? "running" : "idle"}`}>
+            {session.running ? "running" : "idle"}
+          </span>
+          <SettingsPanel preferences={preferences} appearance={appearance} />
+        </div>
       </header>
 
       <ProjectBar project={project} />

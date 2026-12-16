@@ -17,6 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 use super::AppState;
 use super::catalog;
 use super::models;
+use super::preferences;
 use super::project;
 use super::session::{self, Replay};
 use super::session_detail;
@@ -96,6 +97,81 @@ async fn settings(
             AppError::runtime(format!("cannot read the settings: {err}")),
             None,
         )),
+    }
+}
+
+/// Query for the settings routes.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SettingsQuery {
+    /// `user` (the default) or `project`.
+    #[serde(default)]
+    scope: Option<String>,
+    /// The project folder a `project` write targets.
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// `GET /api/settings`: the preferences a client may read and change.
+pub async fn read_settings(
+    State(state): State<AppState>,
+    Query(query): Query<SettingsQuery>,
+) -> Response {
+    let scope = match preferences::Scope::parse(query.scope.as_deref()) {
+        Ok(scope) => scope,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    let project = query.cwd.map(std::path::PathBuf::from);
+
+    let agent_dir = state.agent_dir.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        preferences::read(&agent_dir, scope, project.as_deref())
+    })
+    .await;
+
+    match read {
+        Ok(Ok(value)) => json_response(StatusCode::OK, value),
+        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, message),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot read the settings: {err}")),
+            None,
+        ),
+    }
+}
+
+/// `PUT /api/settings`: change one or more preferences.
+///
+/// The body is the change set, not the whole file: a client that only knows about
+/// the theme cannot clear the shell configuration. Values that do not survive a
+/// round trip through picro's own parser are refused before the file is touched.
+pub async fn write_settings(
+    State(state): State<AppState>,
+    Query(query): Query<SettingsQuery>,
+    body: Bytes,
+) -> Response {
+    let scope = match preferences::Scope::parse(query.scope.as_deref()) {
+        Ok(scope) => scope,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    let changes = match parse_body(&body) {
+        Ok(changes) => changes,
+        Err(response) => return response,
+    };
+    let project = query.cwd.map(std::path::PathBuf::from);
+
+    let agent_dir = state.agent_dir.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        preferences::write(&agent_dir, scope, project.as_deref(), &changes)
+    })
+    .await;
+
+    match written {
+        Ok(Ok(value)) => json_response(StatusCode::OK, value),
+        // A rejected value is the client's fault; a failed write is not.
+        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, message),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot write the settings: {err}")),
+            None,
+        ),
     }
 }
 

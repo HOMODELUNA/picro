@@ -1232,3 +1232,167 @@ code {
   color: var(--accent);
   font-size: 0.85rem;
 }
+
+/* File panel */
+
+.file-panel {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 16rem;
+  border-right: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.file-panel-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 1rem 0.75rem 0.6rem;
+}
+
+.file-panel-head h2 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.file-search {
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.file-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 0.6rem;
+}
+
+.file-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0.2rem 0.4rem;
+  border: 0;
+  background: none;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  text-align: left;
+}
+
+.file-row:hover:not(:disabled) {
+  background: var(--surface);
+}
+
+.file-row:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.file-dir .file-name::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+
+.file-dir.open .file-name::before {
+  content: "▾ ";
+}
+
+.file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-badge {
+  flex: none;
+  padding: 0 0.3rem;
+  border: 1px solid var(--warn);
+  border-radius: 999px;
+  color: var(--warn);
+  font-size: 0.62rem;
+}
+
+.file-note {
+  margin: 0.4rem 0.75rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.file-error {
+  color: var(--error);
+}
+
+.file-preview-wrap {
+  flex: none;
+  max-height: 45%;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.file-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+
+.file-preview-head span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-preview-head button {
+  flex: none;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.file-preview {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.5rem 0.7rem;
+}
+
+.file-code {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 60rem) {
+  .file-panel {
+    display: none;
+  }
+}

@@ -12,6 +12,7 @@ mod auth;
 mod capabilities;
 mod catalog;
 mod cli;
+mod files;
 mod models;
 mod preferences;
 mod project;
@@ -160,6 +161,10 @@ pub fn router(state: AppState) -> Router {
             "/api/settings",
             get(api::read_settings).put(api::write_settings),
         )
+        // Both forms: the root of the file tree, and any path below it.
+        .route("/api/files", get(api::read_file_root))
+        .route("/api/files/{*path}", get(api::read_file))
+        .route("/api/file-index", get(api::file_index))
         .route("/api/cwd/validate", post(api::validate_cwd))
         .route(
             "/api/project-trust",
@@ -488,7 +493,7 @@ mod tests {
         for path in [
             "/api/mcp/status",
             "/api/terminal/sessions",
-            "/api/files/a.txt",
+            "/api/git/status",
         ] {
             let response = request(router.clone(), Method::GET, path, Some("text/html")).await;
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");

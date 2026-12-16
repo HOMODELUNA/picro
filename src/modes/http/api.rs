@@ -16,6 +16,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::AppState;
 use super::catalog;
+use super::files;
 use super::models;
 use super::preferences;
 use super::project;
@@ -120,6 +121,177 @@ async fn settings(
             AppError::runtime(format!("cannot read the settings: {err}")),
             None,
         )),
+    }
+}
+
+/// Build the folder list a file request may read.
+///
+/// The roots are the working directories of the sessions this server knows about
+/// plus its own: a request can name a path, never a root, so the set of readable
+/// folders is decided by what the user opened rather than by what they asked for.
+fn file_roots(state: &AppState) -> (files::Roots, std::path::PathBuf) {
+    let mut candidates = vec![state.cwd.clone()];
+    for id in state.sessions.ids() {
+        if let Some(handle) = state.sessions.get(&id) {
+            candidates.push(handle.cwd);
+        }
+    }
+    let roots = files::Roots::new(candidates);
+    let default = state.cwd.clone();
+
+    (roots, default)
+}
+
+/// Query for `GET /api/files/*`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct FileQuery {
+    /// `list` (the default), `read`, or `meta`.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// `GET /api/files`: the root of the open folder.
+pub async fn read_file_root(
+    State(state): State<AppState>,
+    Query(query): Query<FileQuery>,
+) -> Response {
+    read_file_at(state, String::new(), query).await
+}
+
+/// `GET /api/files/{path}`: list a directory, read a file, or describe one.
+///
+/// The path is decoded once here and checked against the allowed roots in the
+/// files module, which is where the traversal and symlink rules live.
+pub async fn read_file(
+    State(state): State<AppState>,
+    AxumPath(path): AxumPath<String>,
+    Query(query): Query<FileQuery>,
+) -> Response {
+    read_file_at(state, path, query).await
+}
+
+/// The shared body of both file routes.
+async fn read_file_at(state: AppState, path: String, query: FileQuery) -> Response {
+    let requested = match percent_encoding::percent_decode_str(&path).decode_utf8() {
+        // A wildcard route strips the leading `/`, so a client asking for an
+        // absolute path arrives as `tmp/x` rather than `/tmp/x`. Restoring it is
+        // what keeps the request absolute instead of silently relative to the
+        // server's own folder.
+        Ok(decoded) => format!("/{}", decoded.trim_start_matches('/')),
+        Err(_) => {
+            return error_with_code(
+                StatusCode::BAD_REQUEST,
+                "the path is not valid UTF-8",
+                "outside_roots",
+            );
+        }
+    };
+    let kind = query.kind.unwrap_or_else(|| "list".to_string());
+    let (roots, default) = file_roots(&state);
+    if roots.is_empty() {
+        return error_with_code(
+            StatusCode::NOT_FOUND,
+            "no folder is open for this server yet",
+            "not_found",
+        );
+    }
+
+    let resolved = match files::resolve(&roots, &default, &requested) {
+        Ok(resolved) => resolved,
+        Err(refused) => return refused_response(&refused),
+    };
+
+    // A directory is a listing whatever the caller asked for; anything else would
+    // read as an error for a path the tree legitimately asks about.
+    let is_dir = resolved.path.is_dir();
+
+    let answer = tokio::task::spawn_blocking(move || match kind.as_str() {
+        "read" => files::read(&roots, &resolved).map(|contents| {
+            json!({
+                "path": resolved.relative,
+                "kind": match contents.kind {
+                    files::Kind::Text => "text",
+                    files::Kind::Binary => "binary",
+                },
+                "text": contents.text,
+                "size": contents.size,
+                "language": contents.language,
+            })
+        }),
+        "meta" => Ok(json!({
+            "path": resolved.relative,
+            "isDir": is_dir,
+        })),
+        _ if is_dir => files::list(&roots, &resolved).map(|entries| {
+            json!({
+                "path": resolved.relative,
+                "entries": entries
+                    .iter()
+                    .map(|entry| json!({
+                        "name": entry.name,
+                        "path": entry.path,
+                        "isDir": entry.is_dir,
+                        "escaping": entry.escaping,
+                        "size": entry.size,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        }),
+        _ => files::read(&roots, &resolved).map(|contents| {
+            json!({
+                "path": resolved.relative,
+                "kind": match contents.kind {
+                    files::Kind::Text => "text",
+                    files::Kind::Binary => "binary",
+                },
+                "text": contents.text,
+                "size": contents.size,
+                "language": contents.language,
+            })
+        }),
+    })
+    .await;
+
+    match answer {
+        Ok(Ok(value)) => json_response(StatusCode::OK, value),
+        Ok(Err(refused)) => refused_response(&refused),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot read the file: {err}")),
+            None,
+        ),
+    }
+}
+
+/// The HTTP answer for a refusal.
+fn refused_response(refused: &files::Refused) -> Response {
+    let status = match refused {
+        files::Refused::Missing => StatusCode::NOT_FOUND,
+        files::Refused::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        files::Refused::OutsideRoots | files::Refused::EscapingLink => StatusCode::FORBIDDEN,
+        files::Refused::Unreadable(_) => StatusCode::BAD_REQUEST,
+    };
+    error_with_code(status, refused.message(), refused.code())
+}
+
+/// `GET /api/file-index`: the file tree of the open folder.
+pub async fn file_index(State(state): State<AppState>) -> Response {
+    let root = state.cwd.clone();
+    let walked = tokio::task::spawn_blocking(move || files::index(&root)).await;
+    match walked {
+        Ok(entries) => json_response(
+            StatusCode::OK,
+            json!({
+                "root": state.cwd.display().to_string(),
+                "entries": entries,
+                // A tree cut short is reported, so the page can say so instead of
+                // showing an incomplete project as if it were whole.
+                "truncated": entries.len() >= files::MAX_INDEX_ENTRIES,
+            }),
+        ),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot index the folder: {err}")),
+            None,
+        ),
     }
 }
 

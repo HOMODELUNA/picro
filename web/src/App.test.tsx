@@ -72,6 +72,21 @@ function installServer() {
       if (url === "/healthz") {
         return json({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
       }
+      if (url === "/api/models") {
+        return json({
+          models: { "faux:faux-1": "Faux One" },
+          modelList: [
+            { provider: "faux", providerName: "faux", id: "faux-1", name: "Faux One", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
+          ],
+          defaultModel: { provider: "faux", modelId: "faux-1" },
+          defaultThinkingLevel: "off",
+          thinkingLevels: { "faux:faux-1": ["off", "low", "medium", "high"] },
+          isScoped: false,
+        });
+      }
+      if (url === "/api/tools/settings") {
+        return json({ tools: ["read", "bash", "edit", "write"], available: ["read", "bash", "edit", "write"] });
+      }
       if (url === "/api/sessions") {
         return json({
           sessions: [],

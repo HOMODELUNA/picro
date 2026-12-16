@@ -246,6 +246,11 @@ pub struct Replay {
 #[derive(Default)]
 pub struct Registry {
     sessions: Mutex<HashMap<String, SessionHandle>>,
+    /// The model and tool resolution the server answers settings questions from.
+    ///
+    /// Building a [`PreparedBase`] reads and parses settings, models, skills and
+    /// the session file, so it happens once per server rather than per request.
+    settings: Mutex<Option<Arc<setup::PreparedBase>>>,
 }
 
 impl Registry {
@@ -289,6 +294,24 @@ impl Registry {
         let mut ids = sessions.keys().cloned().collect::<Vec<_>>();
         ids.sort();
         ids
+    }
+
+    /// The server's model and tool resolution, built on first use.
+    ///
+    /// The first caller pays for reading the configuration; every later settings
+    /// request reuses it. A `PreparedBase` holds an open session, so this one is
+    /// opened with `--no-session` when the server itself has none.
+    pub fn settings(
+        &self,
+        build: impl FnOnce() -> Result<setup::PreparedBase, AppError>,
+    ) -> Result<Arc<setup::PreparedBase>, AppError> {
+        let mut settings = self.settings.lock().expect("settings are not poisoned");
+        if let Some(base) = settings.as_ref() {
+            return Ok(base.clone());
+        }
+        let base = Arc::new(build()?);
+        *settings = Some(base.clone());
+        Ok(base)
     }
 
     /// Stop every actor, for shutdown.

@@ -48,6 +48,11 @@ impl GatedProvider {
         self.senders.lock().unwrap()[index].clone()
     }
 
+    /// The requests the provider has received so far.
+    fn received(&self) -> Vec<ChatRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
     /// The command channel of request `index`, waiting for it to appear.
     ///
     /// `stream()` pushes the request and its sender separately, so a caller that
@@ -598,7 +603,7 @@ async fn a_body_that_is_not_a_json_object_is_refused() {
 #[tokio::test]
 async fn api_paths_outside_this_slice_answer_unsupported() {
     let server = Server::start().await;
-    for path in ["/api/models", "/api/terminal/sessions", "/api/mcp/status"] {
+    for path in ["/api/terminal/sessions", "/api/mcp/status", "/api/git/status"] {
         let (status, body) = server.get(path).await;
         assert_eq!(status, 501, "{path}: {body}");
         assert_eq!(body["code"], json!("unsupported"), "{path}");
@@ -1094,4 +1099,170 @@ async fn a_running_session_is_not_reaped() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["running"], json!(true), "{body}");
     }
+}
+
+// --- Models, thinking levels, and tools (ticket 07) ---
+
+#[tokio::test]
+async fn the_model_list_has_the_pi_web_shape() {
+    let server = Server::start().await;
+
+    let (status, body) = server.get("/api/models").await;
+    assert_eq!(status, 200, "{body}");
+
+    let list = body["modelList"].as_array().expect("modelList");
+    assert!(!list.is_empty(), "{body}");
+    let model = &list[0];
+    for field in ["provider", "id", "name", "reasoning", "contextWindow"] {
+        assert!(model.get(field).is_some(), "{field} missing: {model}");
+    }
+    assert_eq!(body["defaultModel"]["provider"], json!("faux"));
+    assert_eq!(body["defaultModel"]["modelId"], json!("faux-1"));
+    assert!(body["defaultThinkingLevel"].is_string());
+    assert!(body["models"]["faux:faux-1"].is_string());
+    assert!(body["thinkingLevels"]["faux:faux-1"].is_array());
+}
+
+#[tokio::test]
+async fn the_default_and_enabled_model_endpoints_answer() {
+    let server = Server::start().await;
+
+    let (status, body) = server.get("/api/models/default").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["model"]["provider"], json!("faux"));
+    assert_eq!(body["model"]["modelId"], json!("faux-1"));
+    assert!(body["thinkingLevel"].is_string());
+
+    let (status, body) = server.get("/api/models/enabled").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body["models"].as_array().unwrap().is_empty());
+    // No `--models`, so nothing was narrowed.
+    assert_eq!(body["scoped"], json!(false));
+}
+
+#[tokio::test]
+async fn the_tool_settings_list_the_selection_and_the_choices() {
+    let server = Server::start().await;
+    let (status, body) = server.get("/api/tools/settings").await;
+    assert_eq!(status, 200, "{body}");
+    let tools = body["tools"].as_array().expect("tools");
+    assert!(!tools.is_empty(), "{body}");
+    let available = body["available"].as_array().expect("available");
+    for tool in tools {
+        assert!(available.contains(tool), "{tool} not available: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_switch_applies_to_the_next_turn() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    // The server's models.json lists one model; asking for an unknown one is the
+    // error path, and the report has to name what was refused.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_model", "provider": "faux", "modelId": "no-such-model" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("no-such-model"), "{body}");
+
+    // The known one switches, and the next prompt sends it.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_model", "provider": "faux", "modelId": "faux-1" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["id"], json!("faux-1"));
+
+    let (_, state) = server.get(&format!("/api/agent/{id}")).await;
+    assert_eq!(state["state"]["model"]["id"], json!("faux-1"));
+}
+
+#[tokio::test]
+async fn a_thinking_level_switch_reports_what_was_applied() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_thinking_level", "level": "high" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["data"]["level"].is_string(), "{body}");
+
+    // A level the model cannot express is reported, not silently ignored.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_thinking_level", "level": "impossible" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("impossible"), "{body}");
+}
+
+#[tokio::test]
+async fn a_tool_switch_applies_to_the_next_turn_and_refuses_unknown_names() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_tools", "toolNames": ["read", "bash"] }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let mut tools = body["data"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    tools.sort();
+    assert_eq!(tools, vec!["bash", "read"]);
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_tools", "toolNames": ["read", "teleport"] }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("teleport"), "{body}");
+
+    // An empty selection would leave the model with nothing to call.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "set_tools", "toolNames": [] }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("at least one"), "{body}");
+
+    // The switch reached the request the next turn sends.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "use a tool" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    server.provider.wait_for_request(0).await;
+    let request = server.provider.received().into_iter().next().expect("a request");
+    let mut declared = request
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    declared.sort();
+    assert_eq!(declared, vec!["bash", "read"], "the switch reached the request");
 }

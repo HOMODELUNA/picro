@@ -9,8 +9,10 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import { MessageView } from "@/components/MessageView";
+import { SettingsBar } from "@/components/SettingsBar";
 import { ToolCallCard } from "@/components/ToolCallCard";
 import type { SessionController } from "@/hooks/useAgentSession";
+import type { Settings } from "@/hooks/useSessionSettings";
 
 /**
  * Keep the newest message in view unless the user scrolled up to read.
@@ -48,7 +50,13 @@ function useStickToBottom(dependency: unknown) {
   return end;
 }
 
-export function ChatWindow({ session }: { session: SessionController }) {
+export function ChatWindow({
+  session,
+  settings,
+}: {
+  session: SessionController;
+  settings: Settings;
+}) {
   const [draft, setDraft] = useState("");
   const { transcript } = session;
   const end = useStickToBottom(transcript);
@@ -80,15 +88,15 @@ export function ChatWindow({ session }: { session: SessionController }) {
         <div>
           <h1>{session.state?.sessionName ?? "New session"}</h1>
           <p className="chat-meta">
-            {session.state?.model?.name ?? session.state?.model?.id ?? "no model"}
-            {session.state?.thinkingLevel ? ` · thinking ${session.state.thinkingLevel}` : ""}
-            {session.sessionId ? ` · ${session.sessionId.slice(0, 8)}` : ""}
+            {session.sessionId ? session.sessionId.slice(0, 8) : "not started"}
           </p>
         </div>
         <span className={`chat-state chat-${session.running ? "running" : "idle"}`}>
           {session.running ? "running" : "idle"}
         </span>
       </header>
+
+      <SettingsBar settings={settings} />
 
       {session.disconnected ? (
         <p className="banner banner-warn" role="status">

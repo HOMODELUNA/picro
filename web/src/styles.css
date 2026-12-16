@@ -788,3 +788,116 @@ code {
     border-bottom: 1px solid var(--border);
   }
 }
+
+/* Settings bar: model, thinking, tools */
+
+.settings-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0 0 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.setting {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+}
+
+.setting > span {
+  color: var(--muted);
+}
+
+.setting select {
+  max-width: 14rem;
+  padding: 0.2rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+}
+
+.setting select:disabled {
+  opacity: 0.6;
+}
+
+.setting-tools {
+  position: relative;
+}
+
+.tools-toggle {
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  font-size: 0.78rem;
+}
+
+.tools-menu {
+  position: absolute;
+  top: 1.9rem;
+  left: 0;
+  z-index: 5;
+  min-width: 11rem;
+  padding: 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--surface-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.tool-option {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.2rem 0.3rem;
+  border-radius: 0.3rem;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.tool-option:hover {
+  background: var(--surface);
+}
+
+.tools-hint {
+  margin: 0.4rem 0.3rem 0.1rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.setting-note {
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 0.7rem;
+}
+
+.settings-error {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--error);
+  border-radius: 0.4rem;
+  background: var(--error-bg);
+  color: var(--error);
+  font-size: 0.78rem;
+}
+
+.settings-error button {
+  margin-left: auto;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid currentColor;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: inherit;
+  font-size: 0.72rem;
+}

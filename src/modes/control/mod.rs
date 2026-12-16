@@ -660,6 +660,35 @@ impl<'a> Control<'a> {
                 Ok(()) => Ok(()),
                 Err(message) => self.respond_failure(command.id.clone(), "set_model", message),
             },
+            "get_tools" => success(
+                self.out,
+                command.id(),
+                "get_tools",
+                json!({ "tools": self.base.tools.names() }),
+            ),
+            "set_tools" => {
+                let names = match tool_names(&command.body) {
+                    Ok(names) => names,
+                    Err(message) => {
+                        return self.respond_failure(command.id.clone(), "set_tools", message);
+                    }
+                };
+                match select_tools(&names) {
+                    Ok(tools) => {
+                        // The request carries the declarations the next turn
+                        // sends, so the switch takes effect immediately.
+                        self.base.request.tools = tools.declarations();
+                        self.base.tools = tools;
+                        success(
+                            self.out,
+                            command.id(),
+                            "set_tools",
+                            json!({ "tools": self.base.tools.names() }),
+                        )
+                    }
+                    Err(message) => self.respond_failure(command.id.clone(), "set_tools", message),
+                }
+            }
             "cycle_model" => {
                 let data = self.cycle_model();
                 success(self.out, command.id(), "cycle_model", data)
@@ -1254,6 +1283,51 @@ fn streaming_command(
     }
 }
 
+/// The `toolNames` a `set_tools` command asked for.
+fn tool_names(body: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let value = body
+        .get("toolNames")
+        .or_else(|| body.get("tools"))
+        .ok_or_else(|| "`toolNames` is required".to_string())?;
+    let Value::Array(items) = value else {
+        return Err("`toolNames` must be an array of strings".to_string());
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "`toolNames` must be an array of strings".to_string())
+        })
+        .collect()
+}
+
+/// Resolve a tool selection, reporting the reason on failure.
+///
+/// Shared with the HTTP layer: both transports must refuse the same names and
+/// accept the same sets, or a tool switch would differ by client.
+pub fn select_tools(names: &[String]) -> Result<crate::tools::ToolSet, String> {
+    if names.is_empty() {
+        return Err("at least one tool must stay enabled".to_string());
+    }
+    for name in names {
+        if !crate::tools::BUILTIN_NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "unknown tool '{name}'; available: {}",
+                crate::tools::BUILTIN_NAMES.join(", ")
+            ));
+        }
+    }
+    crate::tools::ToolSet::from_selection(&crate::tools::Selection {
+        default_tools: Some(names.to_vec()),
+        cli_tools: None,
+        exclude_tools: None,
+        no_tools: false,
+        no_builtin_tools: false,
+    })
+    .map_err(|err| err.to_string())
+}
+
 /// Read a required boolean field.
 fn bool_field(body: &Map<String, Value>, field: &str) -> Result<bool, String> {
     match body.get(field) {
@@ -1285,6 +1359,31 @@ fn failure(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tool_selection_narrows_the_set() {
+        let set = select_tools(&["read".to_string(), "bash".to_string()]).unwrap();
+        let mut names = set.names();
+        names.sort();
+        assert_eq!(names, vec!["bash", "read"]);
+    }
+
+    #[test]
+    fn an_unknown_tool_is_refused_and_the_choices_are_named() {
+        let error = select_tools(&["read".to_string(), "teleport".to_string()])
+            .err()
+            .expect("an unknown tool is refused");
+        assert!(error.contains("teleport"), "{error}");
+        assert!(error.contains("read"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_tool_selection_is_refused() {
+        let error = select_tools(&[])
+            .err()
+            .expect("an empty selection is refused");
+        assert!(error.contains("at least one"), "{error}");
+    }
+
     use super::*;
     use std::sync::Mutex;
 

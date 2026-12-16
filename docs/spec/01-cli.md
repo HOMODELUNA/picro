@@ -165,6 +165,22 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 每个会话有独立的空闲 deadline：处理任何请求或收到租约都会续期；超过 `PICRO_WEB_IDLE_TIMEOUT_MS` 且没有 turn 在运行时，actor 退出并释放会话文件锁。会话文件仍保留，可再次打开。
 - 租约不会启动会话；对未打开的会话续租返回 `{"success":true,"running":false}`。
 
+#### 模型、思考级别与工具
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `GET` | `/api/models` | 模型列表、默认模型与思考级别、每个模型支持的思考级别 |
+| `GET` | `/api/models/default` | 默认模型与思考级别 |
+| `GET` | `/api/models/enabled` | `--models`/`enabledModels` 过滤后的模型，附 `scoped` 标记 |
+| `GET` | `/api/tools/settings` | 当前工具选择与可选工具名 |
+
+- `modelList` 每项含 `provider`、`providerName`、`id`、`name`、`reasoning`、`input`、`contextWindow`、`maxTokens`；`models` 是 `provider:id` 到显示名的映射。
+- `thinkingLevels` 按 `provider:id` 给出该模型能表达的级别；模型不接受某级别时不列出，避免界面提供会被静默钳制的选项。
+- 切换走会话命令：`set_model`（`provider` + `modelId`）、`set_thinking_level`（`level`）、`set_tools`（`toolNames`）。三者都作用于**下一轮**请求。
+- `set_thinking_level` 的响应用 `level` 报告实际生效的级别，`requested` 保留请求值；模型不能表达时 `level` 可能低于 `requested`。
+- `set_tools` 拒绝未知工具名与空选择，错误信息列出可用工具。
+- 这些接口的设置解析在服务器内缓存一次，不随每次请求重读配置。
+
 #### 会话目录与历史
 
 | 方法 | 路径 | 行为 |

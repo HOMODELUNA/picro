@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChatWindow } from "@/components/ChatWindow";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
+import { useSessionSettings } from "@/hooks/useSessionSettings";
 import { useSessionCatalog } from "@/hooks/useSessionCatalog";
 import { replaceSessionPath, sessionIdFromPath } from "@/lib/router";
 
@@ -99,6 +100,8 @@ function Shell({
   const fresh = useRef(false);
   const catalog = useSessionCatalog();
   const session = useAgentSession({ cwd, sessionId: active ?? null });
+  // Model, thinking, and tools are the session's own state, read from the server.
+  const settings = useSessionSettings(session.sessionId);
 
   // The address bar follows the open session, so a refresh reopens the same one.
   // `active` is the choice: a session id, or `null` for a fresh one. The hook's
@@ -143,7 +146,7 @@ function Shell({
         onOpen={open}
       />
       <div className="app">
-        <ChatWindow session={session} />
+        <ChatWindow session={session} settings={settings} />
         <footer className="app-foot">
           {version ? `picro ${version}` : "picro"}
           {cwd ? ` · ${cwd}` : ""}

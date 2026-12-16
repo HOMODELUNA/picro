@@ -16,7 +16,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::AppState;
 use super::catalog;
-use super::session;
+use super::session::{self, Replay};
 use super::session_detail;
 use crate::error::AppError;
 
@@ -292,6 +292,7 @@ pub async fn new_session(State(state): State<AppState>, body: Bytes) -> Response
             provider: state.provider.clone(),
             file: None,
             cwd: Some(cwd),
+            idle_timeout: state.idle_timeout,
         },
     )
     .await
@@ -418,6 +419,33 @@ pub async fn state(State(state): State<AppState>, AxumPath(id): AxumPath<String>
     }
 }
 
+/// `POST /api/agent/:id/lease`: renew the session's idle deadline.
+///
+/// A page renews the session it has selected, whether or not it holds the event
+/// stream, so a session a user is reading is never reaped. The reply says what is
+/// running, which lets a hidden page reopen the stream only when there is
+/// something to see. A lease never starts an actor: a session that is not open
+/// answers `success: false` with `running: false`, and the next prompt opens it.
+pub async fn lease(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    let Some(handle) = state.sessions.get(&id) else {
+        return json_response(
+            StatusCode::OK,
+            json!({ "success": true, "running": false, "awaitingInput": false, "subagentsActive": false }),
+        );
+    };
+    handle.touch();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "success": true,
+            "running": handle.is_running(),
+            // picro has no extension dialogs or subagents to wait for.
+            "awaitingInput": false,
+            "subagentsActive": false,
+        }),
+    )
+}
+
 /// `GET /api/agent/:id/events`: the session's event stream.
 ///
 /// The stream outlives the request that opened it only as long as the client
@@ -430,12 +458,14 @@ pub async fn events(State(state): State<AppState>, AxumPath(id): AxumPath<String
     let subscriber = handle.events();
     let session_id = handle.id.clone();
     let streaming = handle.is_running();
+    let replay = handle.replay();
 
     let stream = futures::stream::unfold(
         StreamState {
             subscriber,
             session_id,
             streaming,
+            replay,
             started: false,
             heartbeat: tokio::time::interval(super::sse::heartbeat_interval()),
             events: Vec::new(),
@@ -467,6 +497,8 @@ struct StreamState {
     session_id: String,
     /// Whether a turn was running when the stream opened.
     streaming: bool,
+    /// What to replay right after `connected`.
+    replay: Replay,
     /// Whether the opening comment and `connected` went out.
     started: bool,
     heartbeat: tokio::time::Interval,
@@ -483,6 +515,19 @@ impl StreamState {
             let connected = super::sse::connected(&self.session_id, self.streaming);
             self.events
                 .push(super::sse::opening_comment() + &super::sse::frame(&connected));
+
+            // A stream opening mid-turn has missed what it cannot rebuild: the
+            // cards of calls still running and the reply being streamed. They go
+            // out before the live events, so the page's transcript stays in step.
+            for tool in &self.replay.tools {
+                self.events.push(super::sse::frame(tool));
+            }
+            if let Some(message) = &self.replay.streaming {
+                self.events.push(super::sse::frame(&json!({
+                    "type": "message_start",
+                    "message": message,
+                })));
+            }
         }
         if !self.events.is_empty() {
             return Some(self.events.drain(..).collect());

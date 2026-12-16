@@ -55,6 +55,12 @@ pub struct AppState {
     pub(crate) cwd: PathBuf,
     /// The resolved agent directory, where sessions are discovered.
     pub(crate) agent_dir: PathBuf,
+    /// How long an idle session actor keeps its file open.
+    ///
+    /// Held in the state rather than read from the environment at each use, so a
+    /// server's behaviour is fixed at startup and a test can run two servers with
+    /// different timeouts in one process.
+    pub(crate) idle_timeout: std::time::Duration,
 }
 
 /// Build the router with the default loopback host policy.
@@ -74,8 +80,10 @@ pub fn app_with(
     bind_host: impl Into<String>,
     cli: &Cli,
     provider: Arc<dyn crate::provider::Provider>,
+    idle_timeout: std::time::Duration,
 ) -> Router {
     let mut state = state_for(assets, bind_host, provider);
+    state.idle_timeout = idle_timeout;
     state.cli = Arc::new(cli.clone());
     // The catalog scans the agent directory the command line selects, not the
     // process default: a test or a `--agent-dir` run must never read the user's
@@ -100,6 +108,7 @@ fn state_for(
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         agent_dir: crate::config::paths::resolve_agent_dir(None)
             .unwrap_or_else(|_| PathBuf::from(".pi")),
+        idle_timeout: session::IDLE_TIMEOUT,
     }
 }
 
@@ -141,6 +150,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agent/new", post(api::new_session))
         .route("/api/agent/{id}", get(api::state).post(api::command))
         .route("/api/agent/{id}/events", get(api::events))
+        .route("/api/agent/{id}/lease", post(api::lease))
         .route("/api/sessions", get(api::sessions))
         .route("/api/sessions/{id}", get(api::session_detail))
         .route("/api/sessions/{id}/context", get(api::session_context))
@@ -202,6 +212,7 @@ async fn serve(
         cli: Arc::new(cli.clone()),
         cwd,
         agent_dir: crate::config::paths::resolve_agent_dir(cli.agent_dir.as_deref())?,
+        idle_timeout: session::idle_timeout(),
     };
     let sessions = state.sessions.clone();
 

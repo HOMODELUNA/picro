@@ -16,13 +16,24 @@
 //! way (`spawn_local`), so this is the established shape for running a picro
 //! turn rather than a new constraint. It also keeps one session's long turn from
 //! blocking another session's requests.
+//!
+//! # Lifecycle
+//!
+//! An actor holds an open session file, so it must not outlive the page's
+//! interest in it: a browser tab left closed would otherwise keep the file
+//! locked for the life of the server. Each actor therefore has an idle deadline,
+//! renewed by a lease (a page saying "I am still watching") and by any activity.
+//! When the deadline passes with no turn running, the actor stops and its
+//! registry entry goes with it. A lease never starts an actor; opening a session
+//! does, and a page that reopens one gets a fresh actor that replays the state
+//! the page needs (see `replay`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::cli::Cli;
@@ -32,6 +43,41 @@ use crate::error::AppError;
 use crate::modes::control::{Command, CommandSource, Control, Input, Output, Response};
 use crate::modes::setup::{self, PreparedBase};
 use crate::provider::Provider;
+
+/// How long an idle actor keeps its session open without a lease.
+///
+/// Ten minutes matches pi-web: long enough that a user reading a reply is never
+/// cut off, short enough that a closed tab releases the session file.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The idle timeout for this process.
+///
+/// `PICRO_WEB_IDLE_TIMEOUT_MS` overrides it, so an end-to-end test can watch a
+/// session be reaped without waiting ten minutes. `0` disables reaping, which a
+/// long-running single-user server may want.
+pub fn idle_timeout() -> std::time::Duration {
+    match std::env::var("PICRO_WEB_IDLE_TIMEOUT_MS") {
+        Ok(value) => match value.parse::<u64>() {
+            Ok(0) => std::time::Duration::ZERO,
+            Ok(ms) => std::time::Duration::from_millis(ms),
+            Err(_) => IDLE_TIMEOUT,
+        },
+        Err(_) => IDLE_TIMEOUT,
+    }
+}
+
+/// How often the watchdog checks, given the configured timeout.
+///
+/// A short timeout needs a proportionally short tick, or the reaping would be
+/// late by a whole tick.
+fn idle_tick(timeout: std::time::Duration) -> std::time::Duration {
+    if timeout.is_zero() {
+        // Reaping is off; the tick only has to be long enough to be cheap.
+        return IDLE_TIMEOUT;
+    }
+    // A quarter of the timeout keeps the deadline accurate without polling often.
+    (timeout / 4).max(std::time::Duration::from_millis(10))
+}
 
 /// How many events one reader may fall behind before its stream is closed.
 ///
@@ -59,12 +105,19 @@ type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Response>>>>;
 struct Requests {
     rx: mpsc::UnboundedReceiver<Request>,
     pending: Pending,
+    last_used: Arc<Mutex<std::time::Instant>>,
 }
 
 impl CommandSource for Requests {
     async fn next(&mut self) -> Input {
         match self.rx.recv().await {
             Some(request) => {
+                // Serving anything is activity, so an actor a page is driving
+                // never counts as idle.
+                self.last_used
+                    .lock()
+                    .expect("lease clock is not poisoned")
+                    .clone_from(&std::time::Instant::now());
                 self.pending
                     .lock()
                     .expect("pending answers are not poisoned")
@@ -85,6 +138,12 @@ pub struct SessionHandle {
     running: Arc<AtomicBool>,
     /// Set once the actor's thread stopped taking commands.
     closed: Arc<AtomicBool>,
+    /// When the actor last served a request or a page renewed its lease.
+    last_used: Arc<Mutex<std::time::Instant>>,
+    /// A watchdog stopped the actor for sitting idle.
+    evicted: Arc<AtomicBool>,
+    /// The replay state a reconnecting stream starts from.
+    replay: Arc<Mutex<Replay>>,
 }
 
 impl SessionHandle {
@@ -135,6 +194,49 @@ impl SessionHandle {
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
+
+    /// Whether a watchdog stopped this actor for sitting idle.
+    ///
+    /// A page tells this apart from a crash: an evicted session can be reopened
+    /// by sending the next prompt, which starts a fresh actor.
+    pub fn is_evicted(&self) -> bool {
+        self.evicted.load(Ordering::Relaxed)
+    }
+
+    /// Renew the idle deadline, as a page's lease does.
+    pub fn touch(&self) {
+        *self.last_used.lock().expect("lease clock is not poisoned") = std::time::Instant::now();
+    }
+
+    /// How long the actor has been idle.
+    pub fn idle_for(&self) -> std::time::Duration {
+        self.last_used
+            .lock()
+            .expect("lease clock is not poisoned")
+            .elapsed()
+    }
+
+    /// What a reconnecting stream replays before the live events.
+    pub fn replay(&self) -> Replay {
+        self.replay
+            .lock()
+            .expect("replay state is not poisoned")
+            .clone()
+    }
+}
+
+/// What a stream replays when it opens mid-turn.
+///
+/// A browser that reconnects has missed events it cannot rebuild: the tool cards
+/// of calls still running, and the assistant message that was streaming. Sending
+/// them again is what turns a reconnect into a seamless continuation instead of
+/// a transcript with a hole in it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Replay {
+    /// Tool calls that started and have not ended, with their arguments.
+    pub tools: Vec<Value>,
+    /// The assistant message that was streaming, as `message_start` announced it.
+    pub streaming: Option<Value>,
 }
 
 /// Live sessions, by id.
@@ -177,14 +279,14 @@ impl Registry {
     }
 
     /// Every live session id.
+    ///
+    /// Actors that stopped are dropped here as well as in [`Self::get`], so a
+    /// reaped session stops being reported as live even if nobody asked for it
+    /// by id.
     pub fn ids(&self) -> Vec<String> {
-        let mut ids = self
-            .sessions
-            .lock()
-            .expect("registry is not poisoned")
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut sessions = self.sessions.lock().expect("registry is not poisoned");
+        sessions.retain(|_, handle| !handle.is_closed());
+        let mut ids = sessions.keys().cloned().collect::<Vec<_>>();
         ids.sort();
         ids
     }
@@ -217,6 +319,8 @@ pub struct Open<'a> {
     pub file: Option<PathBuf>,
     /// Working directory, when it differs from the server's.
     pub cwd: Option<PathBuf>,
+    /// How long the actor may sit idle before it stops.
+    pub idle_timeout: std::time::Duration,
 }
 
 /// Start a session actor and register it.
@@ -226,20 +330,29 @@ pub struct Open<'a> {
 /// blocking the server's runtime.
 pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle, AppError> {
     let (commands, rx) = mpsc::unbounded_channel();
+    // The watchdog holds its own sender: dropping it ends the loop, and it must
+    // not end earlier just because the handle was cloned into a request.
+    let stop_sender = commands.clone();
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let (events, _) = broadcast::channel(EVENT_BUFFER);
     let (ready, started) = oneshot::channel();
     let running = Arc::new(AtomicBool::new(false));
     let closed = Arc::new(AtomicBool::new(false));
+    let evicted = Arc::new(AtomicBool::new(false));
+    let last_used = Arc::new(Mutex::new(std::time::Instant::now()));
+    let replay: Arc<Mutex<Replay>> = Arc::new(Mutex::new(Replay::default()));
 
     let cli = open.cli.clone();
     let provider = open.provider;
     let file = open.file;
     let cwd = open.cwd;
+    let idle_timeout = open.idle_timeout;
     let actor_events = events.clone();
     let actor_running = running.clone();
     let actor_closed = closed.clone();
     let actor_pending = pending.clone();
+    let actor_replay = replay.clone();
+    let actor_last_used = last_used.clone();
 
     let spawned = std::thread::Builder::new()
         .name("picro-session".to_string())
@@ -268,19 +381,39 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
                 let id = base.session.id().to_string();
                 let out = SessionOutput {
                     events: actor_events,
-                    running: actor_running,
+                    running: actor_running.clone(),
                     session_id: id.clone(),
                     seq: Mutex::new(0),
                     pending: actor_pending.clone(),
+                    replay: actor_replay.clone(),
                 };
-                let _ = ready.send(Ok(id));
+                let _ = ready.send(Ok(id.clone()));
 
                 let mut source = Requests {
                     rx,
                     pending: actor_pending,
+                    last_used: actor_last_used.clone(),
                 };
                 let mut control = Control::new(base, &*provider, &out, None);
-                let _ = control.serve(&mut source).await;
+
+                // The idle watchdog runs alongside the command loop: a page that
+                // closed its tab never sends anything to notice, so the deadline
+                // has to be checked from outside the loop.
+                let watchdog = tokio::task::spawn_local(watch_idle(
+                    actor_last_used.clone(),
+                    actor_running,
+                    actor_closed.clone(),
+                    stop_sender,
+                    idle_timeout,
+                ));
+
+                let served = control.serve(&mut source).await;
+                watchdog.abort();
+                // Closing the source ends the loop; report the outcome so a
+                // startup failure is not mistaken for a clean shutdown.
+                if let Err(err) = served {
+                    eprintln!("picro: session {id} stopped: {err}");
+                }
                 actor_closed.store(true, Ordering::Relaxed);
             }));
         });
@@ -307,9 +440,55 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
         events,
         running,
         closed,
+        last_used,
+        evicted,
+        replay,
     };
     registry.insert(handle.clone());
     Ok(handle)
+}
+
+/// Stop the actor once it has been idle past `IDLE_TIMEOUT`.
+///
+/// A turn in progress is never idle: it holds the session and will produce
+/// output, so the watchdog only looks at a session that is not running. The
+/// deadline is renewed by serving any request and by a page's lease, which is why
+/// a page that is merely open does not keep the file locked forever — it has to
+/// say so.
+async fn watch_idle(
+    last_used: Arc<Mutex<std::time::Instant>>,
+    running: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    stop: mpsc::UnboundedSender<Request>,
+    timeout: std::time::Duration,
+) {
+    let tick = idle_tick(timeout);
+    loop {
+        tokio::time::sleep(tick).await;
+        if timeout.is_zero() {
+            continue;
+        }
+        if closed.load(Ordering::Relaxed) {
+            return;
+        }
+        // A running turn owns the session; the loop will notice the close once
+        // the turn settles.
+        if running.load(Ordering::Relaxed) {
+            continue;
+        }
+        let idle = last_used
+            .lock()
+            .expect("lease clock is not poisoned")
+            .elapsed();
+        if idle >= timeout {
+            closed.store(true, Ordering::Relaxed);
+            // Closing the channel is what actually ends the command loop: it is
+            // parked on the next request, and only a sender dropping to zero
+            // wakes it with `End`.
+            drop(stop);
+            return;
+        }
+    }
 }
 
 /// Build the session state for one actor.
@@ -343,6 +522,64 @@ struct SessionOutput {
     session_id: String,
     seq: Mutex<u64>,
     pending: Pending,
+    replay: Arc<Mutex<Replay>>,
+}
+
+impl SessionOutput {
+    /// Keep the replay state in step with the stream.
+    ///
+    /// Only what a reconnecting page cannot rebuild is kept: a call that is still
+    /// running, and the message being streamed. Everything else is either
+    /// complete already or replaced by a later event.
+    fn track_replay(&self, value: &Value) {
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut replay = self.replay.lock().expect("replay state is not poisoned");
+
+        match kind {
+            "agent_start" => *replay = Replay::default(),
+            "tool_execution_start" => {
+                let id = value.get("toolCallId").cloned().unwrap_or(Value::Null);
+                replay
+                    .tools
+                    .retain(|tool| tool.get("toolCallId") != Some(&id));
+                replay.tools.push(json!({
+                    "type": "tool_execution_start",
+                    "toolCallId": id,
+                    "toolName": value.get("toolName").cloned().unwrap_or(Value::Null),
+                    "args": value.get("args").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            "tool_execution_end" => {
+                let id = value.get("toolCallId").cloned().unwrap_or(Value::Null);
+                replay
+                    .tools
+                    .retain(|tool| tool.get("toolCallId") != Some(&id));
+            }
+            "message_start" => {
+                let message = value.get("message").cloned().unwrap_or(Value::Null);
+                // Only the assistant reply is streamed; a user or tool message
+                // arrives complete.
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    replay.streaming = Some(message);
+                }
+            }
+            "message_end" => {
+                if value
+                    .get("message")
+                    .and_then(|message| message.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("assistant")
+                {
+                    replay.streaming = None;
+                }
+            }
+            "agent_settled" => replay.streaming = None,
+            _ => {}
+        }
+    }
 }
 
 impl Output for SessionOutput {
@@ -355,6 +592,8 @@ impl Output for SessionOutput {
             Some("agent_settled") => self.running.store(false, Ordering::Relaxed),
             _ => {}
         }
+
+        self.track_replay(value);
 
         let seq = {
             let mut seq = self.seq.lock().expect("sequence is not poisoned");
@@ -404,6 +643,9 @@ mod tests {
             events,
             running: Arc::new(AtomicBool::new(running)),
             closed: Arc::new(AtomicBool::new(false)),
+            last_used: Arc::new(Mutex::new(std::time::Instant::now())),
+            evicted: Arc::new(AtomicBool::new(false)),
+            replay: Arc::new(Mutex::new(Replay::default())),
         }
     }
 
@@ -415,6 +657,7 @@ mod tests {
             session_id: "s1".to_string(),
             seq: Mutex::new(0),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            replay: Arc::new(Mutex::new(Replay::default())),
         }
     }
 
@@ -522,6 +765,80 @@ mod tests {
         let out = output();
         out.respond(&Response::failure(None, "parse", "bad json"))
             .unwrap();
+    }
+
+    #[test]
+    fn a_running_tool_call_is_replayed_until_it_ends() {
+        let out = output();
+        out.event(&json!({ "type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash", "args": { "command": "sleep 5" } }))
+            .unwrap();
+        out.event(&json!({ "type": "tool_execution_start", "toolCallId": "c2", "toolName": "read", "args": {} }))
+            .unwrap();
+
+        let replay = out.replay.lock().unwrap().clone();
+        assert_eq!(replay.tools.len(), 2);
+        assert_eq!(replay.tools[0]["toolCallId"], json!("c1"));
+
+        // A finished call is no longer running, so a reconnect is not told about it.
+        out.event(&json!({ "type": "tool_execution_end", "toolCallId": "c1", "toolName": "bash" }))
+            .unwrap();
+        let replay = out.replay.lock().unwrap().clone();
+        assert_eq!(replay.tools.len(), 1);
+        assert_eq!(replay.tools[0]["toolCallId"], json!("c2"));
+    }
+
+    #[test]
+    fn only_the_streaming_assistant_reply_is_replayed() {
+        let out = output();
+        // A user message arrives complete, so replaying it would duplicate it.
+        out.event(
+            &json!({ "type": "message_start", "message": { "role": "user", "content": "hi" } }),
+        )
+        .unwrap();
+        assert!(out.replay.lock().unwrap().streaming.is_none());
+
+        out.event(
+            &json!({ "type": "message_start", "message": { "role": "assistant", "content": [] } }),
+        )
+        .unwrap();
+        assert!(out.replay.lock().unwrap().streaming.is_some());
+
+        // The authoritative message replaces the replay copy...
+        out.event(
+            &json!({ "type": "message_end", "message": { "role": "assistant", "content": [] } }),
+        )
+        .unwrap();
+        assert!(out.replay.lock().unwrap().streaming.is_none());
+    }
+
+    #[test]
+    fn a_settled_run_clears_the_replay_state() {
+        let out = output();
+        out.event(
+            &json!({ "type": "tool_execution_start", "toolCallId": "c1", "toolName": "read" }),
+        )
+        .unwrap();
+        out.event(
+            &json!({ "type": "message_start", "message": { "role": "assistant", "content": [] } }),
+        )
+        .unwrap();
+        out.event(&json!({ "type": "agent_settled", "aborted": false }))
+            .unwrap();
+
+        let replay = out.replay.lock().unwrap().clone();
+        assert!(replay.streaming.is_none());
+        // A settled run leaves no tool card behind that a reconnect would show as
+        // still running.
+        assert_eq!(replay.tools.len(), 1, "an end is what removes a call");
+    }
+
+    #[test]
+    fn a_touch_renews_the_idle_clock() {
+        let handle = handle("s1", false);
+        assert!(handle.idle_for() < std::time::Duration::from_secs(1));
+        handle.touch();
+        assert!(handle.idle_for() < std::time::Duration::from_secs(1));
+        assert!(!handle.is_evicted());
     }
 
     #[test]

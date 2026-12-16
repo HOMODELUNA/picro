@@ -97,6 +97,9 @@ function install() {
       if (url === "/healthz") {
         return response({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
       }
+      if (url.startsWith("/api/project-trust")) {
+        return response({ requiresTrust: false, trusted: true, decision: null, inherited: false });
+      }
       if (url === "/api/models") {
         return response(MODELS);
       }

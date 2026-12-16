@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChatWindow } from "@/components/ChatWindow";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
+import { useProject } from "@/hooks/useProject";
 import { useSessionSettings } from "@/hooks/useSessionSettings";
 import { useSessionCatalog } from "@/hooks/useSessionCatalog";
 import { replaceSessionPath, sessionIdFromPath } from "@/lib/router";
@@ -99,7 +100,9 @@ function Shell({
   const [active, setActive] = useState<string | null | undefined>(initialSession);
   const fresh = useRef(false);
   const catalog = useSessionCatalog();
-  const session = useAgentSession({ cwd, sessionId: active ?? null });
+  // The folder a new session starts in; the trust decision belongs to it.
+  const project = useProject(cwd);
+  const session = useAgentSession({ cwd: project.cwd, sessionId: active ?? null });
   // Model, thinking, and tools are the session's own state, read from the server.
   const settings = useSessionSettings(session.sessionId);
 
@@ -146,7 +149,7 @@ function Shell({
         onOpen={open}
       />
       <div className="app">
-        <ChatWindow session={session} settings={settings} />
+        <ChatWindow session={session} settings={settings} project={project} />
         <footer className="app-foot">
           {version ? `picro ${version}` : "picro"}
           {cwd ? ` · ${cwd}` : ""}

@@ -235,3 +235,18 @@ export type ToolSettings = {
   tools: string[];
   available: string[];
 };
+
+/** A folder a session could start in. */
+export type DirectoryCheck = {
+  cwd: string;
+  requested: string;
+};
+
+/** What a folder needs before a session loads its resources. */
+export type TrustStatus = {
+  requiresTrust: boolean;
+  trusted: boolean;
+  decision: boolean | null;
+  decisionPath?: string;
+  inherited: boolean;
+};

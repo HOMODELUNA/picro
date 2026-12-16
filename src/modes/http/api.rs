@@ -17,6 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 use super::AppState;
 use super::catalog;
 use super::models;
+use super::project;
 use super::session::{self, Replay};
 use super::session_detail;
 use crate::config::Diagnostics;
@@ -96,6 +97,138 @@ async fn settings(
             None,
         )),
     }
+}
+
+/// `POST /api/cwd/validate`: check a candidate working directory.
+///
+/// The page uses this before creating a session, so a folder that does not exist
+/// is refused with a reason instead of failing when the session starts.
+pub async fn validate_cwd(State(state): State<AppState>, body: Bytes) -> Response {
+    let body = match parse_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let requested = body.get("cwd").and_then(Value::as_str).unwrap_or_default();
+    let base = state.cwd.clone();
+
+    match project::check(requested, &base) {
+        Ok(found) => json_response(
+            StatusCode::OK,
+            json!({
+                "cwd": found.resolved.display().to_string(),
+                "requested": found.requested,
+            }),
+        ),
+        Err(rejected) => error_with_code(
+            StatusCode::BAD_REQUEST,
+            rejected.message(requested),
+            rejected.code(),
+        ),
+    }
+}
+
+/// Query for the project routes: the folder to look at.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ProjectQuery {
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// `GET /api/project-trust?cwd=`: what a folder needs and what was decided.
+pub async fn project_trust(
+    State(state): State<AppState>,
+    Query(query): Query<ProjectQuery>,
+) -> Response {
+    let requested = query.cwd.unwrap_or_default();
+    let Ok(found) = project::check(&requested, &state.cwd) else {
+        return error_with_code(
+            StatusCode::BAD_REQUEST,
+            project::Rejected::Missing.message(&requested),
+            "cwd_missing",
+        );
+    };
+
+    let state_clone = state.clone();
+    let cwd = found.resolved.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        let default =
+            crate::config::settings::load(&state_clone.agent_dir, &mut Diagnostics::new())
+                .map(|settings| settings.default_project_trust)
+                .unwrap_or_default();
+        project::status(&state_clone.agent_dir, &cwd, default)
+    })
+    .await;
+
+    match status {
+        Ok(status) => json_response(StatusCode::OK, status.to_json()),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot read the trust store: {err}")),
+            None,
+        ),
+    }
+}
+
+/// `POST /api/project-trust`: record a trust decision.
+///
+/// The body names the folder and `trusted`; nothing is trusted without this
+/// request, so opening the page can never trust a project.
+pub async fn set_project_trust(State(state): State<AppState>, body: Bytes) -> Response {
+    let body = match parse_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let requested = body.get("cwd").and_then(Value::as_str).unwrap_or_default();
+    let trusted = match body.get("trusted") {
+        Some(Value::Bool(trusted)) => *trusted,
+        Some(_) => {
+            return error(StatusCode::BAD_REQUEST, "`trusted` must be a boolean");
+        }
+        None => {
+            return error(StatusCode::BAD_REQUEST, "`trusted` is required");
+        }
+    };
+
+    let Ok(found) = project::check(requested, &state.cwd) else {
+        return error_with_code(
+            StatusCode::BAD_REQUEST,
+            project::Rejected::Missing.message(requested),
+            "cwd_missing",
+        );
+    };
+
+    let agent_dir = state.agent_dir.clone();
+    let resolved = found.resolved.clone();
+    let status =
+        tokio::task::spawn_blocking(move || project::set_trusted(&agent_dir, &resolved, trusted))
+            .await;
+
+    match status {
+        Ok(Ok(status)) => json_response(StatusCode::OK, status.to_json()),
+        Ok(Err(message)) => error_with_code(StatusCode::CONFLICT, message, "trust_not_required"),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot record the trust decision: {err}")),
+            None,
+        ),
+    }
+}
+
+/// `GET /api/home`: the home directory, for the folder picker.
+pub async fn home_directory() -> Response {
+    match project::home() {
+        Some(home) => json_response(
+            StatusCode::OK,
+            json!({ "home": home.display().to_string() }),
+        ),
+        None => error(StatusCode::NOT_FOUND, "this system has no home directory"),
+    }
+}
+
+/// `GET /api/default-cwd`: where a new session starts without a choice.
+pub async fn default_cwd(State(state): State<AppState>) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({ "cwd": state.cwd.display().to_string() }),
+    )
 }
 
 /// `GET /api/models`: the models a session may switch between.
@@ -719,7 +852,9 @@ fn command_of(body: &Map<String, Value>) -> Result<Option<Command>, Response> {
     // `set_model` takes `provider`/`modelId`, `set_tools` takes `toolNames` —
     // so the removal is keyed on the command, not on the field.
     let metadata: &[&str] = match name.as_str() {
-        "prompt" | "encode_session" => &["cwd", "provider", "modelId", "thinkingLevel", "toolNames"],
+        "prompt" | "encode_session" => {
+            &["cwd", "provider", "modelId", "thinkingLevel", "toolNames"]
+        }
         _ => &["cwd"],
     };
 

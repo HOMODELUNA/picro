@@ -16,6 +16,8 @@
 - 前端测试：`pnpm --dir web test`（Vitest + jsdom）覆盖事件 reducer 与页面关键流程。
 - 会话目录与历史浏览（ticket 05）：`GET /api/sessions`（含 `?summary=1` 短形状）、`GET /api/sessions/:id`、`GET /api/sessions/:id/context?before=&limit=` 向上分页；跨项目扫描 `<agent-dir>/sessions` 与 `--session-dir`，合并运行中状态，读不出的文件列入 `broken` 而不是静默丢弃。
 - Web UI 侧边栏按项目分组显示全部 pi/picro 会话，运行中会话带标记，点击打开历史会话并继续对话，可向上加载更早消息。
+- 事件流恢复与会话租约（ticket 06）：`POST /api/agent/:id/lease` 续租；SSE 重连后重放仍在运行的工具调用与流式回复；空闲超时后回收会话 actor 并释放文件锁；页面在运行期间定期校准状态，`agent_end` 后重读会话历史。
+- `PICRO_WEB_IDLE_TIMEOUT_MS` 覆盖空闲回收超时（默认 10 分钟，`0` 关闭）。
 
 ### Changed
 

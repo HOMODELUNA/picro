@@ -129,6 +129,23 @@ export async function readState(
   );
 }
 
+/**
+ * Renew a session's lease.
+ *
+ * A page that is watching a session says so periodically; without it the server
+ * reaps the session after its idle timeout, which would close the file a running
+ * tab is still reading. The reply says whether anything is running, so a hidden
+ * tab knows whether it needs the event stream.
+ */
+export async function renewLease(
+  sessionId: string,
+): Promise<{ running: boolean; awaitingInput: boolean }> {
+  return request<{ running: boolean; awaitingInput: boolean }>(
+    `/api/agent/${encodeURIComponent(sessionId)}/lease`,
+    { method: "POST" },
+  );
+}
+
 /** Ids of sessions with a turn in progress. */
 export async function readRunning(): Promise<string[]> {
   const body = await request<{ runningSessionIds?: string[] }>("/api/agent/running");

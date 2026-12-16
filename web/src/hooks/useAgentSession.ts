@@ -14,6 +14,7 @@ import {
   readContext,
   readSession,
   readState,
+  renewLease,
   sendCommand,
   streamEvents,
   type NewSession,
@@ -23,6 +24,11 @@ import { emptyTranscript, reduce, type Transcript } from "@/lib/transcript";
 
 /** A problem the page shows above the transcript. */
 export type Notice = { kind: "error" | "info"; message: string };
+
+/** How often the page renews its lease while open. */
+const LEASE_MS = 60_000;
+/** How often a running session's state is re-read to repair missed events. */
+const RECONCILE_MS = 4_000;
 
 export type SessionController = {
   sessionId: string | null;
@@ -101,6 +107,42 @@ export function useAgentSession(options: SessionOptions): SessionController {
 
   const dismissNotice = useCallback(() => setNotice(null), []);
 
+  /**
+   * Replace the transcript with the session file's newest window.
+   *
+   * Only the settled tail is re-read: the user may have paged older messages in,
+   * and refetching from the start would throw that away. The window taken is the
+   * one the stream just finished, so a run always ends with the stored text.
+   */
+  const reloadTranscript = useCallback(async (id: string) => {
+    if (sessionIdRef.current !== id) {
+      return;
+    }
+    try {
+      const detail = await readSession(id);
+      if (sessionIdRef.current !== id) {
+        return;
+      }
+      setTranscript((previous) => ({
+        ...previous,
+        streaming: null,
+        // Keep whatever the user paged in: only the tail is authoritative from
+        // the server, and a shorter file window must not erase older history.
+        messages:
+          detail.context.messages.length >= previous.messages.length
+            ? detail.context.messages
+            : previous.messages,
+      }));
+      if (detail.context.hasMore) {
+        hasOlder.current = true;
+        setOlderState({ hasOlder: true });
+      }
+    } catch {
+      // The stream's own events already rendered the run; a failed re-read is
+      // not worth replacing them with an error banner.
+    }
+  }, []);
+
   /** Open a session when the page has none yet. */
   const ensureSession = useCallback(async (): Promise<string> => {
     const current = sessionIdRef.current;
@@ -152,6 +194,15 @@ export function useAgentSession(options: SessionOptions): SessionController {
         if (event.type === "agent_start") {
           setRunning(true);
           setWaiting(true);
+        }
+        if (event.type === "agent_end") {
+          // The stream's messages are complete, but a slow or dropped stream can
+          // leave the last one short. Re-reading the session file is what makes
+          // the transcript agree with what the server stored.
+          const id = sessionIdRef.current;
+          if (id) {
+            void reloadTranscript(id);
+          }
         }
         if (event.type === "agent_settled") {
           setRunning(false);
@@ -235,6 +286,74 @@ export function useAgentSession(options: SessionOptions): SessionController {
       setLoadingOlder(false);
     }
   }, [loadingOlder]);
+
+  // Renew the lease while the session is open, so the server does not reap it
+  // out from under a page the user is still looking at. A hidden tab keeps
+  // renewing: its session stays open, and the stream is what it lets go of.
+  useEffect(() => {
+    if (!sessionId) {
+      return;
+    }
+    let cancelled = false;
+    const renew = () => {
+      if (cancelled) {
+        return;
+      }
+      renewLease(sessionId)
+        .then((answer) => {
+          if (!cancelled && answer.running) {
+            setRunning(true);
+          }
+        })
+        .catch(() => {
+          // A failed renewal is not worth a banner: the next one may work, and
+          // the watch below reports a server that is really gone.
+        });
+    };
+    renew();
+    const timer = window.setInterval(renew, LEASE_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionId]);
+
+  // Reconcile a running session against the server, so an event the stream
+  // dropped cannot leave the page stuck on "running" or on a stale reply.
+  useEffect(() => {
+    if (!sessionId || !running) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled) {
+        return;
+      }
+      readState(sessionId)
+        .then((answer) => {
+          if (cancelled) {
+            return;
+          }
+          if (!answer.running) {
+            // The run finished while this page was not listening: the stream is
+            // about to settle it, or already did.
+            setWaiting(false);
+            setRunning(false);
+            return;
+          }
+          if (answer.state) {
+            setState(answer.state);
+          }
+        })
+        .catch(() => {
+          // Same reasoning as the lease: a transient failure is not an error.
+        });
+    }, RECONCILE_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, running]);
 
   // Learn the session's model and thinking level, which the header shows.
   useEffect(() => {

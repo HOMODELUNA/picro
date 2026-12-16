@@ -141,6 +141,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - `/assets/*` 使用长期缓存；`index.html` 不缓存；`sw.js` 与 `manifest.webmanifest` 每次重验证。
 - 默认只监听回环地址，并校验回环绑定下的 `Host`。
 - `PICRO_WEB_HEARTBEAT_MS` 覆盖 SSE 心跳间隔（默认 30000），供端到端测试观察心跳。
+- `PICRO_WEB_IDLE_TIMEOUT_MS` 覆盖会话空闲回收超时（默认 600000，即 10 分钟；`0` 关闭回收）。
 
 #### 聊天 API
 
@@ -151,6 +152,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 | `GET` | `/api/agent/:id` | 会话状态；会话不在运行时返回 `{"running":false}` |
 | `GET` | `/api/agent/:id/events` | `text/event-stream` 事件流 |
 | `GET` | `/api/agent/running` | 正在运行的会话 id 列表 |
+| `POST` | `/api/agent/:id/lease` | 续租会话；返回是否正在运行 |
 
 - 成功响应为 `{"success":true,"data":…}`；失败为 `{"error":…}`，必要时附带 `code`。
 - 命令被拒绝时返回 `400` 并保留可读原因；`prompt` 类错误带 `"code":"prompt_rejected"`。
@@ -159,6 +161,9 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 事件流以注释行开头，随后是 `connected`，空闲时每 30 秒一个 `heartbeat`。
 - 客户端断开 SSE 不取消正在运行的 turn；落后的客户端收到 `session_ended` 后重连。
 - 事件带 `seq` 与 `sessionId`；pi-web 不消费的 `turn_start`、`turn_end`、`entry_appended`、`bash_execution_update` 不下发。
+- 事件流重连后先发 `connected`，再重放仍在运行的工具调用与正在流式输出的助手消息，随后转发实时事件。
+- 每个会话有独立的空闲 deadline：处理任何请求或收到租约都会续期；超过 `PICRO_WEB_IDLE_TIMEOUT_MS` 且没有 turn 在运行时，actor 退出并释放会话文件锁。会话文件仍保留，可再次打开。
+- 租约不会启动会话；对未打开的会话续租返回 `{"success":true,"running":false}`。
 
 #### 会话目录与历史
 

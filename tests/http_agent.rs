@@ -48,6 +48,20 @@ impl GatedProvider {
         self.senders.lock().unwrap()[index].clone()
     }
 
+    /// The command channel of request `index`, waiting for it to appear.
+    ///
+    /// `stream()` pushes the request and its sender separately, so a caller that
+    /// only waited for the request could still find no sender.
+    async fn open_channel(&self, index: usize) -> tokio::sync::mpsc::UnboundedSender<StreamEvent> {
+        for _ in 0..4000 {
+            if let Some(sender) = self.senders.lock().unwrap().get(index).cloned() {
+                return sender;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("request {index} never opened a stream");
+    }
+
     async fn wait_for_request(&self, index: usize) {
         for _ in 0..4000 {
             if self.requests.lock().unwrap().len() > index {
@@ -103,6 +117,15 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_with(std::time::Duration::ZERO).await
+    }
+
+    /// Start a server whose sessions are reaped after `idle`.
+    ///
+    /// The timeout is passed in rather than read from the environment: every test
+    /// in this binary shares one process, so a variable set by one test would
+    /// change what another one observes.
+    async fn start_with(idle: std::time::Duration) -> Self {
         let agent = tempfile::tempdir().expect("agent dir");
         std::fs::write(agent.path().join("models.json"), MODELS).expect("models.json");
         let cwd = tempfile::tempdir().expect("cwd");
@@ -120,7 +143,7 @@ impl Server {
         let cli = Cli::try_parse_normalized_from(args).expect("arguments should parse");
 
         let provider = GatedProvider::new();
-        let router = app_with(None, "127.0.0.1", &cli, provider.clone());
+        let router = app_with(None, "127.0.0.1", &cli, provider.clone(), idle);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -371,7 +394,7 @@ async fn a_prompt_streams_the_full_event_sequence_to_an_open_stream() {
 
     server.provider.wait_for_request(0).await;
     for event in text_events("hi there") {
-        server.provider.channel(0).send(event).unwrap();
+        server.provider.open_channel(0).await.send(event).unwrap();
     }
 
     let (end, seen) = events.assistant_message_end().await;
@@ -415,7 +438,7 @@ async fn every_client_of_one_session_receives_the_events() {
 
     server.provider.wait_for_request(0).await;
     for event in text_events("shared") {
-        server.provider.channel(0).send(event).unwrap();
+        server.provider.open_channel(0).await.send(event).unwrap();
     }
 
     for events in [&mut first, &mut second] {
@@ -502,7 +525,7 @@ async fn dropping_the_event_stream_does_not_cancel_the_turn() {
     let mut reconnected = Events::open(&server, &id).await;
     reconnected.until("connected").await;
     for event in text_events("finished") {
-        server.provider.channel(0).send(event).unwrap();
+        server.provider.open_channel(0).await.send(event).unwrap();
     }
     reconnected.until("agent_settled").await;
     let (_, body) = server.get("/api/agent/running").await;
@@ -813,4 +836,262 @@ async fn a_session_created_through_the_api_appears_in_the_catalog() {
         .map(|session| session["id"].as_str().unwrap().to_string())
         .collect::<Vec<_>>();
     assert!(ids.contains(&id), "{ids:?}");
+}
+
+// --- Stream recovery and lease (ticket 06) ---
+
+#[tokio::test]
+async fn a_reconnect_replays_the_streaming_reply_and_running_tools() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    // Attach, start a turn, and let a tool call and a partial reply appear.
+    let mut first = Events::open(&server, &id).await;
+    first.until("connected").await;
+
+    let (status, _) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "long task" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.provider.wait_for_request(0).await;
+    first.until("agent_start").await;
+
+    server
+        .provider
+        .channel(0)
+        .send(StreamEvent::TextDelta {
+            index: 0,
+            delta: "partial reply".to_string(),
+        })
+        .unwrap();
+    first.until("message_start").await;
+
+    // A second stream opened mid-turn must first receive what it missed.
+    let mut second = Events::open(&server, &id).await;
+    let (connected, seen) = second.until("connected").await;
+    assert_eq!(connected["isStreaming"], json!(true));
+    assert!(seen.contains(&"connected".to_string()));
+
+    // The reply being streamed is replayed, so the page rebuilds the bubble.
+    let (replayed, _) = second
+        .until_where("message_start", |event| {
+            event["message"]["role"] == json!("assistant")
+        })
+        .await;
+    assert_eq!(replayed["message"]["role"], json!("assistant"));
+
+    for event in [
+        StreamEvent::TextEnd {
+            index: 0,
+            text: "partial reply".to_string(),
+        },
+        StreamEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: Usage::default(),
+            response_model: None,
+        },
+    ] {
+        server.provider.open_channel(0).await.send(event).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_lease_renews_a_session_without_starting_one() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let (status, body) = server
+        .post(&format!("/api/agent/{id}/lease"), json!({}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], json!(true));
+    assert_eq!(body["running"], json!(false));
+
+    // A session that was never opened is not started by a lease.
+    let (status, body) = server
+        .post("/api/agent/never-opened/lease", json!({}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], json!(true));
+    assert_eq!(body["running"], json!(false));
+
+    let (_, catalog) = server.get("/api/sessions").await;
+    let ids = catalog["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|session| session["id"].as_str())
+        .collect::<Vec<_>>();
+    assert!(!ids.contains(&"never-opened"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_lease_reports_a_running_turn() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let (status, _) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "busy" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.provider.wait_for_request(0).await;
+
+    let (status, body) = server
+        .post(&format!("/api/agent/{id}/lease"), json!({}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"], json!(true));
+}
+
+#[tokio::test]
+async fn the_state_read_reports_when_nothing_is_running() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    // This is what a page's reconcile loop calls; it must answer for both states.
+    let (status, body) = server.get(&format!("/api/agent/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"], json!(true));
+    assert_eq!(body["state"]["isStreaming"], json!(false));
+
+    let (status, body) = server.get("/api/agent/no-such-session").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"], json!(false));
+}
+
+#[tokio::test]
+async fn a_reconnect_replays_a_tool_call_that_is_still_running() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let mut first = Events::open(&server, &id).await;
+    first.until("connected").await;
+
+    let (status, _) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "read a file" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.provider.wait_for_request(0).await;
+
+    // The provider asks for a tool; the actor runs it, so the connection stays
+    // open while `read` completes. `sleep` keeps it running long enough for the
+    // reconnect below to happen mid-call.
+    let channel = server.provider.open_channel(0).await;
+    channel
+        .send(StreamEvent::ToolCallStart {
+            index: 0,
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+        })
+        .unwrap();
+    channel
+        .send(StreamEvent::ToolCallEnd {
+            index: 0,
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+            arguments: json!({ "command": "sleep 5" }),
+        })
+        .unwrap();
+    channel
+        .send(StreamEvent::Done {
+            stop_reason: StopReason::ToolUse,
+            usage: Usage::default(),
+            response_model: None,
+        })
+        .unwrap();
+
+    first.until("tool_execution_start").await;
+
+    // A page that reconnects while the tool runs is told about the call, so its
+    // card appears instead of an empty turn.
+    let mut second = Events::open(&server, &id).await;
+    let (connected, _) = second.until("connected").await;
+    assert_eq!(connected["isStreaming"], json!(true));
+
+    let (tool, _) = second
+        .until_where("tool_execution_start", |event| {
+            event["toolCallId"] == json!("call-1")
+        })
+        .await;
+    assert_eq!(tool["toolName"], json!("bash"));
+    assert_eq!(tool["args"]["command"], json!("sleep 5"));
+}
+
+#[tokio::test]
+async fn an_idle_session_is_reaped_and_a_lease_keeps_it_alive() {
+    let server = Server::start_with(Duration::from_millis(120)).await;
+    {
+        let id = new_session(&server).await;
+
+        let (_, body) = server.get("/api/sessions").await;
+        let listed = body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == json!(id) && session["live"] == json!(true));
+        assert!(listed, "the session starts live: {body}");
+
+        // Renewing the lease keeps it open past the timeout.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let (status, _) = server
+                .post(&format!("/api/agent/{id}/lease"), json!({}))
+                .await;
+            assert_eq!(status, 200);
+        }
+        let (_, body) = server.get("/api/sessions").await;
+        let still_live = body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == json!(id) && session["live"] == json!(true));
+        assert!(still_live, "a renewed lease keeps the session: {body}");
+
+        // Without a lease it is reaped, and the file is released.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (_, body) = server.get("/api/sessions").await;
+        let still_live = body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == json!(id) && session["live"] == json!(true));
+        assert!(!still_live, "an idle session is reaped: {body}");
+
+        // The session is still on disk, so reopening it works.
+        let (status, body) = server.get(&format!("/api/agent/{id}")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["running"], json!(false));
+    }
+}
+
+#[tokio::test]
+async fn a_running_session_is_not_reaped() {
+    let server = Server::start_with(Duration::from_millis(80)).await;
+    {
+        let id = new_session(&server).await;
+
+        let (status, _) = server
+            .post(
+                &format!("/api/agent/{id}"),
+                json!({ "type": "prompt", "message": "long task" }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        server.provider.wait_for_request(0).await;
+
+        // Well past the idle timeout, and the turn still holds the session.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (status, body) = server.get(&format!("/api/agent/{id}")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["running"], json!(true), "{body}");
+    }
 }

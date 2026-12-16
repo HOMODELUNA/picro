@@ -1,0 +1,95 @@
+:root {
+  color-scheme: dark light;
+  --background: #101014;
+  --foreground: #f3f2ef;
+  --muted: #a8a6a0;
+  --accent: #7dd3fc;
+  --border: #2a2a31;
+  --error: #fca5a5;
+  font-family:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at top, #1d2733 0, transparent 46rem),
+    var(--background);
+  color: var(--foreground);
+}
+
+.placeholder {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 5rem 1.5rem 3rem;
+}
+
+.eyebrow {
+  margin: 0 0 1rem;
+  color: var(--accent);
+  font-size: 0.8rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(2rem, 6vw, 3.4rem);
+  line-height: 1.05;
+}
+
+.lede {
+  max-width: 34rem;
+  color: var(--muted);
+  font-size: 1.05rem;
+  line-height: 1.65;
+}
+
+.status {
+  margin-top: 2.5rem;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.9rem;
+  background: rgb(255 255 255 / 3%);
+}
+
+.status h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}
+
+.status p,
+.status dl {
+  margin: 0;
+  color: var(--muted);
+}
+
+.status dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.45rem 1.5rem;
+}
+
+.status dt {
+  color: var(--foreground);
+}
+
+.status dd {
+  margin: 0;
+}
+
+.error {
+  color: var(--error);
+}
+
+footer {
+  margin-top: 3rem;
+  color: var(--muted);
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 0.8rem;
+}

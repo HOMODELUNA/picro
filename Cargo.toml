@@ -45,3 +45,9 @@ libc = "0.2"
 assert_cmd = "2.0"
 predicates = "3.1"
 wiremock = "0.6"
+
+# Tests keep no debug info: `ld` merging debug sections across ~90 crates takes
+# far longer than building them on a slow host. Run with
+# `CARGO_PROFILE_TEST_DEBUG=2` when a failure needs backtrace line numbers.
+[profile.test]
+debug = 0

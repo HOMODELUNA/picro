@@ -5,11 +5,15 @@
 //! `SIGTERM`/`SIGHUP` cancel and then end the process with the conventional
 //! codes.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use crate::modes::control::Interrupts;
 
 /// Shared signal state.
 pub struct Signals {
@@ -111,6 +115,29 @@ impl Signals {
                 return;
             }
         }
+    }
+}
+
+/// Let the transport-neutral control layer react to process signals.
+impl Interrupts for Signals {
+    fn shutdown_code(&self) -> Option<i32> {
+        if self.shutting_down() {
+            Some(self.exit_code())
+        } else {
+            None
+        }
+    }
+
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { Signals::stopped(self).await })
+    }
+
+    fn watch(&self, token: &CancellationToken) {
+        Signals::watch(self, token);
+    }
+
+    fn release(&self) {
+        Signals::release(self);
     }
 }
 

@@ -10,6 +10,7 @@ use std::io::BufRead;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::jsonl::{Line, Lines};
+use crate::modes::control::{self, Command, Input};
 
 /// One item read from the command stream.
 pub enum Incoming {
@@ -67,6 +68,41 @@ impl Source {
     /// The next item, or [`Incoming::End`] when the sender is gone.
     pub async fn next(&mut self) -> Incoming {
         self.rx.recv().await.unwrap_or(Incoming::End)
+    }
+}
+
+/// Decode JSONL records into the transport-neutral command stream.
+///
+/// Framing and decoding stay here: the control layer only sees a [`Command`], a
+/// protocol error, or the end of the stream.
+impl control::CommandSource for Source {
+    async fn next(&mut self) -> Input {
+        loop {
+            match Source::next(self).await {
+                Incoming::Line(Line::Record(text)) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    return match Command::parse(&text) {
+                        Ok(command) => Input::Command(command),
+                        Err(message) => Input::Invalid(message),
+                    };
+                }
+                Incoming::Line(Line::TooLong) => {
+                    return Input::Invalid(format!(
+                        "Failed to parse command: the line exceeds {} bytes",
+                        super::jsonl::MAX_RECORD_BYTES
+                    ));
+                }
+                Incoming::Line(Line::InvalidUtf8) => {
+                    return Input::Invalid(
+                        "Failed to parse command: the line is not valid UTF-8".to_string(),
+                    );
+                }
+                Incoming::End => return Input::End,
+                Incoming::Error(message) => return Input::Failed(message),
+            }
+        }
     }
 }
 

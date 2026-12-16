@@ -1,6 +1,7 @@
 //! Run modes. picro implements model listing, the interactive UI, print, JSON,
 //! and RPC mode.
 
+pub mod control;
 pub mod files;
 pub mod interactive;
 pub mod json;

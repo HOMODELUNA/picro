@@ -106,7 +106,24 @@ export function ChatWindow({ session }: { session: SessionController }) {
       ) : null}
 
       <div className="chat-scroll">
-        {empty ? (
+        {session.hasOlder ? (
+          <button
+            type="button"
+            className="load-older"
+            onClick={() => void session.loadOlder()}
+            disabled={session.loadingOlder}
+          >
+            {session.loadingOlder ? "Loading…" : "Load earlier messages"}
+          </button>
+        ) : null}
+
+        {session.loadingHistory ? (
+          <p className="chat-waiting" role="status">
+            Loading the session…
+          </p>
+        ) : null}
+
+        {empty && !session.loadingHistory ? (
           <div className="chat-empty">
             <h2>Ask picro about this project</h2>
             <p>

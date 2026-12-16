@@ -575,7 +575,7 @@ async fn a_body_that_is_not_a_json_object_is_refused() {
 #[tokio::test]
 async fn api_paths_outside_this_slice_answer_unsupported() {
     let server = Server::start().await;
-    for path in ["/api/sessions", "/api/models", "/api/terminal/sessions"] {
+    for path in ["/api/models", "/api/terminal/sessions", "/api/mcp/status"] {
         let (status, body) = server.get(path).await;
         assert_eq!(status, 501, "{path}: {body}");
         assert_eq!(body["code"], json!("unsupported"), "{path}");
@@ -596,4 +596,221 @@ async fn an_idle_stream_sends_heartbeats() {
 
     let (beat, _) = events.until("heartbeat").await;
     assert_eq!(beat["type"], json!("heartbeat"));
+}
+
+// --- Session catalog (ticket 05) ---
+
+impl Server {
+    /// Write a session file with `pairs` user/assistant exchanges, and return its id.
+    fn write_session(&self, cwd: &std::path::Path, pairs: usize) -> String {
+        use picro::session::{AssistantRecord, Session};
+        let agent = self._agent.path();
+        let mut diagnostics = picro::config::Diagnostics::new();
+        let mut session = Session::create_in(&agent.join("sessions"), cwd, None, &mut diagnostics)
+            .expect("create session");
+        for index in 0..pairs {
+            session
+                .append_user(&format!("question {index}"))
+                .expect("user");
+            let text = format!("answer {index}");
+            session
+                .append_assistant(&AssistantRecord {
+                    api: "openai-completions",
+                    provider: "faux",
+                    model: "faux-1",
+                    thinking_level: None,
+                    text: &text,
+                    thinking: "",
+                    tool_calls: &[],
+                    usage: &picro::provider::Usage::default(),
+                    cost: &picro::model::Cost::default(),
+                    stop_reason: "stop",
+                    response_model: None,
+                    error_message: None,
+                })
+                .expect("assistant");
+        }
+        session.id().to_string()
+    }
+}
+
+#[tokio::test]
+async fn the_catalog_lists_sessions_from_every_project() {
+    let server = Server::start().await;
+    let first = tempfile::tempdir().expect("first project");
+    let second = tempfile::tempdir().expect("second project");
+    let first_id = server.write_session(first.path(), 1);
+    let second_id = server.write_session(second.path(), 2);
+
+    let (status, body) = server.get("/api/sessions").await;
+    assert_eq!(status, 200, "{body}");
+    let sessions = body["sessions"].as_array().expect("an array");
+    assert_eq!(sessions.len(), 2, "{body}");
+
+    let ids = sessions
+        .iter()
+        .map(|session| session["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(ids.contains(&first_id), "{ids:?}");
+    assert!(ids.contains(&second_id), "{ids:?}");
+
+    for session in sessions {
+        assert!(session["cwd"].is_string(), "{session}");
+        assert!(session["created"].is_string(), "{session}");
+        assert!(session["modified"].is_string(), "{session}");
+        assert!(session["messageCount"].is_number(), "{session}");
+        assert!(session["firstMessage"].is_string(), "{session}");
+        assert_eq!(session["transient"], json!(false));
+        assert_eq!(session["running"], json!(false));
+    }
+    assert!(body["sessionListVersion"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn the_catalog_summary_is_the_short_shape() {
+    let server = Server::start().await;
+    let cwd = tempfile::tempdir().expect("project");
+    server.write_session(cwd.path(), 1);
+
+    let (status, body) = server.get("/api/sessions?summary=1").await;
+    assert_eq!(status, 200, "{body}");
+    let session = &body["sessions"][0];
+    assert!(session["id"].is_string());
+    assert!(session["cwd"].is_string());
+    assert!(session["firstMessage"].is_string());
+    // The summary leaves out what a first paint does not need.
+    assert!(session.get("path").is_none(), "{session}");
+    assert!(session.get("created").is_none(), "{session}");
+}
+
+#[tokio::test]
+async fn a_session_detail_carries_its_messages_and_leaf() {
+    let server = Server::start().await;
+    let cwd = tempfile::tempdir().expect("project");
+    let id = server.write_session(cwd.path(), 2);
+
+    let (status, body) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["info"]["id"], json!(id));
+    assert!(body["leafId"].is_string(), "{body}");
+    assert_eq!(body["stats"]["userMessages"], json!(2));
+    assert_eq!(body["stats"]["assistantMessages"], json!(2));
+    assert_eq!(body["totalActiveMs"], json!(0));
+    assert!(body["snapshotRevision"].is_string());
+
+    let messages = body["context"]["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 4, "{body}");
+    assert_eq!(messages[0]["role"], json!("user"));
+    assert_eq!(messages[1]["role"], json!("assistant"));
+    // The entry ids line up with the messages, which is what paging addresses.
+    let ids = body["context"]["entryIds"].as_array().expect("entry ids");
+    assert_eq!(ids.len(), messages.len());
+}
+
+#[tokio::test]
+async fn context_pages_backwards_without_repeating_a_message() {
+    let server = Server::start().await;
+    let cwd = tempfile::tempdir().expect("project");
+    let id = server.write_session(cwd.path(), 4);
+
+    let (status, newest) = server
+        .get(&format!("/api/sessions/{id}/context?limit=4"))
+        .await;
+    assert_eq!(status, 200, "{newest}");
+    assert_eq!(newest["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(newest["hasMore"], json!(true));
+
+    let oldest = newest["oldestEntryId"].as_str().expect("an id").to_string();
+    let (status, previous) = server
+        .get(&format!(
+            "/api/sessions/{id}/context?limit=4&before={oldest}"
+        ))
+        .await;
+    assert_eq!(status, 200, "{previous}");
+    assert_eq!(previous["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(previous["hasMore"], json!(false));
+
+    // The two windows are disjoint, so nothing is shown twice.
+    let newest_ids = newest["entryIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    for id in previous["entryIds"].as_array().unwrap() {
+        let id = id.as_str().unwrap();
+        assert!(!newest_ids.contains(&id.to_string()), "{id} repeated");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_or_broken_session_is_reported_clearly() {
+    let server = Server::start().await;
+
+    let (status, body) = server.get("/api/sessions/no-such-session").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], json!("Session not found"));
+
+    // A file that exists but cannot be parsed is a different failure.
+    let dir = server._agent.path().join("sessions").join("broken");
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(dir.join("broken-session.jsonl"), "not json\n").expect("write");
+
+    let (status, body) = server.get("/api/sessions").await;
+    assert_eq!(status, 200);
+    let broken = body["broken"].as_array().expect("a broken list");
+    assert!(
+        broken.iter().any(|item| item["path"]
+            .as_str()
+            .is_some_and(|path| path.contains("broken-session"))),
+        "{body}"
+    );
+    assert!(broken[0]["error"].is_string());
+
+    let (status, body) = server.get("/api/sessions/broken-session").await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["code"], json!("session_unreadable"));
+}
+
+#[tokio::test]
+async fn a_running_session_is_marked_in_the_catalog() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let (status, _) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "busy" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.provider.wait_for_request(0).await;
+
+    let (status, body) = server.get("/api/sessions").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["runningSessionIds"], json!([id]));
+    let session = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["id"] == json!(id))
+        .expect("the running session is listed");
+    assert_eq!(session["running"], json!(true));
+    assert_eq!(session["live"], json!(true));
+}
+
+#[tokio::test]
+async fn a_session_created_through_the_api_appears_in_the_catalog() {
+    let server = Server::start().await;
+    let id = new_session(&server).await;
+
+    let (status, body) = server.get("/api/sessions?summary=1").await;
+    assert_eq!(status, 200, "{body}");
+    let ids = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(ids.contains(&id), "{ids:?}");
 }

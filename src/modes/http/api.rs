@@ -8,14 +8,16 @@
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::AppState;
+use super::catalog;
 use super::session;
+use super::session_detail;
 use crate::error::AppError;
 
 /// Largest command body accepted, in bytes.
@@ -56,6 +58,183 @@ fn json_response(status: StatusCode, body: Value) -> Response {
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(body.to_string()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Query for `GET /api/sessions`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SessionsQuery {
+    /// Return the short shape the sidebar paints first.
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+impl SessionsQuery {
+    fn wants_summary(&self) -> bool {
+        matches!(self.summary.as_deref(), Some("1") | Some("true"))
+    }
+}
+
+/// Query for `GET /api/sessions/:id/context`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ContextQuery {
+    /// The oldest entry the caller already has; the page ends just before it.
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// `GET /api/sessions`: every session, grouped by project.
+///
+/// Reading the catalog touches the filesystem for every session file, so it runs
+/// on the blocking pool rather than stalling the server's runtime.
+pub async fn sessions(
+    State(state): State<AppState>,
+    Query(query): Query<SessionsQuery>,
+) -> Response {
+    let agent_dir = state.agent_dir.clone();
+    let extra = state.cli.session_dir.clone();
+    let summary = query.wants_summary();
+
+    let catalog =
+        tokio::task::spawn_blocking(move || catalog::scan(&agent_dir, extra.as_deref())).await;
+
+    let catalog = match catalog {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            return session_error(
+                AppError::runtime(format!("cannot scan the session directory: {err}")),
+                None,
+            );
+        }
+    };
+
+    // Sessions with a live actor are merged in: a session created through the
+    // API is on disk already, but this keeps a running one listed even if its
+    // file is momentarily unreadable.
+    let live = state.sessions.ids();
+    let running = state.sessions.running();
+
+    let sessions = catalog
+        .sessions
+        .iter()
+        .map(|session| {
+            let mut value = if summary {
+                session.to_summary_json()
+            } else {
+                session.to_json()
+            };
+            if let Value::Object(map) = &mut value {
+                map.insert(
+                    "running".to_string(),
+                    Value::Bool(running.contains(&session.id)),
+                );
+                map.insert("live".to_string(), Value::Bool(live.contains(&session.id)));
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+
+    let broken = catalog
+        .broken
+        .iter()
+        .map(|broken| {
+            json!({
+                "path": broken.path.display().to_string(),
+                "error": broken.error,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "sessions": sessions,
+            "broken": broken,
+            "runningSessionIds": running,
+            "sessionListVersion": catalog.version(),
+        }),
+    )
+}
+
+/// `GET /api/sessions/:id`: one session with its newest window of messages.
+pub async fn session_detail(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let path = match resolve(&state, &id) {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let loaded = tokio::task::spawn_blocking(move || {
+        session_detail::load(&path, None, session_detail::DEFAULT_PAGE)
+    })
+    .await;
+
+    match loaded {
+        Ok(Ok(loaded)) => json_response(StatusCode::OK, loaded.to_json()),
+        Ok(Err(message)) => session_unreadable(&id, &message),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot read the session: {err}")),
+            None,
+        ),
+    }
+}
+
+/// `GET /api/sessions/:id/context`: a window of messages, newest first.
+pub async fn session_context(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ContextQuery>,
+) -> Response {
+    let path = match resolve(&state, &id) {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let before = query.before.filter(|value| !value.is_empty());
+    let limit = query.limit.unwrap_or(session_detail::DEFAULT_PAGE);
+
+    let loaded =
+        tokio::task::spawn_blocking(move || session_detail::load(&path, before.as_deref(), limit))
+            .await;
+
+    match loaded {
+        Ok(Ok(loaded)) => json_response(StatusCode::OK, loaded.context_json()),
+        Ok(Err(message)) => session_unreadable(&id, &message),
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot read the session: {err}")),
+            None,
+        ),
+    }
+}
+
+/// Find the file behind a session id.
+///
+/// The catalog is the only authority: a caller-supplied id is a session id, never
+/// a path, so no request can read a file outside the session directories.
+fn resolve(state: &AppState, id: &str) -> Result<std::path::PathBuf, Response> {
+    let catalog = catalog::scan(&state.agent_dir, state.cli.session_dir.as_deref());
+    if let Some(session) = catalog.sessions.iter().find(|session| session.id == id) {
+        return Ok(session.path.clone());
+    }
+    if let Some(broken) = catalog.broken.iter().find(|broken| {
+        broken
+            .path
+            .file_stem()
+            .is_some_and(|stem| stem.to_string_lossy().contains(id))
+    }) {
+        return Err(session_unreadable(id, &broken.error.clone()));
+    }
+    Err(error(StatusCode::NOT_FOUND, "Session not found"))
+}
+
+/// A session file that exists but cannot be read.
+fn session_unreadable(id: &str, message: &str) -> Response {
+    error_with_code(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("cannot read session {id}: {message}"),
+        "session_unreadable",
+    )
 }
 
 /// `GET /api/agent/running`: the sessions with a turn in progress.

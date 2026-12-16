@@ -7,7 +7,16 @@
  * its own wording, which keeps picro's errors visible in the browser.
  */
 
-import type { AgentState, AgentWireEvent, ApiError } from "./types";
+import type {
+  AgentMessage,
+  AgentState,
+  AgentWireEvent,
+  ApiError,
+  ProjectGroup,
+  SessionCatalog,
+  SessionContext,
+  SessionInfo,
+} from "./types";
 
 /** A failed request, with the server's own message and optional code. */
 export class ApiFailure extends Error {
@@ -152,5 +161,53 @@ export function streamEvents(
   }
   return () => source.close();
 }
+
+/** Every session, grouped by project for the sidebar. */
+export async function readCatalog(): Promise<SessionCatalog> {
+  return request<SessionCatalog>("/api/sessions");
+}
+
+/**
+ * Group sessions by working directory, the most recently used project first.
+ *
+ * The server returns one flat list sorted newest first; grouping here keeps the
+ * ordering rule in one place the tests can read.
+ */
+export function groupByProject(sessions: SessionInfo[]): ProjectGroup[] {
+  const groups = new Map<string, SessionInfo[]>();
+  for (const session of sessions) {
+    const list = groups.get(session.cwd);
+    if (list) {
+      list.push(session);
+    } else {
+      groups.set(session.cwd, [session]);
+    }
+  }
+  // A `Map` keeps insertion order, and the input is newest-first, so the first
+  // session of each group is the one that decides the project's position.
+  return [...groups.entries()].map(([cwd, list]) => ({ cwd, sessions: list }));
+}
+
+/** One session with its newest window of messages. */
+export async function readSession(
+  sessionId: string,
+): Promise<{ info: SessionInfo; context: SessionContext; leafId: string | null }> {
+  return request<{ info: SessionInfo; context: SessionContext; leafId: string | null }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}`,
+  );
+}
+
+/** An older window of a session's messages. */
+export async function readContext(
+  sessionId: string,
+  before: string,
+  limit = 40,
+): Promise<SessionContext> {
+  return request<SessionContext>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/context?limit=${limit}&before=${encodeURIComponent(before)}`,
+  );
+}
+
+export type { AgentMessage };
 
 export { ApiFailure as ApiErrorClass };

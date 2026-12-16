@@ -160,3 +160,49 @@ export type ApiError = {
   error: string;
   code?: string;
 };
+
+/** One entry of `GET /api/sessions`. */
+export type SessionInfo = {
+  id: string;
+  path?: string;
+  cwd: string;
+  name: string | null;
+  created?: string;
+  modified: string;
+  messageCount: number;
+  firstMessage: string | null;
+  running?: boolean;
+  live?: boolean;
+};
+
+/** A session file the server could not read. */
+export type BrokenSession = {
+  path: string;
+  error: string;
+};
+
+/** The catalog, as `GET /api/sessions` returns it. */
+export type SessionCatalog = {
+  sessions: SessionInfo[];
+  broken: BrokenSession[];
+  runningSessionIds: string[];
+  sessionListVersion: string;
+};
+
+/** A window of a session's conversation. */
+export type SessionContext = {
+  messages: AgentMessage[];
+  entryIds: string[];
+  oldestEntryId: string | null;
+  hasMore: boolean;
+};
+
+/** The session id at the top of the list is the newest.
+ *
+ * Groups the flat catalog by working directory, newest project first, which is
+ * the order the sidebar paints.
+ */
+export type ProjectGroup = {
+  cwd: string;
+  sessions: SessionInfo[];
+};

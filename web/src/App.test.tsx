@@ -72,6 +72,21 @@ function installServer() {
       if (url === "/healthz") {
         return json({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
       }
+      if (url === "/api/sessions") {
+        return json({
+          sessions: [],
+          broken: [],
+          runningSessionIds: [],
+          sessionListVersion: "v1",
+        });
+      }
+      if (url.startsWith("/api/sessions/") && !url.includes("/context")) {
+        return json({
+          info: { id: "session-1", cwd: "/work", name: null, modified: "", messageCount: 0, firstMessage: null },
+          context: { messages: [], entryIds: [], oldestEntryId: null, hasMore: false },
+          leafId: null,
+        });
+      }
       if (url === "/api/agent/new") {
         return json({ success: true, sessionId: "session-1", model: { provider: "faux", id: "faux-1" }, thinkingLevel: "off", data: null });
       }

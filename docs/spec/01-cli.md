@@ -11,12 +11,15 @@
 | 显式 `-p`/`--print` | 单次执行，输出最终文本 |
 | 显式 `--mode json` | 单次执行，输出 JSONL 事件 |
 | 显式 `--mode rpc` | 常驻进程，stdin 收 JSONL 命令、stdout 发 JSONL 记录（见 18） |
+| 显式 `--mode http` | 常驻 HTTP 服务，提供 Web UI 静态资源和 `/api/*` |
 | 显式 `--mode text` 且 stdin/stdout 都是 TTY | 交互模式 |
 | 显式 `--mode text` 且 stdin 或 stdout 重定向到非 TTY | 单次执行，输出最终文本 |
 | 无模式参数，stdin/stdout 都是 TTY | 交互模式 |
 | 无模式参数，且 stdin 或 stdout 重定向到非 TTY | 单次执行，输出最终文本 |
 
 `--mode rpc` 自 v0.2 起受支持（见 18）。它不接受位置参数与 `--print`。RPC 模式从 stdin 读命令。两种情况都返回参数错误，退出码 1。
+
+`--mode http` 自 Web UI 首个版本起受支持（见 4.8）。它不接受位置参数与 `--print`，两种组合都返回参数错误，退出码 1。
 
 ### 3.2 退出码
 
@@ -118,7 +121,29 @@ v1 暂不支持 `-r/--resume` 选择器与 `--fork`。传这些参数必须返�
 install, remove, uninstall, update, list, config, auth, mcp
 ```
 
-### 4.7 首条消息的构造
+### 4.8 HTTP 模式与 Web UI
+
+```bash
+picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
+```
+
+| 参数 | 环境变量 | 默认值 | 行为 |
+|---|---|---|---|
+| `--host <host>` | `PICRO_WEB_HOST` | `127.0.0.1` | 监听地址 |
+| `--port <port>` | `PICRO_WEB_PORT` | `30141` | 监听端口 |
+| `--webui-assets <dir>` | `PICRO_WEBUI_ASSETS` | debug 构建尝试 `web/dist` | 前端构建产物目录 |
+
+命令行参数优先于环境变量。`--host`、`--port`、`--webui-assets` 只在 `--mode http` 下有效。
+
+- 显式指定的资源目录不存在、不是目录或缺少 `index.html` 时，启动失败并给出构建提示。
+- 没有可用的前端资源时，服务仍启动为 API-only；`/` 返回 `503` 和构建提示。
+- `/healthz` 返回 JSON 状态；`/api/*` 只返回 JSON，绝不回退到 `index.html`。
+- `/assets/*` 使用长期缓存；`index.html` 不缓存；`sw.js` 与 `manifest.webmanifest` 每次重验证。
+- 默认只监听回环地址，并校验回环绑定下的 `Host`。
+
+---
+
+### 4.9 首条消息的构造
 
 首条消息按以下顺序拼接：
 

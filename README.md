@@ -4,7 +4,7 @@ picro 是用 Rust 重写的 [pi](https://pi.dev) 兼容编码代理：单二进�
 
 - **与 pi 共用配置**：`~/.pi/agent`（settings、`models.json`、`auth.json`、`trust.json`、skills、prompts、sessions）。
 - **会话双向可读**：读写 pi v3 JSONL 会话；picro 能继续 pi 的会话，pi 也能继续 picro 的会话。
-- **四种运行方式**：交互 TUI（默认 fullscreen，可切 inline）、`-p/--print` 单次输出、`--mode json` JSONL 事件流、`--mode rpc` 常驻命令协议。
+- **五种运行方式**：交互 TUI（默认 fullscreen，可切 inline）、`-p/--print` 单次输出、`--mode json` JSONL 事件流、`--mode rpc` 常驻命令协议、`--mode http` Web UI 服务。
 - **四个内置工具**：`read`、`bash`、`edit`、`write`，输入 schema 与截断语义与 pi 对齐。
 - **无 Node.js 依赖**：Provider 只实现 OpenAI-compatible（`openai-completions`）。
 
@@ -98,6 +98,7 @@ picro --tui-mode inline        # 用 v1 的 inline 视口
 picro -p "解释这个仓库的结构"    # 单次输出
 picro --mode json "跑一下测试"  # JSONL 事件流
 picro --mode rpc               # 子进程 JSONL 协议（见 docs/spec/11-rpc.md）
+picro --mode http --webui-assets web/dist  # Web UI（默认 127.0.0.1:30141）
 picro @src/main.rs 解释入口     # @file 内容随首条消息注入
 echo "解释这段错误" | picro     # stdin 作为首条消息
 ```

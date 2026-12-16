@@ -29,8 +29,12 @@ pub struct Cli {
     #[arg(short = 'v', long = "version", help_heading = "Output")]
     pub version: bool,
 
-    /// Output mode: text, json, or rpc.
-    #[arg(long = "mode", value_name = "text|json|rpc", help_heading = "Output")]
+    /// Output mode: text, json, rpc, or http.
+    #[arg(
+        long = "mode",
+        value_name = "text|json|rpc|http",
+        help_heading = "Output"
+    )]
     pub mode: Option<String>,
 
     /// List models from models.json and exit.
@@ -67,6 +71,18 @@ pub struct Cli {
     /// Comma-separated models available for startup and switching.
     #[arg(long = "models", value_name = "patterns", help_heading = "Model")]
     pub models: Option<String>,
+
+    /// HTTP bind host (HTTP mode only).
+    #[arg(long = "host", value_name = "host", help_heading = "Web UI")]
+    pub host: Option<String>,
+
+    /// HTTP bind port (HTTP mode only).
+    #[arg(long = "port", value_name = "port", help_heading = "Web UI")]
+    pub port: Option<u16>,
+
+    /// Directory containing the built Web UI (HTTP mode only).
+    #[arg(long = "webui-assets", value_name = "dir", help_heading = "Web UI")]
+    pub webui_assets: Option<PathBuf>,
 
     /// Continue the most recent session in the current directory.
     #[arg(short = 'c', long = "continue", help_heading = "Session")]
@@ -257,11 +273,24 @@ impl Cli {
     pub fn validate(&self) -> Result<(), AppError> {
         if let Some(mode) = self.mode.as_deref() {
             match mode {
-                "text" | "json" | "rpc" => {}
+                "text" | "json" | "rpc" | "http" => {}
                 other => {
                     return Err(AppError::argument(format!(
-                        "invalid value '{other}' for '--mode <text|json|rpc>'"
+                        "invalid value '{other}' for '--mode <text|json|rpc|http>'"
                     )));
+                }
+            }
+        }
+
+        let http_mode = self.mode.as_deref() == Some("http");
+        if !http_mode {
+            for (used, flag) in [
+                (self.host.is_some(), "--host"),
+                (self.port.is_some(), "--port"),
+                (self.webui_assets.is_some(), "--webui-assets"),
+            ] {
+                if used {
+                    return Err(AppError::argument(format!("{flag} requires --mode http")));
                 }
             }
         }
@@ -280,6 +309,17 @@ impl Cli {
                 return Err(AppError::argument(
                     "--mode rpc reads commands from stdin and takes no prompt argument",
                 ));
+            }
+        }
+
+        if self.mode.as_deref() == Some("http") {
+            if self.print {
+                return Err(AppError::argument(
+                    "--print cannot be used with --mode http",
+                ));
+            }
+            if !self.message_args().next().is_none() {
+                return Err(AppError::argument("--mode http takes no prompt argument"));
             }
         }
 
@@ -447,6 +487,7 @@ pub enum RunMode {
     Print,
     Json,
     Rpc,
+    Http,
     ListModels,
 }
 
@@ -487,8 +528,9 @@ pub fn select_mode(cli: &Cli, stdio: Stdio) -> Result<RunMode, AppError> {
                 }
             }
             "rpc" => Ok(RunMode::Rpc),
+            "http" => Ok(RunMode::Http),
             other => Err(AppError::argument(format!(
-                "invalid value '{other}' for '--mode <text|json|rpc>'"
+                "invalid value '{other}' for '--mode <text|json|rpc|http>'"
             ))),
         };
     }
@@ -637,6 +679,59 @@ mod tests {
             select_mode(&parse(&["--list-models"]), tty()).unwrap(),
             RunMode::ListModels
         );
+    }
+
+    #[test]
+    fn parses_http_mode_options() {
+        let cli = parse(&[
+            "--mode",
+            "http",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+            "--webui-assets",
+            "web/dist",
+        ]);
+        assert_eq!(cli.host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(cli.port, Some(8080));
+        assert_eq!(cli.webui_assets, Some(PathBuf::from("web/dist")));
+        assert!(cli.validate().is_ok());
+        assert_eq!(select_mode(&cli, tty()).unwrap(), RunMode::Http);
+    }
+
+    #[test]
+    fn webui_options_require_http_mode() {
+        for args in [
+            vec!["--host", "127.0.0.1"],
+            vec!["--port", "8080"],
+            vec!["--webui-assets", "web/dist"],
+        ] {
+            let err = parse(&args).validate().unwrap_err();
+            assert!(
+                err.to_string().contains("requires --mode http"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_mode_rejects_print_and_prompt_arguments() {
+        assert!(
+            parse(&["--mode", "http", "-p"])
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("--print cannot be used with --mode http")
+        );
+        assert!(
+            parse(&["--mode", "http", "hi"])
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("takes no prompt argument")
+        );
+        assert!(parse(&["--mode", "http"]).validate().is_ok());
     }
 
     #[test]

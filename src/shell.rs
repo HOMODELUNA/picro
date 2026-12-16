@@ -386,11 +386,25 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_ne!(
-            shutdown.exit_code,
-            Some(0),
-            "the background grandchild survived: {}",
-            shutdown.output
-        );
+        if shutdown.exit_code == Some(0) {
+            // SIGKILL is delivered synchronously, but the grandchild stays a
+            // zombie until its new parent (init or a subreaper) reaps it, and
+            // `kill -0` succeeds on zombies. Poll instead of racing the reap.
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let check = execute(
+                    dir.path(),
+                    &context_shell(),
+                    &format!("kill -0 {}", pid.trim()),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                if check.exit_code != Some(0) {
+                    return;
+                }
+            }
+            panic!("the background grandchild survived: {}", shutdown.output);
+        }
     }
 }

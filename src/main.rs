@@ -7,7 +7,7 @@ use picro::config::{self, Diagnostics};
 use picro::error::AppError;
 use picro::exit;
 use picro::model::resolve;
-use picro::modes::{interactive, json, list_models, print, rpc};
+use picro::modes::{http, interactive, json, list_models, print, rpc};
 use picro::prompt;
 
 fn main() {
@@ -66,6 +66,7 @@ fn execute(cli: &Cli, mode: RunMode) -> Result<i32, AppError> {
         RunMode::Print => run_print(cli, &mut diagnostics),
         RunMode::Json => run_json(cli, &mut diagnostics),
         RunMode::Rpc => run_rpc(cli, &mut diagnostics),
+        RunMode::Http => run_http(cli, &mut diagnostics),
     };
     // Diagnostics always go to stderr so JSON-mode stdout stays clean.
     diagnostics.emit();
@@ -91,6 +92,10 @@ fn run_json(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
 fn run_rpc(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
     // stdout carries protocol records only; every diagnostic goes to stderr.
     rpc::run_blocking(cli, diagnostics)
+}
+
+fn run_http(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<i32, AppError> {
+    http::run_blocking(cli, diagnostics)
 }
 
 fn run_list_models(cli: &Cli, diagnostics: &mut Diagnostics) -> Result<(), AppError> {

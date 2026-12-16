@@ -146,7 +146,7 @@ fn rejects_invalid_mode_as_an_argument_error() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "picro: argument: invalid value 'nonsense' for '--mode <text|json|rpc>'",
+            "picro: argument: invalid value 'nonsense' for '--mode <text|json|rpc|http>'",
         ));
 }
 

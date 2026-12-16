@@ -14,6 +14,8 @@
 - `PICRO_WEB_HEARTBEAT_MS` 覆盖 SSE 心跳间隔。
 - Web UI 聊天界面（ticket 04）：新建会话、发送 prompt、流式渲染回复、工具调用卡片、停止运行；会话 id 写入 URL，刷新重开同一会话；`/healthz` 增加 `cwd` 字段供页面确定工作目录。
 - 前端测试：`pnpm --dir web test`（Vitest + jsdom）覆盖事件 reducer 与页面关键流程。
+- 会话目录与历史浏览（ticket 05）：`GET /api/sessions`（含 `?summary=1` 短形状）、`GET /api/sessions/:id`、`GET /api/sessions/:id/context?before=&limit=` 向上分页；跨项目扫描 `<agent-dir>/sessions` 与 `--session-dir`，合并运行中状态，读不出的文件列入 `broken` 而不是静默丢弃。
+- Web UI 侧边栏按项目分组显示全部 pi/picro 会话，运行中会话带标记，点击打开历史会话并继续对话，可向上加载更早消息。
 
 ### Changed
 

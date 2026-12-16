@@ -11,6 +11,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiFailure,
   openSession,
+  readContext,
+  readSession,
   readState,
   sendCommand,
   streamEvents,
@@ -35,9 +37,17 @@ export type SessionController = {
   notice: Notice | null;
   /** `true` while the page is opening a session or starting the first prompt. */
   busy: boolean;
+  /** Older history is being fetched. */
+  loadingOlder: boolean;
+  /** Whether a session file has messages before the ones shown. */
+  hasOlder: boolean;
+  /** The transcript is being read from the session file. */
+  loadingHistory: boolean;
   dismissNotice: () => void;
   prompt: (message: string) => Promise<void>;
   abort: () => Promise<void>;
+  /** Prepend the next older window of messages. */
+  loadOlder: () => Promise<void>;
 };
 
 /** The working directory a new session is opened in. */
@@ -63,9 +73,31 @@ export function useAgentSession(options: SessionOptions): SessionController {
   const [state, setState] = useState<AgentState | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  // The oldest entry currently shown, which is the cursor for paging backwards.
+  const oldestEntryId = useRef<string | null>(null);
+  const hasOlder = useRef(false);
+  const [olderState, setOlderState] = useState({ hasOlder: false });
 
   const sessionIdRef = useRef<string | null>(sessionId);
   sessionIdRef.current = sessionId;
+
+  // The caller can point the hook at a different session, or at none at all
+  // ("New"), without remounting it. A session the hook opened itself is already
+  // equal to `requested`, so this only fires on a real switch.
+  useEffect(() => {
+    if ((requested ?? null) === sessionIdRef.current) {
+      return;
+    }
+    sessionIdRef.current = requested ?? null;
+    setSessionId(requested ?? null);
+    setTranscript(emptyTranscript());
+    setState(null);
+    setNotice(null);
+    setRunning(false);
+    setWaiting(false);
+  }, [requested]);
 
   const dismissNotice = useCallback(() => setNotice(null), []);
 
@@ -132,6 +164,77 @@ export function useAgentSession(options: SessionOptions): SessionController {
 
     return close;
   }, [sessionId]);
+
+  // Read the session's existing transcript, so an opened history is not blank.
+  // A session with no file (a brand new one) answers with an empty window.
+  useEffect(() => {
+    if (!sessionId) {
+      return;
+    }
+    let active = true;
+    setLoadingHistory(true);
+    oldestEntryId.current = null;
+    hasOlder.current = false;
+    setOlderState({ hasOlder: false });
+
+    readSession(sessionId)
+      .then((detail) => {
+        if (!active) {
+          return;
+        }
+        oldestEntryId.current = detail.context.oldestEntryId;
+        hasOlder.current = detail.context.hasMore;
+        setOlderState({ hasOlder: detail.context.hasMore });
+        setTranscript({
+          messages: detail.context.messages,
+          streaming: null,
+          tools: {},
+          toolOrder: [],
+        });
+      })
+      .catch((cause) => {
+        if (active) {
+          // A session file that cannot be read is worth saying out loud; an
+          // unknown session simply starts empty.
+          if (cause instanceof ApiFailure && cause.status !== 404) {
+            setNotice({ kind: "error", message: cause.message });
+          }
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoadingHistory(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [sessionId]);
+
+  /** Prepend the next older window, keeping the scroll position meaningful. */
+  const loadOlder = useCallback(async () => {
+    const id = sessionIdRef.current;
+    const before = oldestEntryId.current;
+    if (!id || !before || !hasOlder.current || loadingOlder) {
+      return;
+    }
+    setLoadingOlder(true);
+    try {
+      const window = await readContext(id, before);
+      oldestEntryId.current = window.oldestEntryId;
+      hasOlder.current = window.hasMore;
+      setOlderState({ hasOlder: window.hasMore });
+      setTranscript((previous) => ({
+        ...previous,
+        messages: [...window.messages, ...previous.messages],
+      }));
+    } catch (cause) {
+      setNotice({ kind: "error", message: describe(cause) });
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [loadingOlder]);
 
   // Learn the session's model and thinking level, which the header shows.
   useEffect(() => {
@@ -207,11 +310,31 @@ export function useAgentSession(options: SessionOptions): SessionController {
       state,
       notice,
       busy,
+      loadingOlder,
+      hasOlder: olderState.hasOlder,
+      loadingHistory,
       dismissNotice,
       prompt,
       abort,
+      loadOlder,
     }),
-    [sessionId, transcript, running, waiting, disconnected, state, notice, busy, dismissNotice, prompt, abort],
+    [
+      sessionId,
+      transcript,
+      running,
+      waiting,
+      disconnected,
+      state,
+      notice,
+      busy,
+      loadingOlder,
+      olderState,
+      loadingHistory,
+      dismissNotice,
+      prompt,
+      abort,
+      loadOlder,
+    ],
   );
 }
 

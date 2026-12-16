@@ -9,8 +9,10 @@
 mod api;
 mod assets;
 mod auth;
+mod catalog;
 mod cli;
 mod session;
+mod session_detail;
 mod sse;
 
 use std::path::PathBuf;
@@ -40,17 +42,19 @@ pub use session::{Registry as SessionRegistry, SessionHandle};
 /// Shared server state.
 #[derive(Clone)]
 pub struct AppState {
-    assets: Option<WebAssets>,
+    pub(crate) assets: Option<WebAssets>,
     bind_host: String,
     /// Live session actors, one thread each.
-    sessions: Arc<SessionRegistry>,
+    pub(crate) sessions: Arc<SessionRegistry>,
     /// The provider every session streams through.
-    provider: Arc<dyn crate::provider::Provider>,
+    pub(crate) provider: Arc<dyn crate::provider::Provider>,
     /// The command line a new session is prepared from.
-    cli: Arc<Cli>,
+    pub(crate) cli: Arc<Cli>,
     /// The server's working directory, reported to the page and used as the
     /// default for a new session.
-    cwd: PathBuf,
+    pub(crate) cwd: PathBuf,
+    /// The resolved agent directory, where sessions are discovered.
+    pub(crate) agent_dir: PathBuf,
 }
 
 /// Build the router with the default loopback host policy.
@@ -73,6 +77,12 @@ pub fn app_with(
 ) -> Router {
     let mut state = state_for(assets, bind_host, provider);
     state.cli = Arc::new(cli.clone());
+    // The catalog scans the agent directory the command line selects, not the
+    // process default: a test or a `--agent-dir` run must never read the user's
+    // real sessions.
+    if let Ok(agent_dir) = crate::config::paths::resolve_agent_dir(cli.agent_dir.as_deref()) {
+        state.agent_dir = agent_dir;
+    }
     router(state)
 }
 
@@ -88,6 +98,8 @@ fn state_for(
         provider,
         cli: Arc::new(default_cli()),
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        agent_dir: crate::config::paths::resolve_agent_dir(None)
+            .unwrap_or_else(|_| PathBuf::from(".pi")),
     }
 }
 
@@ -129,6 +141,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agent/new", post(api::new_session))
         .route("/api/agent/{id}", get(api::state).post(api::command))
         .route("/api/agent/{id}/events", get(api::events))
+        .route("/api/sessions", get(api::sessions))
+        .route("/api/sessions/{id}", get(api::session_detail))
+        .route("/api/sessions/{id}/context", get(api::session_context))
         .fallback(static_handler)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -186,6 +201,7 @@ async fn serve(
         provider: Arc::new(provider),
         cli: Arc::new(cli.clone()),
         cwd,
+        agent_dir: crate::config::paths::resolve_agent_dir(cli.agent_dir.as_deref())?,
     };
     let sessions = state.sessions.clone();
 
@@ -429,7 +445,7 @@ mod tests {
         let (_dir, web) = fixture();
         let router = app(Some(web));
 
-        for path in ["/api", "/api/sessions", "/api/mcp/status"] {
+        for path in ["/api", "/api/mcp/status", "/api/terminal/sessions"] {
             let response = request(router.clone(), Method::GET, path, Some("text/html")).await;
             // A path no route serves is a feature this build lacks, so the page
             // can hide it instead of showing an empty panel.
@@ -535,7 +551,11 @@ mod tests {
             "application/json"
         );
 
-        let response = request(router, Method::GET, "/api/sessions", None).await;
+        // The session catalog works with no assets and no session file.
+        let response = request(router.clone(), Method::GET, "/api/sessions", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = request(router, Method::GET, "/api/mcp/status", None).await;
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),

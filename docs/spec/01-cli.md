@@ -160,6 +160,22 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 客户端断开 SSE 不取消正在运行的 turn；落后的客户端收到 `session_ended` 后重连。
 - 事件带 `seq` 与 `sessionId`；pi-web 不消费的 `turn_start`、`turn_end`、`entry_appended`、`bash_execution_update` 不下发。
 
+#### 会话目录与历史
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `GET` | `/api/sessions` | 跨项目列出全部会话，合并运行状态 |
+| `GET` | `/api/sessions?summary=1` | 同一列表的短形状，供侧边栏首次绘制 |
+| `GET` | `/api/sessions/:id` | 会话信息、线性树、leaf、最新消息窗口与统计 |
+| `GET` | `/api/sessions/:id/context?before=&limit=` | 按 `before` 向上分页的历史窗口 |
+
+- 列表项含 `id`、`cwd`、`name`、`created`、`modified`、`messageCount`、`firstMessage`，以及 picro 增加的 `running` 与 `live`。
+- 扫描同时覆盖 `<agent-dir>/sessions` 与显式 `--session-dir`；按修改时间倒序。
+- 读不出的会话文件不静默丢弃：列表的 `broken` 数组给出路径与原因，按 id 打开时返回 `500` 与 `"code":"session_unreadable"`。
+- `sessionListVersion` 是最新会话的修改时间，供前端判断是否需要重绘。
+- 分页以 `before` 为游标，`entryIds` 与 `messages` 一一对应；`hasMore` 表示更早还有内容。
+- `limit` 上限 400，缺省 40。`tree` 是单链（picro 不支持分支），`totalActiveMs` 固定为 `0`。
+
 ---
 
 ### 4.9 首条消息的构造

@@ -6,10 +6,12 @@
  * why the page renders a loading state rather than an empty chat.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ChatWindow } from "@/components/ChatWindow";
+import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
+import { useSessionCatalog } from "@/hooks/useSessionCatalog";
 import { replaceSessionPath, sessionIdFromPath } from "@/lib/router";
 
 type Health = {
@@ -90,20 +92,63 @@ function Shell({
   initialSession: string | null;
   version: string | null;
 }) {
-  const session = useAgentSession({ cwd, sessionId: initialSession });
+  // `undefined` means "follow whatever the hook opened", which is how a session
+  // created by the first prompt reaches the URL. `null` is an explicit "New":
+  // the next prompt must create a session rather than reopen the last one.
+  const [active, setActive] = useState<string | null | undefined>(initialSession);
+  const fresh = useRef(false);
+  const catalog = useSessionCatalog();
+  const session = useAgentSession({ cwd, sessionId: active ?? null });
 
-  // The address bar follows the session, so a refresh reopens the same one.
+  // The address bar follows the open session, so a refresh reopens the same one.
+  // `active` is the choice: a session id, or `null` for a fresh one. The hook's
+  // own id fills in while the first prompt is still creating the session.
   useEffect(() => {
-    replaceSessionPath(session.sessionId);
-  }, [session.sessionId]);
+    replaceSessionPath(active === undefined ? session.sessionId : active);
+  }, [active, session.sessionId]);
+
+  // Opening a session from the sidebar switches the hook to it; starting a new
+  // one clears the id, which makes the next prompt create a session.
+  const open = (id: string) => setActive(id);
+  const startNew = () => {
+    fresh.current = true;
+    setActive(null);
+  };
+
+  // A session created by the first prompt also becomes the active one, and the
+  // sidebar has to show it without waiting for its next poll.
+  useEffect(() => {
+    if (!session.sessionId || session.sessionId === active) {
+      return;
+    }
+    // A session the first prompt created becomes the open one, unless the user
+    // just asked for a new session and it has not been created yet.
+    if (fresh.current && !session.transcript.messages.length && !session.running) {
+      return;
+    }
+    fresh.current = false;
+    setActive(session.sessionId);
+    catalog.refresh();
+  }, [session.sessionId, active, catalog, session.transcript.messages.length, session.running]);
 
   return (
-    <div className="app">
-      <ChatWindow session={session} />
-      <footer className="app-foot">
-        {version ? `picro ${version}` : "picro"}
-        {cwd ? ` · ${cwd}` : ""}
-      </footer>
+    <div className="layout">
+      <SessionSidebar
+        projects={catalog.projects}
+        broken={catalog.broken}
+        error={catalog.error}
+        loading={catalog.loading}
+        activeId={session.sessionId}
+        onNew={startNew}
+        onOpen={open}
+      />
+      <div className="app">
+        <ChatWindow session={session} />
+        <footer className="app-foot">
+          {version ? `picro ${version}` : "picro"}
+          {cwd ? ` · ${cwd}` : ""}
+        </footer>
+      </div>
     </div>
   );
 }

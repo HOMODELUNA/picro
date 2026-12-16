@@ -165,6 +165,19 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 每个会话有独立的空闲 deadline：处理任何请求或收到租约都会续期；超过 `PICRO_WEB_IDLE_TIMEOUT_MS` 且没有 turn 在运行时，actor 退出并释放会话文件锁。会话文件仍保留，可再次打开。
 - 租约不会启动会话；对未打开的会话续租返回 `{"success":true,"running":false}`。
 
+#### 设置
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `GET` | `/api/settings[?scope=user\|project&cwd=]` | 读取 `effective`（合并后的生效值）、`raw`（该文件内容）、`writable`（可写键） |
+| `PUT` | `/api/settings[?scope=...]` | 写入变更集；`null` 删除该键，其余键原样保留 |
+
+- 可写键只有 picro 真正实现的项：`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、`defaultTools`、`hideThinkingBlock`。写入其他键返回 `400` 并列出可写键，而不是静默忽略。
+- `scope=user`（默认）写 `<agent-dir>/settings.json`，与 CLI 和 TUI 共用；`scope=project` 写 `<cwd>/.pi/settings.json`，只对受信任项目生效。
+- 写入是变更集而非整文件：只为改主题发请求不会清掉 shell 配置。
+- 写入前用 picro 自己的解析器验证；解析不过的值被拒绝，文件不被改动。
+- 外观偏好（主题、字号、聊天宽度）属于浏览器，存在 `localStorage`，不经过 API——否则一台设备会覆盖另一台的显示。
+
 #### 项目目录与信任
 
 | 方法 | 路径 | 行为 |

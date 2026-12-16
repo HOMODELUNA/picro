@@ -22,6 +22,8 @@
 - Web UI 设置栏：模型选择器按 provider 分组，思考级别只列出当前模型支持的级别并显示服务端实际生效的值，工具预设可逐项开关。
 - 项目目录与信任（ticket 08）：`POST /api/cwd/validate`、`GET/POST /api/project-trust`、`GET /api/home`、`GET /api/default-cwd`。读取信任状态绝不写入决定，只有显式 `POST` 才记录；未信任项目的 settings、skills、prompt templates 与 `AGENTS.md` 不被加载。
 - Web UI 项目栏：显示当前目录与信任状态，支持输入并校验目录、显式信任/撤销信任，并说明继承自父目录的决定。
+- 设置与外观（ticket 09）：`GET/PUT /api/settings`（`scope=user|project`）读写会话默认模型、默认思考级别、默认工具预设与 `hideThinkingBlock`；只接受 picro 真正实现的键，非法值在落盘前被拒绝，未提及的键原样保留。
+- Web UI 设置面板：外观（主题/字号/聊天宽度，存于浏览器，刷新后保持）与会话默认（写入 picro 的 settings.json，与终端一致）分区展示，未实现的设置分区不显示入口。
 
 ### Changed
 

@@ -23,7 +23,39 @@
   --warn: #fcd34d;
   --user-bg: #1a2430;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  /* Set from the appearance settings; the values here are the defaults. */
+  --font-size-base: 16px;
+  --chat-max-width: 52rem;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: var(--font-size-base);
+}
+
+/*
+ * The light palette. `data-theme` is written by the appearance settings, which
+ * resolve `system` against the OS preference before setting it.
+ */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #fbfaf7;
+  --surface: #ffffff;
+  --surface-2: #f1efea;
+  --foreground: #1a1a1c;
+  --muted: #63615c;
+  --accent: #0369a1;
+  --accent-dim: #7dd3fc;
+  --border: #dcd9d2;
+  --error: #b91c1c;
+  --error-bg: #fef2f2;
+  --warn: #a16207;
+  --user-bg: #eef6fb;
+}
+
+:root[data-theme="light"] body {
+  background: var(--background);
+}
+
+:root[data-theme="light"] .code-block {
+  background: #f8f7f4;
 }
 
 * {
@@ -91,7 +123,7 @@ code {
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  max-width: 52rem;
+  max-width: var(--chat-max-width);
   width: 100%;
   margin: 0 auto;
   padding: 0 1.5rem;
@@ -105,6 +137,12 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 .chat-head {
@@ -1027,4 +1065,133 @@ code {
   margin: 0.4rem 0 0;
   color: var(--muted);
   font-size: 0.72rem;
+}
+
+/* Settings panel */
+
+.settings-panel-wrap {
+  position: relative;
+}
+
+.settings-toggle {
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.settings-toggle:hover {
+  color: var(--foreground);
+}
+
+.settings-panel {
+  position: absolute;
+  top: 2rem;
+  right: 0;
+  z-index: 20;
+  width: min(24rem, 90vw);
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  background: var(--surface-2);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+  text-align: left;
+}
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.6rem;
+}
+
+.settings-head h2 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.settings-close {
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.settings-section {
+  margin-bottom: 0.9rem;
+  padding-bottom: 0.7rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-section:last-of-type {
+  border-bottom: 0;
+}
+
+.settings-section h3 {
+  margin: 0 0 0.15rem;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.settings-note {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-bottom: 0.45rem;
+  font-size: 0.8rem;
+}
+
+.settings-row > span {
+  flex: none;
+  color: var(--muted);
+}
+
+.settings-row select,
+.settings-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  padding: 0.2rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.settings-row-tools {
+  align-items: flex-start;
+  flex-direction: column;
+}
+
+.settings-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.6rem;
+  width: 100%;
+}
+
+@media (max-width: 48rem) {
+  .settings-panel {
+    position: fixed;
+    inset: auto 0 0 0;
+    width: 100%;
+    max-height: 80vh;
+    border-radius: 0.8rem 0.8rem 0 0;
+  }
 }

@@ -1569,3 +1569,149 @@ async fn the_home_and_default_directories_are_available() {
     assert_eq!(status, 200, "{body}");
     assert!(body["cwd"].as_str().is_some(), "{body}");
 }
+
+// --- Settings (ticket 09) ---
+
+impl Server {
+    /// A settings request with a body, which `reqwest`'s JSON helper cannot send
+    /// as a PUT.
+    async fn put(&self, path: &str, body: Value) -> (u16, Value) {
+        let response = reqwest::Client::new()
+            .put(format!("{}{path}", self.base))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("request");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("body");
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn settings_read_the_effective_values_and_the_writable_list() {
+    let server = Server::start().await;
+    let (status, body) = server.get("/api/settings").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["effective"].is_object(), "{body}");
+    assert_eq!(body["effective"]["hideThinkingBlock"], json!(false));
+    let writable = body["writable"].as_array().expect("a writable list");
+    assert!(writable.contains(&json!("defaultModel")), "{body}");
+    // Appearance is the browser's, so the server does not offer it.
+    assert!(!writable.contains(&json!("theme")), "{body}");
+}
+
+#[tokio::test]
+async fn a_setting_written_through_the_api_is_read_back() {
+    let server = Server::start().await;
+
+    let (status, body) = server
+        .put(
+            "/api/settings",
+            json!({
+                "defaultProvider": "faux",
+                "defaultModel": "faux-1",
+                "defaultThinkingLevel": "high",
+                "defaultTools": ["read", "bash"],
+                "hideThinkingBlock": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["effective"]["defaultModel"], json!("faux-1"));
+    assert_eq!(body["effective"]["defaultThinkingLevel"], json!("high"));
+    assert_eq!(body["effective"]["defaultTools"], json!(["read", "bash"]));
+    assert_eq!(body["effective"]["hideThinkingBlock"], json!(true));
+
+    // A fresh read agrees, which is what a restart sees.
+    let (status, again) = server.get("/api/settings").await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["effective"], body["effective"]);
+}
+
+#[tokio::test]
+async fn an_unsupported_setting_is_refused_with_the_supported_ones() {
+    let server = Server::start().await;
+    let (status, body) = server.put("/api/settings", json!({ "theme": "dark" })).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("theme"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("defaultModel"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_setting_value_is_refused() {
+    let server = Server::start().await;
+
+    let (status, body) = server
+        .put("/api/settings", json!({ "defaultThinkingLevel": "turbo" }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("turbo"), "{body}");
+
+    let (status, body) = server
+        .put("/api/settings", json!({ "defaultTools": ["read", "teleport"] }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("teleport"), "{body}");
+
+    let (status, body) = server
+        .put("/api/settings", json!({ "hideThinkingBlock": "yes" }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+}
+
+#[tokio::test]
+async fn clearing_a_setting_returns_it_to_the_default() {
+    let server = Server::start().await;
+    server
+        .put("/api/settings", json!({ "defaultModel": "faux-1" }))
+        .await;
+
+    let (status, body) = server.put("/api/settings", json!({ "defaultModel": null })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["effective"]["defaultModel"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_project_scope_write_lands_in_the_project_file() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("a project");
+    let cwd = project.path().display().to_string();
+
+    let (status, body) = server
+        .put(
+            &format!("/api/settings?scope=project&cwd={cwd}"),
+            json!({ "hideThinkingBlock": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    let file = project.path().join(".pi").join("settings.json");
+    assert!(file.is_file(), "the project file was created");
+    let text = std::fs::read_to_string(&file).expect("read");
+    assert!(text.contains("hideThinkingBlock"), "{text}");
+
+    // The user file was not touched by a project write.
+    let (_, user) = server.get("/api/settings").await;
+    assert_eq!(user["effective"]["hideThinkingBlock"], json!(false));
+}
+
+#[tokio::test]
+async fn an_unknown_settings_scope_is_refused() {
+    let server = Server::start().await;
+    let (status, body) = server.get("/api/settings?scope=global").await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("global"), "{body}");
+}
+
+#[tokio::test]
+async fn an_empty_change_set_is_refused() {
+    let server = Server::start().await;
+    let (status, body) = server.put("/api/settings", json!({})).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("no settings"), "{body}");
+}

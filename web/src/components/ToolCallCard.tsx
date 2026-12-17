@@ -5,11 +5,15 @@
  * shows what is running, what it produced, and whether it failed — without
  * dumping a whole file read into the transcript. The output collapses to a
  * preview the user can expand.
+ *
+ * A tool's output is plain text, never Markdown: it is what a command printed or
+ * a file contained, and rendering it as Markdown would eat the asterisks, pipes
+ * and hashes the user is trying to read. A `**bold**` in a build log stays a
+ * `**bold**` in a build log.
  */
 
 import { useState } from "react";
 
-import { MarkdownBody } from "@/components/MarkdownBody";
 import { toolOutputText, type ToolCard as Card } from "@/lib/transcript";
 
 /** How much of a tool's output the collapsed card shows. */
@@ -66,7 +70,7 @@ export function ToolCallCard({ card }: { card: Card }) {
 
       {text ? (
         <div className="tool-body">
-          <MarkdownBody text={expanded ? text : shown} compact />
+          <pre className="tool-output">{expanded ? text : shown}</pre>
           {hidden > 0 && !expanded ? (
             <button type="button" className="tool-more" onClick={() => setExpanded(true)}>
               Show {hidden} more lines

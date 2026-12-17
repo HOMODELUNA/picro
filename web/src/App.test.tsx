@@ -322,6 +322,49 @@ describe("the chat page", () => {
     expect(screen.getByText("7 ms")).toBeTruthy();
   });
 
+  it("shows tool output as plain text instead of rendering markdown", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "run something{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    // What a command prints is not a document: asterisks, pipes and hashes are
+    // the text the user is reading, not emphasis, tables and headings.
+    const output = "# not a heading\n\n**not bold** and | a | b |\n  indented line";
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "make" },
+    });
+    SERVER.emit({
+      type: "tool_execution_end",
+      toolCallId: "c1",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: output }] },
+      isError: false,
+      durationMs: 9,
+    });
+
+    const card = document.querySelector(".tool-card");
+    expect(card).toBeTruthy();
+    const rendered = await waitFor(() => {
+      const node = card?.querySelector(".tool-output");
+      expect(node).toBeTruthy();
+      return node as HTMLElement;
+    });
+
+    // The text is verbatim, and nothing in it became markup.
+    expect(rendered.tagName).toBe("PRE");
+    expect(rendered.textContent).toBe(output);
+    expect(card?.querySelector("h1")).toBeNull();
+    expect(card?.querySelector("strong")).toBeNull();
+    expect(card?.querySelector("table")).toBeNull();
+  });
+
   it("renders a reopened session's tool cards where the reply made them", async () => {
     // A stored transcript has no live tool events: the call is in the assistant
     // message and the result is its own `toolResult` message. Reopening the

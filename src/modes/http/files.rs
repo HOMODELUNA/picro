@@ -149,6 +149,11 @@ impl Roots {
         self.roots.is_empty()
     }
 
+    /// Every root, longest first.
+    pub fn as_slice(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
     /// Find the root a canonical path belongs to.
     fn root_of(&self, canonical: &Path) -> Option<&PathBuf> {
         self.roots.iter().find(|root| canonical.starts_with(root))
@@ -162,20 +167,59 @@ impl Roots {
 /// inside some allowed root, which is what lets the file tree pass its own keys
 /// back without the page having to know which root they belong to.
 pub fn resolve(roots: &Roots, default_root: &Path, requested: &str) -> Result<Resolved, Refused> {
-    let relative = sanitise(requested)?;
-    let candidate = if relative.is_absolute() {
-        relative
-    } else {
-        default_root.join(relative)
-    };
+    let (relative, absolute) = sanitise(requested)?;
 
+    // Where a path can point.
+    //
+    // A request path is written the way the page knows the file: the file tree
+    // keys its entries by the path below its own project, so `Cargo.toml` means
+    // "below the open project". A client that knows the absolute path sends
+    // that instead, and the two are indistinguishable in a URL — `tmp/x` is
+    // either a folder called `tmp` inside the project or `/tmp/x`. So both are
+    // tried: every root first, then the absolute path. Nothing is loosened by
+    // this, because whichever candidate wins still has to land inside a root.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if absolute {
+        candidates.push(Path::new("/").join(&relative));
+    } else {
+        candidates.push(default_root.join(&relative));
+        for root in roots.as_slice() {
+            if root != default_root {
+                candidates.push(root.join(&relative));
+            }
+        }
+        candidates.push(Path::new("/").join(&relative));
+    }
+
+    let mut missing = false;
+    let mut refusal: Option<Refused> = None;
+    for candidate in candidates {
+        match resolve_candidate(roots, &candidate) {
+            Ok(resolved) => return Ok(resolved),
+            // Missing under one root says nothing about another, so the search
+            // goes on; the other refusals are remembered in case nothing wins.
+            Err(Refused::Missing) => missing = true,
+            Err(other) => refusal = refusal.or(Some(other)),
+        }
+    }
+    Err(match refusal {
+        // A path that existed somewhere but was refused is worth saying so,
+        // even when another candidate was simply missing.
+        Some(other) => other,
+        None if missing => Refused::Missing,
+        None => Refused::Missing,
+    })
+}
+
+/// Resolve one candidate path, checking it lies inside a root.
+fn resolve_candidate(roots: &Roots, candidate: &Path) -> Result<Resolved, Refused> {
     // A link is followed here, so what is checked below is where the path really
     // goes — the only check that survives a symlink pointing out of the project.
-    let canonical = match std::fs::canonicalize(&candidate) {
+    let canonical = match std::fs::canonicalize(candidate) {
         Ok(canonical) => canonical,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             // Distinguish "nothing there" from "a link to nothing readable".
-            return Err(if is_escaping_link(roots, &candidate) {
+            return Err(if is_escaping_link(roots, candidate) {
                 Refused::EscapingLink
             } else {
                 Refused::Missing
@@ -206,6 +250,27 @@ pub fn resolve(roots: &Roots, default_root: &Path, requested: &str) -> Result<Re
     })
 }
 
+/// The allowed root a requested project folder names.
+///
+/// The folder is canonicalised first, so a link to somewhere else is refused
+/// rather than silently granting the folder it points at.
+pub fn narrow(roots: &Roots, cwd: &str) -> Result<PathBuf, Refused> {
+    let canonical = match std::fs::canonicalize(cwd) {
+        Ok(canonical) => canonical,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Missing),
+        Err(err) => return Err(Refused::Unreadable(err.to_string())),
+    };
+    if !canonical.is_dir() {
+        return Err(Refused::Unreadable(
+            "that path is not a directory".to_string(),
+        ));
+    }
+    roots
+        .root_of(&canonical)
+        .cloned()
+        .ok_or(Refused::OutsideRoots)
+}
+
 /// Whether a path that does not exist is a link pointing outside the roots.
 fn is_escaping_link(roots: &Roots, candidate: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(candidate) else {
@@ -233,12 +298,13 @@ fn is_escaping_link(roots: &Roots, candidate: &Path) -> bool {
 ///
 /// Decoding happens once, in the caller: a second decode would let `%252e%252e`
 /// through as `..` after this check.
-fn sanitise(requested: &str) -> Result<PathBuf, Refused> {
+fn sanitise(requested: &str) -> Result<(PathBuf, bool), Refused> {
     if requested.contains('\0') || requested.contains('\\') {
         return Err(Refused::OutsideRoots);
     }
-    // An absolute request keeps its leading `/`: dropping it would silently make
-    // the path relative to the default root, which is a different file.
+    // Whether the request was written as an absolute path. It is reported
+    // rather than forced: the segments are joined without it, so the caller can
+    // try the path relative to a root as well.
     let absolute = requested.starts_with('/');
     let mut path = PathBuf::new();
     for segment in requested.split('/') {
@@ -248,10 +314,7 @@ fn sanitise(requested: &str) -> Result<PathBuf, Refused> {
             segment => path.push(segment),
         }
     }
-    if absolute {
-        path = Path::new("/").join(path);
-    }
-    Ok(path)
+    Ok((path, absolute))
 }
 
 /// One entry of a directory listing.

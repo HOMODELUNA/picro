@@ -27,6 +27,8 @@ type FakeServer = {
   /** Open streams so far, and how many were closed. */
   streams: number;
   closedStreams: number;
+  /** Messages a stored session answers with, which is what a reload renders. */
+  sessionMessages: unknown[];
 };
 
 const SERVER: FakeServer = {
@@ -36,12 +38,14 @@ const SERVER: FakeServer = {
   fail: () => undefined,
   streams: 0,
   closedStreams: 0,
+  sessionMessages: [],
 };
 
 function installServer() {
   SERVER.calls = [];
   SERVER.streams = 0;
   SERVER.closedStreams = 0;
+  SERVER.sessionMessages = [];
 
   let listener: ((event: MessageEvent<string>) => void) | null = null;
   let reportError: ((event: Event) => void) | null = null;
@@ -101,7 +105,7 @@ function installServer() {
       if (url.startsWith("/api/sessions/") && !url.includes("/context")) {
         return json({
           info: { id: "session-1", cwd: "/work", name: null, modified: "", messageCount: 0, firstMessage: null },
-          context: { messages: [], entryIds: [], oldestEntryId: null, hasMore: false },
+          context: { messages: SERVER.sessionMessages, entryIds: [], oldestEntryId: null, hasMore: false },
           leafId: null,
         });
       }
@@ -316,6 +320,105 @@ describe("the chat page", () => {
 
     expect(await screen.findByText("fn main() {}")).toBeTruthy();
     expect(screen.getByText("7 ms")).toBeTruthy();
+  });
+
+  it("renders a reopened session's tool cards where the reply made them", async () => {
+    // A stored transcript has no live tool events: the call is in the assistant
+    // message and the result is its own `toolResult` message. Reopening the
+    // session must still show the cards inside the reply, in order, with their
+    // outcomes — not as a separate pile under the transcript.
+    SERVER.sessionMessages = [
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "why" },
+          { type: "text", text: "Before the call." },
+          { type: "toolCall", id: "t1", name: "read", arguments: { path: "Cargo.toml" } },
+        ],
+        stopReason: "toolUse",
+      },
+      {
+        role: "toolResult",
+        toolCallId: "t1",
+        toolName: "read",
+        content: [{ type: "text", text: "the cargo manifest" }],
+        isError: false,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "After the call." }],
+        stopReason: "stop",
+      },
+    ];
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    await screen.findByText("After the call.");
+    expect(screen.getByText("Before the call.")).toBeTruthy();
+    // The result reached the card, which is the only place it is shown.
+    expect(screen.getByText("the cargo manifest")).toBeTruthy();
+    expect(screen.getByText("Cargo.toml")).toBeTruthy();
+
+    const scroll = document.querySelector(".chat-scroll") as HTMLElement;
+    const text = scroll.textContent ?? "";
+    expect(text.indexOf("Before the call.")).toBeLessThan(text.indexOf("read"));
+    expect(text.indexOf("read")).toBeLessThan(text.indexOf("After the call."));
+    expect(document.querySelectorAll(".message-assistant .tool-card").length).toBe(1);
+    expect(document.querySelector(".chat-scroll > .tool-cards")).toBeNull();
+  });
+
+  it("keeps each tool card between the text blocks that surround it", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "do two things{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "message_start",
+      message: { role: "assistant", content: [], stopReason: "pending" },
+    });
+
+    // A reply that thinks, answers, calls a tool twice, and answers again. The
+    // page must read in that order: a pile of cards below a pile of text is a
+    // torn transcript.
+    const content = [
+      { type: "thinking" as const, thinking: "considering" },
+      { type: "text" as const, text: "First step." },
+      { type: "toolCall" as const, id: "c1", name: "read", arguments: { path: "a.txt" } },
+      { type: "toolCall" as const, id: "c2", name: "bash", arguments: { command: "ls" } },
+      { type: "text" as const, text: "Second step." },
+    ];
+    SERVER.emit({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending" } });
+    SERVER.emit({
+      type: "message_end",
+      message: { role: "assistant", content, stopReason: "stop" },
+    });
+    for (const [id, name] of [["c1", "read"], ["c2", "bash"]] as const) {
+      SERVER.emit({ type: "tool_execution_start", toolCallId: id, toolName: name });
+      SERVER.emit({
+        type: "tool_execution_end",
+        toolCallId: id,
+        toolName: name,
+        result: { content: [{ type: "text", text: `${name} output` }] },
+        isError: false,
+        durationMs: 3,
+      });
+    }
+
+    await screen.findByText("Second step.");
+    const body = document.querySelector(".message-assistant .message-body");
+    expect(body).toBeTruthy();
+    const textOf = (body as HTMLElement).textContent ?? "";
+    expect(textOf.indexOf("First step.")).toBeLessThan(textOf.indexOf("read"));
+    expect(textOf.indexOf("read")).toBeLessThan(textOf.indexOf("bash"));
+    expect(textOf.indexOf("bash")).toBeLessThan(textOf.indexOf("Second step."));
+    expect(textOf.indexOf("Show thinking")).toBeLessThan(textOf.indexOf("First step."));
+    // The cards are inside the reply, not in a separate pile below it.
+    expect(document.querySelectorAll(".message-assistant .tool-card").length).toBe(2);
+    expect(document.querySelector(".chat-scroll > .tool-cards")).toBeNull();
   });
 
   it("says when the event stream dropped and clears the warning once it reconnects", async () => {

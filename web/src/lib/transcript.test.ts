@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import type { AgentWireEvent, AssistantMessage } from "../api/types";
-import { emptyTranscript, reduce, toolOutputText } from "./transcript";
+import {
+  calledToolIds,
+  emptyTranscript,
+  reduce,
+  toolCards,
+  toolOutputText,
+} from "./transcript";
 
 function assistant(content: AssistantMessage["content"], stopReason = "stop"): AssistantMessage {
   return { role: "assistant", content, stopReason };
@@ -179,6 +185,81 @@ describe("reduce", () => {
       },
     });
     expect(state.tools).toEqual({});
+  });
+});
+
+describe("toolCards", () => {
+  it("folds a stored tool result into a card for its call", () => {
+    const state = {
+      ...emptyTranscript(),
+      messages: [
+        {
+          role: "toolResult" as const,
+          toolCallId: "c1",
+          toolName: "read",
+          content: [{ type: "text", text: "the file" }],
+          isError: false,
+        },
+      ],
+    };
+    const cards = toolCards(state);
+    expect(cards.c1).toMatchObject({ toolName: "read", done: true, isError: false });
+    expect(toolOutputText(cards.c1.result)).toBe("the file");
+  });
+
+  it("prefers live state for a call the stream reported", () => {
+    const state = {
+      ...emptyTranscript(),
+      messages: [
+        {
+          role: "toolResult" as const,
+          toolCallId: "c1",
+          toolName: "read",
+          content: [{ type: "text", text: "stored" }],
+          isError: false,
+        },
+      ],
+      tools: {
+        c1: {
+          toolCallId: "c1",
+          toolName: "read",
+          args: { path: "a.txt" },
+          result: { content: [{ type: "text", text: "live" }] },
+          isError: true,
+          durationMs: 5,
+          done: true,
+        },
+      },
+    };
+    const cards = toolCards(state);
+    expect(toolOutputText(cards.c1.result)).toBe("live");
+    expect(cards.c1.isError).toBe(true);
+    expect(cards.c1.durationMs).toBe(5);
+  });
+
+  it("names every call in the order the replies made them", () => {
+    const messages = [
+      {
+        role: "assistant" as const,
+        content: [
+          { type: "text" as const, text: "one" },
+          { type: "toolCall" as const, id: "a", name: "read", arguments: {} },
+          { type: "toolCall" as const, id: "b", name: "bash", arguments: {} },
+        ],
+      },
+      {
+        role: "assistant" as const,
+        content: [{ type: "toolCall" as const, id: "c", name: "read", arguments: {} }],
+      },
+    ];
+    expect(calledToolIds(messages, null)).toEqual(["a", "b", "c"]);
+    // The streaming reply's own calls count too: their cards are already drawn.
+    expect(
+      calledToolIds(messages, {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "d", name: "read", arguments: {} }],
+      }),
+    ).toEqual(["a", "b", "c", "d"]);
   });
 });
 

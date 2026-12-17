@@ -14,6 +14,7 @@ import { SettingsPanel, type PreferenceState } from "@/components/SettingsPanel"
 import { SettingsBar } from "@/components/SettingsBar";
 import { ToolCallCard } from "@/components/ToolCallCard";
 import type { SessionController } from "@/hooks/useAgentSession";
+import { calledToolIds, toolCards } from "@/lib/transcript";
 import type { AppearanceStore } from "@/hooks/useAppearance";
 import type { Project } from "@/hooks/useProject";
 import type { Settings } from "@/hooks/useSessionSettings";
@@ -70,6 +71,11 @@ export function ChatWindow({
   const [draft, setDraft] = useState("");
   const { transcript } = session;
   const end = useStickToBottom(transcript);
+  // A tool call renders inside the reply that made it, so a card only appears
+  // here when no message names it — a call whose reply has not arrived yet.
+  const cards = toolCards(transcript);
+  const named = new Set(calledToolIds(transcript.messages, transcript.streaming));
+  const orphans = transcript.toolOrder.filter((id) => !named.has(id));
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
@@ -156,11 +162,11 @@ export function ChatWindow({
         ) : null}
 
         {transcript.messages.map((message, index) => (
-          <MessageView key={`${message.role}-${index}`} message={message} />
+          <MessageView key={`${message.role}-${index}`} message={message} cards={cards} />
         ))}
 
         {transcript.streaming ? (
-          <MessageView message={transcript.streaming} streaming />
+          <MessageView message={transcript.streaming} streaming cards={cards} />
         ) : null}
 
         {session.waiting && !transcript.streaming ? (
@@ -169,10 +175,10 @@ export function ChatWindow({
           </p>
         ) : null}
 
-        {transcript.toolOrder.length > 0 ? (
+        {orphans.length > 0 ? (
           <div className="tool-cards">
-            {transcript.toolOrder.map((id) => (
-              <ToolCallCard key={id} card={transcript.tools[id]} />
+            {orphans.map((id) => (
+              <ToolCallCard key={id} card={cards[id] ?? transcript.tools[id]} />
             ))}
           </div>
         ) : null}

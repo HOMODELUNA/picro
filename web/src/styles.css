@@ -512,7 +512,12 @@ code {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  margin: 0 0 1rem;
+  margin: 0 0 0.75rem;
+}
+
+/* A card inside a reply sits between the blocks that surround it. */
+.message-body .tool-cards:last-child {
+  margin-bottom: 0;
 }
 
 .tool-card {

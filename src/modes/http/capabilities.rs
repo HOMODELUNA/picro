@@ -38,12 +38,6 @@ pub const MISSING: &[Missing] = &[
         plural: false,
     },
     Missing {
-        key: "terminal",
-        name: "The terminal",
-        prefixes: &["terminal"],
-        plural: false,
-    },
-    Missing {
         key: "mcp",
         name: "MCP",
         prefixes: &["mcp"],
@@ -106,6 +100,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("settings", "Change the session defaults"),
     ("appearance", "Theme, font size, and chat width"),
     ("files", "Browse the project's files and preview them"),
+    ("terminal", "Run a shell in the project's folder"),
 ];
 
 /// The capability a path below `/api` belongs to, when it is missing.
@@ -197,6 +192,9 @@ mod tests {
             "capabilities",
             "files/src/main.rs",
             "file-index",
+            "terminal",
+            "terminal/0123456789abcdef0123456789abcdef",
+            "terminal/0123456789abcdef0123456789abcdef/events",
         ] {
             assert!(missing_for(path).is_none(), "{path} was gated off");
         }

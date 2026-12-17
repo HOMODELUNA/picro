@@ -282,3 +282,15 @@ export type FileIndex = {
   entries: Array<{ path: string; name: string; isDir: boolean }>;
   truncated: boolean;
 };
+
+/** A shell started for the page, and the folder it runs in. */
+export type TerminalSession = {
+  id: string;
+  cwd: string;
+};
+
+/** One frame of `GET /api/terminal/:id/events`. */
+export type TerminalWireEvent =
+  | { type: "output"; data: string; offset: number }
+  | { type: "exit"; exitCode: number }
+  | { type: "closed" };

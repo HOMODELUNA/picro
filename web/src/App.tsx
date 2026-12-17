@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { ChatWindow } from "@/components/ChatWindow";
 import { FilePanel } from "@/components/FilePanel";
+import { TerminalPanel } from "@/components/TerminalPanel";
 import { UnknownPage, UnsupportedPage } from "@/components/UnsupportedPage";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
@@ -180,6 +181,15 @@ function Shell({
   const capabilities = useCapabilities();
   // The tree follows the folder; a build without the file explorer never mounts it.
   const files = useFileTree(project.cwd, capabilities.supports("files"));
+  // The terminal is a dock below the chat, opened on request and bound to the
+  // project the page is showing.
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const terminalEnabled = capabilities.supports("terminal");
+  useEffect(() => {
+    if (!terminalEnabled) {
+      setTerminalOpen(false);
+    }
+  }, [terminalEnabled]);
 
   // The address bar follows the open session, so a refresh reopens the same one.
   // `active` is the choice: a session id, or `null` for a fresh one. The hook's
@@ -232,9 +242,24 @@ function Shell({
           preferences={preferences}
           appearance={appearance}
         />
+        {terminalOpen && terminalEnabled ? (
+          <TerminalPanel cwd={project.cwd} onClose={() => setTerminalOpen(false)} />
+        ) : null}
         <footer className="app-foot">
-          {version ? `picro ${version}` : "picro"}
-          {cwd ? ` · ${cwd}` : ""}
+          <span className="app-foot-meta">
+            {version ? `picro ${version}` : "picro"}
+            {cwd ? ` · ${cwd}` : ""}
+          </span>
+          {terminalEnabled ? (
+            <button
+              type="button"
+              className="terminal-toggle"
+              aria-pressed={terminalOpen}
+              onClick={() => setTerminalOpen((open) => !open)}
+            >
+              Terminal
+            </button>
+          ) : null}
         </footer>
       </div>
     </div>

@@ -305,7 +305,7 @@ impl Cli {
             if self.print {
                 return Err(AppError::argument("--print cannot be used with --mode rpc"));
             }
-            if !self.message_args().next().is_none() {
+            if self.message_args().next().is_some() {
                 return Err(AppError::argument(
                     "--mode rpc reads commands from stdin and takes no prompt argument",
                 ));
@@ -318,7 +318,7 @@ impl Cli {
                     "--print cannot be used with --mode http",
                 ));
             }
-            if !self.message_args().next().is_none() {
+            if self.message_args().next().is_some() {
                 return Err(AppError::argument("--mode http takes no prompt argument"));
             }
         }

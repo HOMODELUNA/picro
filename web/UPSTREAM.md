@@ -4,9 +4,9 @@ The `web/` project is the picro Web UI frontend.
 
 - Upstream reference: pi-web `0.22.2` (see `wang/plan-webui.md`).
 - pi baseline: `1.10.0`.
-- Current state: ticket 04 — the chat shell. A session can be created, prompted,
-  streamed, and stopped; tool calls render as cards; the session id lives in the
-  URL.
+- Current state: tickets 01–13. Chat, sessions, models/tools, projects and
+  trust, settings, capabilities, the file explorer, and the terminal dock are
+  implemented; Git and worktrees remain ticket 14.
 
 ## Why the components are not copied verbatim
 
@@ -36,7 +36,9 @@ ticket's verification: no Node built-in, no `next/`, no pi SDK.
 | `src/lib/highlight.ts` | `hooks/usePrismLanguages.ts`, `lib/prism-languages.ts` | Rewritten: a fixed language set instead of a runtime-loaded one |
 | `src/lib/router.ts` | `next/navigation` | New: History API for one route |
 | `src/api/client.ts`, `src/api/types.ts` | `lib/api-types.ts`, `lib/agent-events.ts` | Rewritten against `docs/spec/01-cli.md` section 4.8 |
-| `src/styles.css` | `app/globals.css` (3417 lines) | Rewritten: the chat page only, with pi-web's colour and spacing language |
+| `src/components/FilePanel.tsx`, `src/hooks/useFileTree.ts` | file explorer components | Rewritten against picro's file API; lazy directory tree, search, preview |
+| `src/components/TerminalPanel.tsx` | `components/TerminalPanel.tsx` | Rewritten against picro's terminal API with `@xterm/xterm` and `@xterm/addon-fit`; no pi SDK or Node built-ins |
+| `src/styles.css` | `app/globals.css` (3417 lines) | Rewritten for the features implemented here, with pi-web's colour and spacing language |
 
 Nothing from pi-web is copied yet, so its MIT notice is not reproduced here. Once
 a file is copied verbatim, record it above with its original path and add the
@@ -45,8 +47,8 @@ upstream MIT notice alongside it.
 ## Known differences from pi-web
 
 - No KaTeX or Mermaid rendering; maths and diagrams show as their source.
-- No session sidebar, model picker, settings, file explorer, terminal, or Git
-  panels — tickets 05 and later.
+- No Git/worktree panels yet (ticket 14). The file explorer and terminal dock are
+  written in pi-web's layout and vocabulary rather than copied.
 - No message editing, fork, or `/tree`; picro has no such API.
 - Tool cards show text output; image results are not rendered yet.
 - The composer queues a follow-up while a turn runs instead of steering, because

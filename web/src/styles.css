@@ -2,10 +2,9 @@
  * The chat page.
  *
  * pi-web's CSS is a 3400-line stylesheet tied to its sidebar, settings and
- * terminal panels, none of which this slice has. Rather than copy it and delete
- * most of it, this file styles the parts the page actually renders; the design
- * language (colours, spacing, monospace code) follows pi-web so the later
- * tickets can adopt its components without a visual rewrite.
+ * optional panels. Rather than copy it and delete most of it, this file styles
+ * the parts the page actually renders; the design language (colours, spacing,
+ * monospace code) follows pi-web so the panels look like one product.
  */
 
 :root {
@@ -130,13 +129,36 @@ code {
 }
 
 .app-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
   padding: 0.5rem 1.5rem;
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 0.75rem;
+}
+
+.app-foot-meta {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.terminal-toggle {
+  flex: none;
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.terminal-toggle[aria-pressed="true"] {
+  border-color: var(--accent-dim);
+  color: var(--accent);
 }
 
 .chat-head-actions {
@@ -1395,4 +1417,84 @@ code {
   .file-panel {
     display: none;
   }
+}
+
+
+/* Terminal dock */
+
+.terminal-panel {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 100%;
+  max-width: var(--chat-max-width);
+  height: 17rem;
+  margin: 0 auto;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.terminal-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.9rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.75rem;
+}
+
+.terminal-head h2 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.terminal-cwd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.terminal-status {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.terminal-running {
+  color: var(--accent);
+}
+
+.terminal-error {
+  margin: 0;
+  padding: 0.35rem 0.9rem;
+  color: var(--error);
+  background: var(--error-bg);
+  font-size: 0.75rem;
+}
+
+.terminal-close {
+  flex: none;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.terminal-surface {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0.25rem 0.5rem;
+}
+
+.terminal-surface .xterm {
+  height: 100%;
 }

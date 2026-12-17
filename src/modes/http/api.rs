@@ -20,7 +20,7 @@ use super::files;
 use super::models;
 use super::preferences;
 use super::project;
-use super::session::{self, Replay};
+use super::session::{self, Replay, SessionHandle};
 use super::session_detail;
 use crate::config::Diagnostics;
 use crate::config::trust::TrustContext;
@@ -80,7 +80,7 @@ pub async fn capabilities() -> Response {
     json_response(StatusCode::OK, super::capabilities::to_json())
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub(super) fn json_response(status: StatusCode, body: Value) -> Response {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -129,7 +129,7 @@ async fn settings(
 /// The roots are the working directories of the sessions this server knows about
 /// plus its own: a request can name a path, never a root, so the set of readable
 /// folders is decided by what the user opened rather than by what they asked for.
-fn file_roots(state: &AppState) -> (files::Roots, std::path::PathBuf) {
+pub(super) fn file_roots(state: &AppState) -> (files::Roots, std::path::PathBuf) {
     let mut candidates = vec![state.cwd.clone()];
     for id in state.sessions.ids() {
         if let Some(handle) = state.sessions.get(&id) {
@@ -173,6 +173,9 @@ pub async fn read_file(
 /// The shared body of both file routes.
 async fn read_file_at(state: AppState, path: String, query: FileQuery) -> Response {
     let requested = match percent_encoding::percent_decode_str(&path).decode_utf8() {
+        // The root of the folder is an empty request, not `/`: `/` names the
+        // filesystem root, which is never inside a root.
+        Ok(decoded) if decoded.is_empty() => String::new(),
         // A wildcard route strips the leading `/`, so a client asking for an
         // absolute path arrives as `tmp/x` rather than `/tmp/x`. Restoring it is
         // what keeps the request absolute instead of silently relative to the
@@ -704,9 +707,23 @@ pub async fn session_context(
 /// The catalog is the only authority: a caller-supplied id is a session id, never
 /// a path, so no request can read a file outside the session directories.
 fn resolve(state: &AppState, id: &str) -> Result<std::path::PathBuf, Response> {
+    resolve_stored(state, id, "request_failed").map(|stored| stored.path)
+}
+
+/// A stored session: its file, and the folder it was opened in.
+struct Stored {
+    path: std::path::PathBuf,
+    cwd: String,
+}
+
+/// Find a stored session by id, with the working directory its header records.
+fn resolve_stored(state: &AppState, id: &str, code: &'static str) -> Result<Stored, Response> {
     let catalog = catalog::scan(&state.agent_dir, state.cli.session_dir.as_deref());
     if let Some(session) = catalog.sessions.iter().find(|session| session.id == id) {
-        return Ok(session.path.clone());
+        return Ok(Stored {
+            path: session.path.clone(),
+            cwd: session.cwd.clone(),
+        });
     }
     if let Some(broken) = catalog.broken.iter().find(|broken| {
         broken
@@ -716,7 +733,66 @@ fn resolve(state: &AppState, id: &str) -> Result<std::path::PathBuf, Response> {
     }) {
         return Err(session_unreadable(id, &broken.error.clone()));
     }
-    Err(error(StatusCode::NOT_FOUND, "Session not found"))
+    Err(error_with_code(
+        StatusCode::NOT_FOUND,
+        "Session not found",
+        code,
+    ))
+}
+
+/// The actor behind a session id, started from its file when it has none.
+///
+/// A session lives on disk long after its actor stopped, and the page reopens one
+/// by id alone: switching to it in the sidebar, reloading the tab, or following a
+/// link. Without this, a reopened session had working history and a dead chat:
+/// the event stream answered `404` and `prompt` was refused, which the page could
+/// only report as "Session not found".
+///
+/// The stored session's own `cwd` is used, not the server's: a session belongs to
+/// the project it was started in, and its file records it.
+///
+/// `code` labels the 404 for a session that exists nowhere; a prompt is refused
+/// with its own `prompt_rejected`, so the page can tell a lost session from a
+/// failed turn.
+async fn agent_handle(
+    state: &AppState,
+    id: &str,
+    code: &'static str,
+) -> Result<SessionHandle, Response> {
+    if let Some(handle) = state.sessions.get(id) {
+        return Ok(handle);
+    }
+    let stored = resolve_stored(state, id, code)?;
+    let cwd = std::path::PathBuf::from(&stored.cwd);
+    if !cwd.is_dir() {
+        return Err(error_with_code(
+            StatusCode::CONFLICT,
+            format!("the session's folder does not exist: {}", cwd.display()),
+            "cwd_missing",
+        ));
+    }
+
+    let opened = state
+        .sessions
+        .open_or_start(id, || session::Open {
+            cli: &state.cli,
+            provider: state.provider.clone(),
+            file: Some(stored.path.clone()),
+            cwd: Some(cwd.clone()),
+            idle_timeout: state.idle_timeout,
+        })
+        .await;
+
+    match opened {
+        Ok(handle) => Ok(handle),
+        // Another picro process, or the TUI, holds the file: the session exists
+        // and is running, just not here, so the reason is worth stating.
+        Err(err) => Err(error_with_code(
+            StatusCode::CONFLICT,
+            err.to_string(),
+            "session_busy",
+        )),
+    }
 }
 
 /// A session file that exists but cannot be read.
@@ -865,15 +941,9 @@ pub async fn command(
         Err(response) => return response,
     };
 
-    let handle = match state.sessions.get(&id) {
-        Some(handle) => handle,
-        None => {
-            return error_with_code(
-                StatusCode::NOT_FOUND,
-                "Session not found",
-                prompt_rejected(&body),
-            );
-        }
+    let handle = match agent_handle(&state, &id, prompt_rejected(&body)).await {
+        Ok(handle) => handle,
+        Err(response) => return response,
     };
 
     match handle.send(&name, fields).await {
@@ -890,7 +960,10 @@ pub async fn command(
 
 /// `GET /api/agent/:id`: the session's state.
 pub async fn state(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
-    let Some(handle) = state.sessions.get(&id) else {
+    // A page polls a stored session before it prompts it, so this route reopens
+    // one as well: `running: false` for a session that merely has no actor yet
+    // told the page the session was gone.
+    let Some(handle) = agent_handle(&state, &id, "request_failed").await.ok() else {
         return json_response(StatusCode::OK, json!({ "running": false }));
     };
 
@@ -943,8 +1016,13 @@ pub async fn lease(State(state): State<AppState>, AxumPath(id): AxumPath<String>
 /// keeps reading: dropping this response drops the subscription. The turn keeps
 /// running either way, because it belongs to the actor, not to the stream.
 pub async fn events(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
-    let Some(handle) = state.sessions.get(&id) else {
-        return error(StatusCode::NOT_FOUND, "Session not found");
+    // Reloading the page reconnects to a session that is on disk and may have no
+    // actor: answering 404 would stop `EventSource`, which is what made a
+    // reopened session look dead. The stream is the page's only live channel,
+    // so it opens the session rather than reporting it missing.
+    let handle = match agent_handle(&state, &id, "request_failed").await {
+        Ok(handle) => handle,
+        Err(response) => return response,
     };
     let subscriber = handle.events();
     let session_id = handle.id.clone();
@@ -1094,6 +1172,14 @@ fn parse_body(bytes: &Bytes) -> Result<Map<String, Value>, Response> {
             "Request body must be a JSON object",
         )),
     }
+}
+
+/// Read a request body as a JSON object.
+///
+/// The terminal routes take the same envelope rules as the agent ones, so the
+/// two cannot drift into different answers for the same malformed body.
+pub(super) fn read_json_body(bytes: &Bytes) -> Result<Map<String, Value>, Response> {
+    parse_body(bytes)
 }
 
 /// A command name with the fields the control layer dispatches.

@@ -19,6 +19,8 @@ mod project;
 mod session;
 mod session_detail;
 mod sse;
+mod terminal;
+mod terminal_api;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,6 +68,10 @@ pub struct AppState {
     /// server's behaviour is fixed at startup and a test can run two servers with
     /// different timeouts in one process.
     pub(crate) idle_timeout: std::time::Duration,
+    /// The shells pages have open, and how long one may sit unwatched.
+    pub(crate) terminals: Arc<terminal_api::Terminals>,
+    /// How long a terminal with no page watching is kept.
+    pub(crate) terminal_grace: std::time::Duration,
 }
 
 /// Build the router with the default loopback host policy.
@@ -114,6 +120,8 @@ fn state_for(
         agent_dir: crate::config::paths::resolve_agent_dir(None)
             .unwrap_or_else(|_| PathBuf::from(".pi")),
         idle_timeout: session::IDLE_TIMEOUT,
+        terminals: Arc::new(terminal_api::Terminals::new()),
+        terminal_grace: terminal::RECONNECT_GRACE,
     }
 }
 
@@ -179,6 +187,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions", get(api::sessions))
         .route("/api/sessions/{id}", get(api::session_detail))
         .route("/api/sessions/{id}/context", get(api::session_context))
+        .route("/api/terminal", post(terminal_api::create))
+        .route(
+            "/api/terminal/{id}",
+            get(terminal_api::detail)
+                .post(terminal_api::command)
+                .delete(terminal_api::delete),
+        )
+        .route("/api/terminal/{id}/events", get(terminal_api::events))
         .fallback(static_handler)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -229,6 +245,11 @@ async fn serve(
 
     eprintln!("picro: Web UI listening on http://{address}");
 
+    let terminal_grace = std::env::var("PICRO_WEB_TERMINAL_GRACE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(terminal::RECONNECT_GRACE);
     let state = AppState {
         assets,
         bind_host: settings.host.clone(),
@@ -238,15 +259,43 @@ async fn serve(
         cwd,
         agent_dir: crate::config::paths::resolve_agent_dir(cli.agent_dir.as_deref())?,
         idle_timeout: session::idle_timeout(),
+        terminals: Arc::new(terminal_api::Terminals::new()),
+        terminal_grace,
     };
     let sessions = state.sessions.clone();
+    let terminals = state.terminals.clone();
+    let reaper = spawn_terminal_reaper(terminals.clone(), state.terminal_grace);
 
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|err| AppError::runtime(format!("HTTP server failed: {err}")))?;
+    reaper.abort();
     sessions.close_all();
+    terminals.close_all();
     Ok(())
+}
+
+/// Close the terminals no page has watched for `grace`.
+///
+/// A shell outlives a page reload by `grace`, so a reconnect keeps its screen; a
+/// tab that is gone for good leaves no shell behind. A shell running a program in
+/// the foreground is kept, because closing it would kill the work rather than the
+/// reader.
+fn spawn_terminal_reaper(
+    terminals: Arc<terminal_api::Terminals>,
+    grace: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // A short pass keeps a `PICRO_WEB_TERMINAL_GRACE_MS` test prompt, and a
+        // long grace in production costs a card of work per tick.
+        let tick = (grace / 4).max(std::time::Duration::from_millis(50));
+        let mut timer = tokio::time::interval(tick);
+        loop {
+            timer.tick().await;
+            terminals.registry().reap(grace);
+        }
+    })
 }
 
 async fn shutdown_signal() {
@@ -490,11 +539,7 @@ mod tests {
         let router = app(Some(web));
 
         // A path belonging to a feature this build lacks says so.
-        for path in [
-            "/api/mcp/status",
-            "/api/terminal/sessions",
-            "/api/git/status",
-        ] {
+        for path in ["/api/mcp/status", "/api/git/status"] {
             let response = request(router.clone(), Method::GET, path, Some("text/html")).await;
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
             assert_eq!(

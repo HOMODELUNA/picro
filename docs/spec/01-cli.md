@@ -142,6 +142,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 默认只监听回环地址，并校验回环绑定下的 `Host`。
 - `PICRO_WEB_HEARTBEAT_MS` 覆盖 SSE 心跳间隔（默认 30000），供端到端测试观察心跳。
 - `PICRO_WEB_IDLE_TIMEOUT_MS` 覆盖会话空闲回收超时（默认 600000，即 10 分钟；`0` 关闭回收）。
+- `PICRO_WEB_TERMINAL_GRACE_MS` 覆盖无人观看终端的保留时间（默认 120000，即 2 分钟）。
 
 #### 聊天 API
 
@@ -194,6 +195,25 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 文本文件在 1 MiB 以内返回内容；更大的文件返回 `413` 与 `"code":"too_large"`。含 NUL 或非 UTF-8 的文件按二进制处理，只返回大小，不回传字节。
 - `file-index` 跳过 `node_modules`、`target`、`dist`、`.git` 等目录，条目上限 20000，超出时 `truncated` 为 `true`。
 - 本切片**只读**：上传、编辑、删除与文件监听都不在其中。
+
+#### 集成终端
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `POST` | `/api/terminal` | 在项目目录启动一个 pty shell，返回 `{id,cwd}` |
+| `GET` | `/api/terminal/:id` | 查询终端所在目录；已关闭或不存在返回 `404` 与 `"code":"terminal_expired"` |
+| `POST` | `/api/terminal/:id` | `{type:"input",data}` 写入按键，或 `{type:"resize",cols,rows}` 调整窗口 |
+| `DELETE` | `/api/terminal/:id` | 关闭终端与 shell；对已关闭的 id 幂等返回成功 |
+| `GET` | `/api/terminal/:id/events` | `text/event-stream` 输出流：`output`、`exit`、`closed` |
+
+- 终端 id 为 32 位小写十六进制；创建时可由页面指定 `id`，同一 id 且同一目录会复用已有 shell（刷新页面可重连），目录不同返回 `409` 与 `"code":"terminal_conflict"`。
+- **可启动范围**与文件 API 相同：`cwd` 必须落在服务器允许的目录根内，否则返回 `403`；缺少目录返回 `400` 与 `"code":"cwd_missing"`。
+- shell 取 `$SHELL`，其次 passwd 条目，最后 `/bin/sh`，以登录 shell 启动；`TERM=xterm-256color`、`COLORTERM=truecolor`。
+- 启动前移除 `AI_AGENT`、`PI_*` 等代理运行时变量，并按名称移除 `<PROVIDER>_API_KEY`、`*_API_KEY_FILE` 与 `PI_WEB_PASSWORD`，不让终端继承服务器凭据。
+- 输入单次上限 64 KiB，超出返回 `413`；`cols`/`rows` 钳制到 2–1000，缺省 80×24。
+- 输出帧带 `id:`（字节偏移）；重连时用 `Last-Event-ID` 或 `?after=` 续传，偏移已滑出回放窗口时重发当前窗口（上限 128 KiB）让页面重绘。
+- 每个终端使用独立的有界广播通道与独立 SSE 任务，输出不会阻塞聊天事件流；读得慢的客户端只丢自己的帧。
+- 没有任何页面订阅的终端在 `PICRO_WEB_TERMINAL_GRACE_MS`（默认 120 秒）后回收；前台仍有程序在跑的 shell 保留。服务器退出时关闭全部终端并结束其进程组，页面卸载时服务端以流断开为信号开始计时。
 
 #### 项目目录与信任
 

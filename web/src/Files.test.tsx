@@ -201,6 +201,10 @@ describe("the file panel", () => {
     const dir = await screen.findByRole("button", { name: /src/ });
     expect(dir.className).toContain("file-dir");
     expect(screen.getByRole("button", { name: /README\.md/ })).toBeTruthy();
+    // The root of the tree is `/api/files` with no suffix: a trailing slash
+    // matches no route and would show as an unknown-route error.
+    expect(CONTROL.requests).toContain("/api/files");
+    expect(CONTROL.requests.some((url) => url.startsWith("/api/files/"))).toBe(false);
   });
 
   it("loads a directory's children when it is opened", async () => {

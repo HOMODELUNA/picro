@@ -603,11 +603,7 @@ async fn a_body_that_is_not_a_json_object_is_refused() {
 #[tokio::test]
 async fn api_paths_outside_this_slice_answer_unsupported() {
     let server = Server::start().await;
-    for path in [
-        "/api/terminal/sessions",
-        "/api/mcp/status",
-        "/api/git/status",
-    ] {
+    for path in ["/api/mcp/status", "/api/git/status"] {
         let (status, body) = server.get(path).await;
         assert_eq!(status, 501, "{path}: {body}");
         assert_eq!(body["code"], json!("unsupported"), "{path}");
@@ -1075,11 +1071,97 @@ async fn an_idle_session_is_reaped_and_a_lease_keeps_it_alive() {
             .any(|session| session["id"] == json!(id) && session["live"] == json!(true));
         assert!(!still_live, "an idle session is reaped: {body}");
 
-        // The session is still on disk, so reopening it works.
+        // The session is still on disk, and reopening it gives a live actor
+        // again: a reaped session is not a dead one.
         let (status, body) = server.get(&format!("/api/agent/{id}")).await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["running"], json!(false));
+        assert_eq!(body["running"], json!(true), "{body}");
     }
+}
+
+// --- Reopening a stored session (tickets 04, 05, 06) ---
+
+#[tokio::test]
+async fn a_stored_session_is_reopened_by_its_id() {
+    let server = Server::start_with(Duration::from_millis(40)).await;
+    let project = server.project_with_files();
+    // A session written to disk and never opened by this server: what a page
+    // finds after a restart, or when it follows a link to an older session.
+    let id = server.write_session(project.path(), 2);
+
+    // The state route reads through to the reopened session instead of claiming
+    // it is not running, which is what the page polls before its first prompt.
+    let (status, body) = server.get(&format!("/api/agent/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"], json!(true), "{body}");
+    assert!(body["state"]["model"].is_object(), "{body}");
+
+    // The event stream opens the same session rather than answering 404: a
+    // closed stream is what made a reopened chat look dead in the page.
+    let mut events = Events::open(&server, &id).await;
+    let (connected, _) = events.until("connected").await;
+    assert_eq!(connected["sessionId"], json!(id));
+}
+
+#[tokio::test]
+async fn a_reopened_session_is_prompted_with_its_own_history() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let id = server.write_session(project.path(), 1);
+
+    // A prompt to a session with no actor is the first request a user's typing
+    // produces, so it has to reopen the session on its own.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "continue this" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // The reopened session continues the file rather than starting empty: the
+    // history the page shows is what the model is sent.
+    server.provider.wait_for_request(0).await;
+    let request = server.provider.received().remove(0);
+    let sent = format!("{:?}", request.messages);
+    assert!(sent.contains("question 0"), "{sent}");
+    assert!(sent.contains("answer 0"), "{sent}");
+    assert!(sent.contains("continue this"), "{sent}");
+}
+
+#[tokio::test]
+async fn reopening_a_session_whose_folder_is_gone_says_so() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("project");
+    let id = server.write_session(project.path(), 1);
+    let missing = project.path().display().to_string();
+    drop(project);
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "hello" }),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], json!("cwd_missing"), "{body}");
+    assert!(body["error"].as_str().unwrap().contains(&missing), "{body}");
+}
+
+#[tokio::test]
+async fn an_unknown_session_is_still_reported_as_missing() {
+    let server = Server::start().await;
+
+    // Reading the events of a session that exists nowhere is a lost session.
+    let (status, body) = server.get("/api/agent/no-such-session/events").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], json!("Session not found"));
+
+    // A state read answers `running: false` instead of an error: it is a poll,
+    // and the page reacts to the flag rather than to a failed request.
+    let (status, body) = server.get("/api/agent/no-such-session").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"], json!(false));
 }
 
 #[tokio::test]
@@ -1735,7 +1817,6 @@ async fn an_empty_change_set_is_refused() {
 const MISSING_PATHS: &[&str] = &[
     "/api/git/status",
     "/api/worktrees",
-    "/api/terminal/sessions",
     "/api/mcp",
     "/api/plugins",
     "/api/skills",
@@ -1895,6 +1976,43 @@ impl Server {
         std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3]).expect("blob");
         dir
     }
+}
+
+#[tokio::test]
+async fn the_file_root_lists_the_open_folder() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    // The tree asks for its root with no path at all, which is what `/api/files`
+    // without a trailing slash means. Both spellings must reach the folder.
+    for path in ["/api/files", "/api/files?kind=list"] {
+        let (status, body) = server.get(path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(body["path"], json!(""), "{path}: {body}");
+        let names = body["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            names.contains(&"README.md".to_string()),
+            "{path}: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_slash_is_the_filesystem_root_and_is_refused() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    // An empty root and `/` are different requests: the second names `/`.
+    let (status, body) = server.get("/api/files/%2F").await;
+    assert!(!body.to_string().contains("root:"), "{body}");
+    assert!(status == 403 || status == 404, "{status}: {body}");
 }
 
 #[tokio::test]
@@ -2086,6 +2204,261 @@ async fn browsing_and_indexing_are_active_capabilities_now() {
     let missing = body["unsupported"].as_array().unwrap();
     assert!(
         !missing.iter().any(|entry| entry["key"] == json!("files")),
+        "{missing:?}"
+    );
+}
+
+// --- Terminal (ticket 13) ---
+
+impl Server {
+    /// Start a terminal in `cwd`, returning its id.
+    async fn open_terminal(&self, cwd: &std::path::Path, cols: u16, rows: u16) -> String {
+        let (status, body) = self
+            .post(
+                "/api/terminal",
+                json!({ "cwd": cwd.display().to_string(), "cols": cols, "rows": rows }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        body["id"].as_str().expect("a terminal id").to_string()
+    }
+
+    /// Type `data` into a terminal.
+    async fn type_into(&self, id: &str, data: &str) -> (u16, Value) {
+        self.post(
+            &format!("/api/terminal/{id}"),
+            json!({ "type": "input", "data": data }),
+        )
+        .await
+    }
+
+    async fn delete(&self, path: &str) -> (u16, Value) {
+        let response = reqwest::Client::new()
+            .delete(format!("{}{path}", self.base))
+            .send()
+            .await
+            .expect("request");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+}
+
+/// Read a terminal's SSE frames until the output contains `needle`.
+///
+/// The shell's prompt is written before the test can type, so the reader has to
+/// look for its own marker rather than assume a frame order.
+async fn read_until_output(server: &Server, id: &str, needle: &str) -> String {
+    use futures::StreamExt;
+
+    let response = reqwest::Client::new()
+        .get(format!("{}/api/terminal/{id}/events", server.base))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .expect("open the stream");
+    assert_eq!(response.status(), 200);
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await
+        else {
+            continue;
+        };
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        let mut output = String::new();
+        for frame in buffer.split("\n\n") {
+            for line in frame.lines() {
+                if let Some(payload) = line.strip_prefix("data: ")
+                    && let Ok(value) = serde_json::from_str::<Value>(payload)
+                    && value["type"] == json!("output")
+                    && let Some(data) = value["data"].as_str()
+                {
+                    output.push_str(data);
+                }
+            }
+        }
+        if output.contains(needle) {
+            return output;
+        }
+    }
+    panic!("the terminal never printed {needle:?}; saw {buffer:?}");
+}
+
+#[tokio::test]
+async fn a_terminal_runs_in_the_open_project_and_reports_its_output() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    let id = server.open_terminal(project.path(), 100, 30).await;
+    assert_eq!(id.len(), 32, "a page-visible id: {id}");
+
+    // The folder the session opened is the folder the shell runs in, so a
+    // relative path in the terminal names the same file the file tree shows.
+    let (status, body) = server.get(&format!("/api/terminal/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["cwd"].as_str().unwrap().contains("project")
+            || body["cwd"] == json!(project.path().display().to_string()),
+        "{body}"
+    );
+
+    let (status, body) = server.type_into(&id, "echo terminal-works\n").await;
+    assert_eq!(status, 200, "{body}");
+    let output = read_until_output(&server, &id, "terminal-works").await;
+    assert!(output.contains("terminal-works"), "{output}");
+
+    let (status, _) = server.delete(&format!("/api/terminal/{id}")).await;
+    assert_eq!(status, 200);
+    // A closed terminal is gone, and its stream says so rather than hanging.
+    let (status, _) = server.get(&format!("/api/terminal/{id}")).await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn a_terminal_is_resized_and_its_size_is_accepted() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+    let id = server.open_terminal(project.path(), 80, 24).await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/terminal/{id}"),
+            json!({ "type": "resize", "cols": 132, "rows": 40 }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // The shell sees the new size, which is what wrapping depends on.
+    let (status, body) = server.type_into(&id, "stty size\n").await;
+    assert_eq!(status, 200, "{body}");
+    let output = read_until_output(&server, &id, "40 132").await;
+    assert!(output.contains("40 132"), "{output}");
+
+    server.delete(&format!("/api/terminal/{id}")).await;
+}
+
+#[tokio::test]
+async fn a_terminal_only_starts_in_a_folder_the_server_may_read() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+
+    // A folder outside every root is refused with the same answer the file API
+    // gives, not a shell on the whole filesystem.
+    let outside = tempfile::tempdir().expect("outside");
+    let (status, body) = server
+        .post(
+            "/api/terminal",
+            json!({ "cwd": outside.path().display().to_string() }),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body["code"].is_string(), "{body}");
+
+    // A folder that does not exist is a missing folder, not a shell.
+    let (status, body) = server
+        .post("/api/terminal", json!({ "cwd": "/no/such/folder" }))
+        .await;
+    assert!(status == 400 || status == 403, "{status}: {body}");
+}
+
+#[tokio::test]
+async fn an_unknown_or_closed_terminal_answers_404() {
+    let server = Server::start().await;
+
+    for path in [
+        "/api/terminal/0123456789abcdef0123456789abcdef",
+        "/api/terminal/0123456789abcdef0123456789abcdef/events",
+    ] {
+        let (status, body) = server.get(path).await;
+        assert_eq!(status, 404, "{path}: {body}");
+    }
+
+    let (status, _) = server
+        .post(
+            "/api/terminal/0123456789abcdef0123456789abcdef",
+            json!({ "type": "input", "data": "x" }),
+        )
+        .await;
+    assert_eq!(status, 404);
+
+    // Closing a terminal that is already gone is not an error: the page's
+    // cleanup may race with the reaper.
+    let (status, _) = server
+        .delete("/api/terminal/0123456789abcdef0123456789abcdef")
+        .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn a_terminal_rejects_an_unknown_command_and_an_oversized_paste() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+    let id = server.open_terminal(project.path(), 80, 24).await;
+
+    let (status, body) = server
+        .post(&format!("/api/terminal/{id}"), json!({ "type": "paste" }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("paste"), "{body}");
+
+    // Input is bounded, so one request cannot be used as an upload path.
+    let huge = "x".repeat(70 * 1024);
+    let (status, body) = server
+        .post(
+            &format!("/api/terminal/{id}"),
+            json!({ "type": "input", "data": huge }),
+        )
+        .await;
+    assert_eq!(status, 413, "{body}");
+
+    server.delete(&format!("/api/terminal/{id}")).await;
+}
+
+#[tokio::test]
+async fn a_terminal_does_not_inherit_the_agents_environment() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+    let id = server.open_terminal(project.path(), 100, 30).await;
+
+    // The shell is the user's, not the agent's turn: a program that reads the
+    // agent's own variables would think it is inside a prompt.
+    server
+        .type_into(
+            &id,
+            "echo \"[${PI_SESSION_ID:-none}][${PI_MODEL:-none}]\"\n",
+        )
+        .await;
+    let output = read_until_output(&server, &id, "[none][none]").await;
+    assert!(output.contains("[none][none]"), "{output}");
+
+    server.delete(&format!("/api/terminal/{id}")).await;
+}
+
+#[tokio::test]
+async fn the_terminal_is_an_active_capability_now() {
+    let server = Server::start().await;
+    let (status, body) = server.get("/api/capabilities").await;
+    assert_eq!(status, 200, "{body}");
+    let supported = body["supported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["key"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(supported.contains(&"terminal"), "{supported:?}");
+
+    let missing = body["unsupported"].as_array().unwrap();
+    assert!(
+        !missing
+            .iter()
+            .any(|entry| entry["key"] == json!("terminal")),
         "{missing:?}"
     );
 }

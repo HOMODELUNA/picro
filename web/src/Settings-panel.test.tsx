@@ -7,7 +7,7 @@
  * rather than the one the user asked for.
  */
 
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -293,12 +293,13 @@ describe("the settings panel", () => {
     render(<App />);
     await user.click(await screen.findByRole("button", { name: "Settings" }));
 
-    await screen.findByRole("dialog");
+    const dialog = await screen.findByRole("dialog");
     expect(screen.getByText("Appearance")).toBeTruthy();
     expect(screen.getByText("Session defaults")).toBeTruthy();
-    // The unsupported panels have no entry at all, not an empty one.
+    // The unsupported panels have no entry at all, not an empty one. The
+    // terminal toggle lives in the footer, not in this dialog.
     for (const absent of ["Terminal", "Git", "MCP", "Plugins", "Subagents"]) {
-      expect(screen.queryByText(absent)).toBeNull();
+      expect(within(dialog).queryByText(absent)).toBeNull();
     }
   });
 

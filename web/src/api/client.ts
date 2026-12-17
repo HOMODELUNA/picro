@@ -21,6 +21,8 @@ import type {
   FileIndex,
   FileListing,
   SessionInfo,
+  TerminalSession,
+  TerminalWireEvent,
   TrustStatus,
 } from "./types";
 
@@ -209,13 +211,17 @@ export async function readFileIndex(): Promise<FileIndex> {
  * an encoded `/` would become part of a segment name rather than a separator. The
  * leading `/` is always present — the server resolves a relative path against its
  * own folder, which is not the folder the tree is showing.
+ *
+ * The root of the tree is the empty path, which must produce no suffix at all:
+ * `/api/files/` matches neither `/api/files` nor the wildcard route, and the
+ * server answers it with `unknown_route`.
  */
 function encodePath(path: string): string {
   const segments = path
     .split("/")
     .filter(Boolean)
     .map((segment) => encodeURIComponent(segment));
-  return `/${segments.join("/")}`;
+  return segments.length === 0 ? "" : `/${segments.join("/")}`;
 }
 
 /** The server's settings, and which keys a client may change. */
@@ -330,3 +336,74 @@ export async function readContext(
 export type { AgentMessage };
 
 export { ApiFailure as ApiErrorClass };
+
+/** Start a shell in the open project, sized for its terminal pane. */
+export async function createTerminal(
+  cwd: string,
+  cols: number,
+  rows: number,
+): Promise<TerminalSession> {
+  return request<TerminalSession>("/api/terminal", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ cwd, cols, rows }),
+  });
+}
+
+/** Type into a terminal; the server writes the bytes to the pty. */
+export async function writeTerminal(id: string, data: string): Promise<void> {
+  await request<{ success: boolean }>(`/api/terminal/${encodeURIComponent(id)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ type: "input", data }),
+  });
+}
+
+/** Tell a terminal its window changed size. */
+export async function resizeTerminal(
+  id: string,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  await request<{ success: boolean }>(`/api/terminal/${encodeURIComponent(id)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ type: "resize", cols, rows }),
+  });
+}
+
+/** Close a terminal and its shell. */
+export async function closeTerminal(id: string): Promise<void> {
+  await request<{ success: boolean }>(`/api/terminal/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/**
+ * Subscribe to a terminal's output stream.
+ *
+ * The server sends `id:` on output frames and replays what a reconnect missed,
+ * so the browser's own `EventSource` reconnect resumes the screen. `onEvent`
+ * receives the parsed frames; the returned function closes the stream.
+ */
+export function streamTerminal(
+  id: string,
+  onEvent: (event: TerminalWireEvent) => void,
+  onError?: (event: Event) => void,
+): () => void {
+  const source = new EventSource(
+    `/api/terminal/${encodeURIComponent(id)}/events`,
+  );
+  source.onmessage = (message: MessageEvent<string>) => {
+    try {
+      onEvent(JSON.parse(message.data) as TerminalWireEvent);
+    } catch {
+      // A frame the page cannot read is skipped; the stream stays open for the
+      // frames that follow.
+    }
+  };
+  if (onError) {
+    source.onerror = onError;
+  }
+  return () => source.close();
+}

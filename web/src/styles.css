@@ -603,6 +603,22 @@ code {
   overflow: auto;
 }
 
+/*
+ * A tool's output is the text it produced, kept exactly as it was printed:
+ * Markdown's emphasis, headings and tables would rewrite a build log into
+ * something else.
+ */
+.tool-output {
+  margin: 0.5rem 0 0;
+  color: var(--foreground);
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
 .tool-more {
   margin-top: 0.4rem;
   padding: 0.2rem 0.5rem;

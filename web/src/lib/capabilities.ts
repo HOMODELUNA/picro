@@ -43,13 +43,13 @@ export const SUPPORTED: readonly string[] = [
   "settings",
   "appearance",
   "capabilities",
+  "terminal",
 ];
 
 /** The features this build lacks, with the routes and panels they would own. */
 export const MISSING: readonly MissingCapability[] = [
   { key: "files", name: "The file explorer", paths: ["/api/files", "/api/file-index"] },
   { key: "git", name: "Git integration", paths: ["/api/git", "/api/worktrees"] },
-  { key: "terminal", name: "The terminal", paths: ["/api/terminal"] },
   { key: "mcp", name: "MCP", paths: ["/api/mcp"] },
   { key: "plugins", name: "Plugins", paths: ["/api/plugins"] },
   { key: "skills", name: "The skills panel", paths: ["/api/skills"] },
@@ -64,7 +64,6 @@ export const MISSING: readonly MissingCapability[] = [
 export const MISSING_ROUTES: Record<string, string> = {
   files: "/files",
   git: "/git",
-  terminal: "/terminal",
   mcp: "/settings/mcp",
   plugins: "/settings/plugins",
   skills: "/settings/skills",

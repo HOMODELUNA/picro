@@ -121,10 +121,10 @@ afterEach(() => {
 
 describe("the capability list", () => {
   it("knows what this build supports", () => {
-    for (const key of ["chat", "sessions", "models", "tools", "projects", "settings"]) {
+    for (const key of ["chat", "sessions", "models", "tools", "projects", "settings", "terminal"]) {
       expect(supports(key)).toBe(true);
     }
-    for (const key of ["files", "git", "terminal", "mcp", "plugins", "subagents"]) {
+    for (const key of ["files", "git", "mcp", "plugins", "subagents"]) {
       expect(supports(key)).toBe(false);
     }
   });
@@ -132,7 +132,7 @@ describe("the capability list", () => {
   it("maps a page URL to the capability it would need", () => {
     expect(missingRouteFor("/files")?.key).toBe("files");
     expect(missingRouteFor("/files/src/main.rs")?.key).toBe("files");
-    expect(missingRouteFor("/terminal")?.key).toBe("terminal");
+    expect(missingRouteFor("/terminal")).toBeNull();
     expect(missingRouteFor("/settings/mcp")?.key).toBe("mcp");
     // A chat URL and an unknown one belong to no missing capability.
     expect(missingRouteFor("/")).toBeNull();
@@ -165,10 +165,10 @@ describe("the capability list", () => {
 
 describe("a URL for a missing feature", () => {
   it("explains it instead of rendering the chat", async () => {
-    window.history.replaceState(null, "", "/terminal");
+    window.history.replaceState(null, "", "/git");
     render(<App />);
 
-    expect(await screen.findByText(/The terminal is not available yet/)).toBeTruthy();
+    expect(await screen.findByText(/Git integration is not available yet/)).toBeTruthy();
     expect(screen.getByText(/not broken/)).toBeTruthy();
     // The chat view never mounted, so no session was opened.
     expect(CONTROL.calls.some((call) => call.includes("/api/agent/new"))).toBe(false);
@@ -199,17 +199,17 @@ describe("a URL for a missing feature", () => {
 
 describe("the server's capability list", () => {
   it("is what the page gates on once it arrives", async () => {
-    // The server says it lacks the terminal but has everything else.
+    // The server says it lacks Git but has everything else.
     CONTROL.capabilities = {
       supported: SUPPORTED.map((key) => ({ key, description: key })),
-      unsupported: MISSING.filter((capability) => capability.key === "terminal"),
+      unsupported: MISSING.filter((capability) => capability.key === "git"),
       product: "picro test build",
     };
-    window.history.replaceState(null, "", "/terminal");
+    window.history.replaceState(null, "", "/git");
     render(<App />);
 
     // The page named by the URL is explained using the server's own list.
-    expect(await screen.findByText(/The terminal is not available yet/)).toBeTruthy();
+    expect(await screen.findByText(/Git integration is not available yet/)).toBeTruthy();
   });
 
   it("falls back to the local list when an older server has no endpoint", async () => {

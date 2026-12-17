@@ -25,9 +25,11 @@
 - 设置与外观（ticket 09）：`GET/PUT /api/settings`（`scope=user|project`）读写会话默认模型、默认思考级别、默认工具预设与 `hideThinkingBlock`；只接受 picro 真正实现的键，非法值在落盘前被拒绝，未提及的键原样保留。
 - Web UI 设置面板：外观（主题/字号/聊天宽度，存于浏览器，刷新后保持）与会话默认（写入 picro 的 settings.json，与终端一致）分区展示，未实现的设置分区不显示入口。
 - 能力边界（ticket 10）：`src/modes/http/capabilities.rs` 是能力清单的唯一来源，路由与 `GET /api/capabilities` 都由它驱动。未实现的能力返回 `501` 与 `"code":"unsupported"`，消息使用产品功能名；不属于任何能力的 `/api/*` 路径返回 `404` 与 `"code":"unknown_route"`，避免把拼错地址当成缺失功能。
-- Web UI 能力清单集中在 `lib/capabilities.ts`：为 false 的入口不渲染；直接访问 `/files`、`/terminal`、`/settings/mcp` 等地址显示明确说明页并可返回聊天，不出现白屏或未捕获异常。
+- Web UI 能力清单集中在 `lib/capabilities.ts`：为 false 的入口不渲染；直接访问 `/files`、`/git`、`/settings/mcp` 等地址显示明确说明页并可返回聊天，不出现白屏或未捕获异常。
 - 文件浏览与预览（ticket 12）：`GET /api/files/{path}`（列目录/读文件/元信息）、`GET /api/file-index`。可读范围是已打开会话的工作目录；解析时先 `canonicalize` 再比对前缀，因此路径穿越与符号链接逃逸都会被拒绝（`403` + `escaping_link`）。超过 1 MiB 返回 `413`，二进制只报大小不回传字节。本切片只读。
 - Web UI 文件面板：可展开的项目树、文件搜索、文本/Markdown 预览与语法高亮；逃逸链接标记为不可打开，拒绝原因直接显示服务端的原话。
+- 集成终端（ticket 13）：`POST /api/terminal`、`GET/POST/DELETE /api/terminal/:id`、`GET /api/terminal/:id/events`。在允许的项目目录内启动 pty 登录 shell，支持输入、调整窗口大小与关闭；会话文件重置、重新打开会话与文件根修复同步完成。
+- Web UI 终端面板：底栏开关打开绑定当前项目的 xterm.js 终端，跟随项目切换自动重建，关闭面板或页面时回收 shell；终端流与聊天 SSE 相互独立。
 
 ### Changed
 

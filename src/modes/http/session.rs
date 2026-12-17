@@ -249,6 +249,12 @@ pub struct Replay {
 #[derive(Default)]
 pub struct Registry {
     sessions: Mutex<HashMap<String, SessionHandle>>,
+    /// Serialises reopening a session that has no actor yet.
+    ///
+    /// A page opening a stored session asks for its event stream and its state
+    /// at the same time; without this, both requests would start an actor and
+    /// the second would fail on the session file's lock.
+    reopen: tokio::sync::Mutex<()>,
     /// The model and tool resolution the server answers settings questions from.
     ///
     /// Building a [`PreparedBase`] reads and parses settings, models, skills and
@@ -259,6 +265,27 @@ pub struct Registry {
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A live session, or one started from its session file.
+    ///
+    /// `open` builds the actor's settings and is only called when nothing holds
+    /// the session, because a page that reloads talks about a session that is on
+    /// disk but has no actor. The live check is repeated under the guard: two
+    /// requests arriving together would otherwise start two actors for one file.
+    pub async fn open_or_start<'a>(
+        &self,
+        id: &str,
+        open: impl FnOnce() -> Open<'a>,
+    ) -> Result<SessionHandle, AppError> {
+        if let Some(handle) = self.get(id) {
+            return Ok(handle);
+        }
+        let _guard = self.reopen.lock().await;
+        if let Some(handle) = self.get(id) {
+            return Ok(handle);
+        }
+        start(self, open()).await
     }
 
     /// Find a live session, dropping the handle of an actor that stopped.

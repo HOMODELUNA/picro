@@ -2016,6 +2016,100 @@ async fn a_slash_is_the_filesystem_root_and_is_refused() {
 }
 
 #[tokio::test]
+async fn a_file_in_an_opened_project_is_reachable_by_its_relative_path() {
+    let server = Server::start().await;
+    // The server's own folder is one root; the project a session was opened in
+    // is another. The tree keys its entries by the path below *that* project,
+    // so `Cargo.toml` has to resolve there and not only below the server's own
+    // folder. This is the bug where previewing a file in the open project
+    // answered `no such file or directory`.
+    let project = server.project_with_files();
+    server.open_in(project.path()).await;
+    let cwd = format!("?cwd={}", project.path().display());
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/files/README.md?kind=read&cwd={}",
+            project.path().display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], json!("text"));
+    assert_eq!(body["text"], json!("# hello\n"));
+    assert_eq!(body["path"], json!("README.md"));
+
+    // A directory is listed the same way, and its children keep their paths
+    // relative to the project that owns them.
+    let (status, body) = server.get(&format!("/api/files/src{cwd}")).await;
+    assert_eq!(status, 200, "{body}");
+    let names = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"main.rs".to_string()), "{names:?}");
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/files/src/main.rs?kind=read&cwd={}",
+            project.path().display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["text"], json!("fn main() {}\n"));
+
+    // A file that is in neither root is still missing, not guessed at.
+    let (status, body) = server
+        .get(&format!(
+            "/api/files/nope.txt?kind=read&cwd={}",
+            project.path().display()
+        ))
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["code"], json!("not_found"));
+}
+
+#[tokio::test]
+async fn a_relative_path_is_read_from_the_project_that_was_named() {
+    let server = Server::start().await;
+    let first = tempfile::tempdir().expect("first project");
+    std::fs::write(first.path().join("README.md"), "first\n").expect("first readme");
+    let second = tempfile::tempdir().expect("second project");
+    std::fs::write(second.path().join("README.md"), "second\n").expect("second readme");
+    server.open_in(first.path()).await;
+    server.open_in(second.path()).await;
+
+    // Both projects are open, so the same relative path names two different
+    // files. The `cwd` says which one the tree is showing.
+    for (project, expected) in [(&first, "first\n"), (&second, "second\n")] {
+        let (status, body) = server
+            .get(&format!(
+                "/api/files/README.md?kind=read&cwd={}",
+                project.path().display()
+            ))
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["text"], json!(expected), "{body}");
+        assert_eq!(body["path"], json!("README.md"), "{body}");
+    }
+
+    // A folder that is not a project this server opened is refused rather than
+    // searched, so `cwd` cannot widen what is readable.
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("README.md"), "private\n").expect("private");
+    let (status, body) = server
+        .get(&format!(
+            "/api/files/README.md?kind=read&cwd={}",
+            outside.path().display()
+        ))
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], json!("outside_roots"), "{body}");
+    assert!(!body.to_string().contains("private"));
+}
+
+#[tokio::test]
 async fn a_directory_lists_its_entries() {
     let server = Server::start().await;
     let project = server.project_with_files();

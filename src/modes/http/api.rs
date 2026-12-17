@@ -148,6 +148,14 @@ pub struct FileQuery {
     /// `list` (the default), `read`, or `meta`.
     #[serde(default)]
     kind: Option<String>,
+    /// The project folder a relative path belongs to.
+    ///
+    /// The tree keys its entries by the path below the project it is showing, so
+    /// without this the server would have to guess which root `Cargo.toml` means
+    /// — and with several roots open, the guess can name a different file. The
+    /// folder still has to be one the server may read.
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 /// `GET /api/files`: the root of the open folder.
@@ -172,15 +180,13 @@ pub async fn read_file(
 
 /// The shared body of both file routes.
 async fn read_file_at(state: AppState, path: String, query: FileQuery) -> Response {
+    // The path is handed to the files module exactly as it arrived: the tree
+    // keys its entries by the path below the open project, so a leading `/`
+    // would turn `Cargo.toml` into the filesystem's own `/Cargo.toml`. The
+    // resolver tries the roots and then the absolute path, which is what makes
+    // both spellings work without the URL having to say which one it means.
     let requested = match percent_encoding::percent_decode_str(&path).decode_utf8() {
-        // The root of the folder is an empty request, not `/`: `/` names the
-        // filesystem root, which is never inside a root.
-        Ok(decoded) if decoded.is_empty() => String::new(),
-        // A wildcard route strips the leading `/`, so a client asking for an
-        // absolute path arrives as `tmp/x` rather than `/tmp/x`. Restoring it is
-        // what keeps the request absolute instead of silently relative to the
-        // server's own folder.
-        Ok(decoded) => format!("/{}", decoded.trim_start_matches('/')),
+        Ok(decoded) => decoded.into_owned(),
         Err(_) => {
             return error_with_code(
                 StatusCode::BAD_REQUEST,
@@ -190,13 +196,30 @@ async fn read_file_at(state: AppState, path: String, query: FileQuery) -> Respon
         }
     };
     let kind = query.kind.unwrap_or_else(|| "list".to_string());
-    let (roots, default) = file_roots(&state);
+    let (mut roots, mut default) = file_roots(&state);
     if roots.is_empty() {
         return error_with_code(
             StatusCode::NOT_FOUND,
             "no folder is open for this server yet",
             "not_found",
         );
+    }
+
+    // A named project narrows the search to that folder, so a relative path
+    // means "below this project" and cannot fall through to another root.
+    if let Some(cwd) = query
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+    {
+        match files::narrow(&roots, cwd) {
+            Ok(root) => {
+                roots = files::Roots::new([root.clone()]);
+                default = root;
+            }
+            Err(refused) => return refused_response(&refused),
+        }
     }
 
     let resolved = match files::resolve(&roots, &default, &requested) {

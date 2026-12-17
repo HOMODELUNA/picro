@@ -77,7 +77,7 @@ export function useFileTree(root: string, enabled = true): FileTree {
       [path]: { entries: previous[path]?.entries ?? [], loading: true, error: null },
     }));
     try {
-      const listing = await listFiles(path);
+      const listing = await listFiles(path, root);
       if (!mounted.current) {
         return;
       }
@@ -96,7 +96,7 @@ export function useFileTree(root: string, enabled = true): FileTree {
         }));
       }
     }
-  }, []);
+  }, [root]);
 
   // A different folder is a different tree.
   useEffect(() => {
@@ -141,7 +141,7 @@ export function useFileTree(root: string, enabled = true): FileTree {
     setLoadingPreview(true);
     setPreviewError(null);
     try {
-      const contents = await readFile(path);
+      const contents = await readFile(path, root);
       if (mounted.current) {
         setPreview(contents);
       }
@@ -157,7 +157,7 @@ export function useFileTree(root: string, enabled = true): FileTree {
         setLoadingPreview(false);
       }
     }
-  }, []);
+  }, [root]);
 
   const closePreview = useCallback(() => {
     setPreview(null);

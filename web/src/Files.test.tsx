@@ -26,6 +26,8 @@ type Control = {
   /** Whether the server says the file explorer exists. */
   supportsFiles: boolean;
   requests: string[];
+  /** The project each file request named, which decides what a path means. */
+  cwds: string[];
 };
 
 const CONTROL: Control = {
@@ -35,6 +37,7 @@ const CONTROL: Control = {
   index: [],
   supportsFiles: true,
   requests: [],
+  cwds: [],
 };
 
 function entry(name: string, isDir: boolean, path?: string): FileEntry {
@@ -54,6 +57,7 @@ function response(body: unknown, status = 200) {
 
 function install() {
   CONTROL.requests = [];
+  CONTROL.cwds = [];
   CONTROL.refuse = null;
   CONTROL.supportsFiles = true;
   CONTROL.listings = {
@@ -100,6 +104,7 @@ function install() {
         const at = url.indexOf("?");
         const path = url.slice("/api/files".length, at === -1 ? undefined : at);
         const decoded = path.startsWith("/") ? path.slice(1) : path;
+        CONTROL.cwds.push(new URLSearchParams(at === -1 ? "" : url.slice(at + 1)).get("cwd") ?? "");
 
         if (CONTROL.refuse && decoded === CONTROL.refuse.path) {
           const { message, code } = CONTROL.refuse;
@@ -201,10 +206,12 @@ describe("the file panel", () => {
     const dir = await screen.findByRole("button", { name: /src/ });
     expect(dir.className).toContain("file-dir");
     expect(screen.getByRole("button", { name: /README\.md/ })).toBeTruthy();
-    // The root of the tree is `/api/files` with no suffix: a trailing slash
-    // matches no route and would show as an unknown-route error.
-    expect(CONTROL.requests).toContain("/api/files");
+    // The root of the tree is `/api/files` with no path suffix: a trailing slash
+    // matches no route and would show as an unknown-route error. The project is
+    // named, because a relative path only means something inside one.
+    expect(CONTROL.requests).toContain("/api/files?cwd=%2Fwork%2Fproject");
     expect(CONTROL.requests.some((url) => url.startsWith("/api/files/"))).toBe(false);
+    expect(CONTROL.cwds.every((cwd) => cwd === "/work/project")).toBe(true);
   });
 
   it("loads a directory's children when it is opened", async () => {

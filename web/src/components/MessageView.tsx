@@ -4,12 +4,42 @@
  * The shape follows pi-web's `MessageView`: a user message is a plain quoted
  * block, an assistant message carries collapsible thinking ahead of its answer,
  * and a failed or aborted reply says so instead of looking empty.
+ *
+ * An assistant message's blocks render in the order the provider produced them,
+ * tool calls included. A reply that reasons, calls a tool, reads the result and
+ * answers again therefore reads as one reply — thinking, card, answer — instead
+ * of one pile of thinking over one pile of cards.
  */
 
 import { useState } from "react";
 
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { ToolCallCard } from "@/components/ToolCallCard";
 import type { AgentMessage, AssistantMessage, ContentBlock } from "@/api/types";
+import type { ToolCard } from "@/lib/transcript";
+
+/**
+ * The card for one call: the live or stored card, with the call's own name and
+ * arguments filled in.
+ *
+ * A card built from a stored `toolResult` has the outcome but not what was
+ * asked, which is in the call itself; without this the reopened card would lose
+ * its summary line.
+ */
+function cardFor(
+  cards: Record<string, ToolCard>,
+  call: Extract<ContentBlock, { type: "toolCall" }>,
+): ToolCard {
+  const known = cards[call.id];
+  return {
+    ...known,
+    toolCallId: call.id,
+    toolName: known?.toolName || call.name,
+    args: known?.args ?? call.arguments,
+    isError: known?.isError ?? false,
+    done: known?.done ?? false,
+  };
+}
 
 /** Whether a reply ended without producing anything the user can read. */
 function replyState(message: AssistantMessage): "ok" | "aborted" | "error" | "empty" {
@@ -25,10 +55,15 @@ function replyState(message: AssistantMessage): "ok" | "aborted" | "error" | "em
   return hasText ? "ok" : "empty";
 }
 
-/** The text and thinking blocks of a reply, in order. */
+/** The blocks of a reply, in order, with empty ones dropped. */
 function blocks(message: AssistantMessage): ContentBlock[] {
   return message.content.filter(
-    (block) => (block.type === "text" && block.text) || (block.type === "thinking" && block.thinking),
+    (block) =>
+      (block.type === "text" && block.text) ||
+      (block.type === "thinking" && block.thinking) ||
+      // A call is only renderable once its end named it; a card keyed by an
+      // empty id would be indistinguishable from the next one.
+      (block.type === "toolCall" && block.id !== ""),
   );
 }
 
@@ -47,10 +82,13 @@ function ThinkingBlock({ text }: { text: string }) {
 export function MessageView({
   message,
   streaming,
+  cards = {},
 }: {
   message: AgentMessage;
   /** The reply is still arriving; its cursor is shown. */
   streaming?: boolean;
+  /** Tool cards by call id, so a call renders where the reply made it. */
+  cards?: Record<string, ToolCard>;
 }) {
   if (message.role === "user") {
     return (
@@ -83,6 +121,10 @@ export function MessageView({
         {blocks(message).map((block, index) =>
           block.type === "thinking" ? (
             <ThinkingBlock key={index} text={block.thinking} />
+          ) : block.type === "toolCall" ? (
+            <div className="tool-cards" key={block.id || index}>
+              <ToolCallCard card={cardFor(cards, block)} />
+            </div>
           ) : block.type === "text" ? (
             <MarkdownBody key={index} text={block.text} />
           ) : null,

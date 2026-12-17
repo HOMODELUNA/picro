@@ -272,6 +272,51 @@ function endTool(
   };
 }
 
+/**
+ * Every tool call's card, keyed by call id.
+ *
+ * A stored transcript has no live card for its calls: the assistant message
+ * carries the call itself and the `toolResult` message carries the outcome.
+ * Those two are folded into a card here, so a reopened session renders the same
+ * cards — in the same place in the reply — as the run that produced them. Live
+ * state from the event stream wins, because it is the newer of the two.
+ */
+export function toolCards(transcript: Transcript): Record<string, ToolCard> {
+  const cards: Record<string, ToolCard> = {};
+  for (const message of transcript.messages) {
+    if (message.role !== "toolResult") {
+      continue;
+    }
+    cards[message.toolCallId] = {
+      toolCallId: message.toolCallId,
+      toolName: message.toolName,
+      result: { content: message.content },
+      isError: message.isError ?? false,
+      done: true,
+    };
+  }
+  for (const [id, card] of Object.entries(transcript.tools)) {
+    cards[id] = { ...cards[id], ...card };
+  }
+  return cards;
+}
+
+/** The ids of every tool call an assistant message names, in order. */
+export function calledToolIds(messages: AgentMessage[], streaming: AssistantMessage | null): string[] {
+  const ids: string[] = [];
+  for (const message of streaming ? [...messages, streaming] : messages) {
+    if (message.role !== "assistant") {
+      continue;
+    }
+    for (const block of message.content) {
+      if (block.type === "toolCall" && block.id && !ids.includes(block.id)) {
+        ids.push(block.id);
+      }
+    }
+  }
+  return ids;
+}
+
 /** Attach a tool result message's outcome to its card. */
 function finishTool(tools: Record<string, ToolCard>, message: ToolResultMessage): Record<string, ToolCard> {
   const existing = tools[message.toolCallId];

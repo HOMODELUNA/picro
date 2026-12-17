@@ -190,13 +190,26 @@ export async function readHome(): Promise<string> {
 }
 
 /** List a directory inside the folders picro may read. */
-export async function listFiles(path: string): Promise<FileListing> {
-  return request<FileListing>(`/api/files${encodePath(path)}`);
+export async function listFiles(path: string, cwd: string): Promise<FileListing> {
+  return request<FileListing>(`/api/files${encodePath(path)}${cwdQuery(cwd)}`);
 }
 
 /** Read a file's contents. */
-export async function readFile(path: string): Promise<FileContents> {
-  return request<FileContents>(`/api/files${encodePath(path)}?kind=read`);
+export async function readFile(path: string, cwd: string): Promise<FileContents> {
+  const query = cwdQuery(cwd, "kind=read");
+  return request<FileContents>(`/api/files${encodePath(path)}?${query}`);
+}
+
+/**
+ * The `cwd` parameter that says which project a relative path belongs to.
+ *
+ * The tree keys its entries by the path below the project it shows, so the
+ * server has to be told which project that is: with more than one project open,
+ * the same relative path can name files in either.
+ */
+function cwdQuery(cwd: string, extra?: string): string {
+  const parts = [extra, cwd ? `cwd=${encodeURIComponent(cwd)}` : ""].filter(Boolean);
+  return parts.length === 0 ? "" : `?${parts.join("&")}`;
 }
 
 /** The file tree of the open folder. */

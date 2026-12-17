@@ -31,6 +31,11 @@
 - 集成终端（ticket 13）：`POST /api/terminal`、`GET/POST/DELETE /api/terminal/:id`、`GET /api/terminal/:id/events`。在允许的项目目录内启动 pty 登录 shell，支持输入、调整窗口大小与关闭；会话文件重置、重新打开会话与文件根修复同步完成。
 - Web UI 终端面板：底栏开关打开绑定当前项目的 xterm.js 终端，跟随项目切换自动重建，关闭面板或页面时回收 shell；终端流与聊天 SSE 相互独立。
 
+### Fixed
+
+- 文件预览请求 `?cwd=` 指明所属项目，相对路径不再因多个项目根而对不上文件（在 Web UI 里点开 `Cargo.toml` 却提示 “no such file or directory”）。
+- Web UI 的对话内容不再被撕裂：思考块、文本块与工具调用卡片按回复中的实际顺序渲染，重新打开的历史会话也带有工具卡片。
+
 ### Changed
 
 - 未实现的 `/api/*` 从 `404` 改为 `501` 并带 `"code":"unsupported"`，便于前端区分“未实现”与“请求错误”。

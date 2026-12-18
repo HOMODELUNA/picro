@@ -9,6 +9,9 @@
 
 ### Added
 
+- 文件树的行在悬浮（或键盘聚焦）时提供两个动作：`@` 把相对路径写入输入框（文件为 `@Cargo.toml`，目录为 `@src/`，含空格时加引号 `@"my notes.md"`，追加而不是替换已输入的内容，并把焦点交给输入框）；文件另有下载按钮，链到 `/api/files/<path>?kind=download`，浏览器直接保存原始字节。
+- `GET /api/files/{path}?kind=download`：流式返回文件字节，`Content-Disposition: attachment` 带原始文件名（RFC 5987），不受 1 MiB 预览上限限制；目录返回 `400 not_a_file`。
+
 - Web UI 的 Git 面板（只读）：左侧显示当前项目的分支、变更文件与增删行数，点击文件在右侧面板打开补丁；顶层目录下显示已有 worktree。后端新增 `GET /api/git/status`、`GET /api/git/diff`、`GET /api/worktrees`，查询由用户的 `git` 完成，`cwd` 与 `path` 必须在服务器允许的目录根内；`git` 能力由「不支持」改为「支持」。非 Git 目录、空仓库与分离 HEAD 都是正常回答（`isGitRepository:false` 或无分支），不是错误。
 
 - `--mode http` 的聊天 API（ticket 03）：`POST /api/agent/new` 新建会话、`POST /api/agent/:id` 发送命令、`GET /api/agent/:id` 读取状态、`GET /api/agent/:id/events` 事件流、`GET /api/agent/running` 运行中会话。每个会话一个独立 actor 任务，支持中止、多客户端订阅，断开 SSE 不影响运行中的 turn。

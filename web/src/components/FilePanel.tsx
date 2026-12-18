@@ -10,13 +10,19 @@
  * panel. What it shows is what the server allowed: an entry the roots check refuses
  * comes back as an error, and the panel repeats the server's words rather than
  * inventing its own.
+ *
+ * Hovering a row offers two actions: `@` writes the path into the composer as a
+ * file reference, and a file (not a folder) also offers a download of its own
+ * bytes. Both are hidden until hover or keyboard focus so the tree stays a tree,
+ * and both are real buttons: a pointer is not the only way to reach them.
  */
 
 import { useState } from "react";
 
+import { fileDownloadUrl } from "@/api/client";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { describe } from "@/hooks/useAgentSession";
-import { parentOf, type FileTree } from "@/hooks/useFileTree";
+import { nameOf, parentOf, type FileTree } from "@/hooks/useFileTree";
 import { highlight, isHighlighted } from "@/lib/highlight";
 
 /** Render the file being previewed the way its type deserves. */
@@ -87,15 +93,72 @@ export function Preview({
   );
 }
 
+/**
+ * The actions a row offers on hover: mention the path, and download a file.
+ *
+ * A folder can only be mentioned — its path ends in `/` so the model reads it as
+ * a folder — while a file also gets the download link. The link is an `<a>` with
+ * `download`, so the browser saves the bytes itself instead of the page holding
+ * them in memory.
+ */
+function RowActions({
+  path,
+  isDir,
+  cwd,
+  onMention,
+}: {
+  path: string;
+  isDir: boolean;
+  cwd: string;
+  onMention?: (path: string, isDir: boolean) => void;
+}) {
+  return (
+    <span className="file-actions">
+      {onMention ? (
+        <button
+          type="button"
+          className="file-action file-mention"
+          title="Mention this path in the message"
+          aria-label={`Mention ${path}`}
+          // The row's own click would open the file or toggle the folder; the
+          // action is a separate gesture on the same row.
+          onClick={(event) => {
+            event.stopPropagation();
+            onMention(path, isDir);
+          }}
+        >
+          @
+        </button>
+      ) : null}
+      {isDir ? null : (
+        <a
+          className="file-action file-download"
+          href={fileDownloadUrl(path, cwd)}
+          download={nameOf(path)}
+          title="Download this file"
+          aria-label={`Download ${path}`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          ↓
+        </a>
+      )}
+    </span>
+  );
+}
+
 /** One directory's children, expanded on request. */
 function Directory({
   tree,
   path,
   depth,
+  cwd,
+  onMention,
 }: {
   tree: FileTree;
   path: string;
   depth: number;
+  cwd: string;
+  onMention?: (path: string, isDir: boolean) => void;
 }) {
   const directory = tree.directories[path];
   if (!directory) {
@@ -115,7 +178,7 @@ function Directory({
         const child = entry.path;
         const isOpen = tree.expanded.has(child);
         return (
-          <li key={child}>
+          <li key={child} className="file-item">
             <button
               type="button"
               className={
@@ -141,8 +204,24 @@ function Directory({
               <span className="file-name">{entry.name}</span>
               {entry.escaping ? <span className="file-badge">outside</span> : null}
             </button>
+            {/* An escaping link is not a file of the project: mentioning or
+                downloading it would name something the server will refuse. */}
+            {entry.escaping ? null : (
+              <RowActions
+                path={child}
+                isDir={entry.isDir}
+                cwd={cwd}
+                onMention={onMention}
+              />
+            )}
             {entry.isDir && isOpen ? (
-              <Directory tree={tree} path={child} depth={depth + 1} />
+              <Directory
+                tree={tree}
+                path={child}
+                depth={depth + 1}
+                cwd={cwd}
+                onMention={onMention}
+              />
             ) : null}
           </li>
         );
@@ -151,7 +230,17 @@ function Directory({
   );
 }
 
-export function FilePanel({ tree }: { tree: FileTree }) {
+export function FilePanel({
+  tree,
+  cwd,
+  onMention,
+}: {
+  tree: FileTree;
+  /** The project folder a download names, so a relative path means its file. */
+  cwd: string;
+  /** Write a file reference into the composer's draft. */
+  onMention?: (path: string, isDir: boolean) => void;
+}) {
   const [query, setQuery] = useState("");
 
   return (
@@ -185,7 +274,7 @@ export function FilePanel({ tree }: { tree: FileTree }) {
               <li className="file-note">No file matches that.</li>
             ) : null}
             {tree.results.map((entry) => (
-              <li key={entry.path}>
+              <li key={entry.path} className="file-item">
                 <button
                   type="button"
                   className="file-row file-file"
@@ -194,11 +283,17 @@ export function FilePanel({ tree }: { tree: FileTree }) {
                 >
                   <span className="file-name">{entry.path}</span>
                 </button>
+                <RowActions
+                  path={entry.path}
+                  isDir={entry.isDir}
+                  cwd={cwd}
+                  onMention={onMention}
+                />
               </li>
             ))}
           </ul>
         ) : (
-          <Directory tree={tree} path="" depth={0} />
+          <Directory tree={tree} path="" depth={0} cwd={cwd} onMention={onMention} />
         )}
       </div>
 

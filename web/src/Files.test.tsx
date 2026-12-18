@@ -223,9 +223,9 @@ describe("the file panel", () => {
     render(<App />);
     expect(await screen.findByRole("region", { name: "Files" })).toBeTruthy();
 
-    const dir = await screen.findByRole("button", { name: /src/ });
+    const dir = await screen.findByRole("button", { name: "src" });
     expect(dir.className).toContain("file-dir");
-    expect(screen.getByRole("button", { name: /README\.md/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "README.md" })).toBeTruthy();
     // The root of the tree is `/api/files` with no path suffix: a trailing slash
     // matches no route and would show as an unknown-route error. The project is
     // named, because a relative path only means something inside one.
@@ -238,13 +238,13 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    const dir = await screen.findByRole("button", { name: /src/ });
+    const dir = await screen.findByRole("button", { name: "src" });
     // Children are not fetched until the directory is expanded.
-    expect(screen.queryByRole("button", { name: /main\.rs/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "main.rs" })).toBeNull();
 
     await user.click(dir);
     // The wildcard route names a nested directory with a leading slash.
-    expect(await screen.findByRole("button", { name: /main\.rs/ })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "main.rs" })).toBeTruthy();
     expect(CONTROL.requests.some((url) => url.startsWith("/api/files/src"))).toBe(true);
   });
 
@@ -252,7 +252,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     // Markdown renders as markdown, so the heading is a heading.
     expect(await screen.findByRole("heading", { name: "Hello" })).toBeTruthy();
   });
@@ -261,7 +261,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /blob\.bin/ }));
+    await user.click(await screen.findByRole("button", { name: "blob.bin" }));
     expect(await screen.findByText(/is a binary file \(4 bytes\)/)).toBeTruthy();
   });
 
@@ -274,7 +274,7 @@ describe("the file panel", () => {
       message: "that path is a link to somewhere outside the folders picro may read",
       code: "escaping_link",
     };
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("outside the folders picro may read");
@@ -306,7 +306,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     await screen.findByRole("heading", { name: "Hello" });
 
     await user.click(screen.getByRole("button", { name: "Close" }));
@@ -319,7 +319,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     await screen.findByRole("heading", { name: "Hello" });
 
     // The preview is a pane of the right-hand panel, and the tree is not its
@@ -341,7 +341,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     await screen.findByRole("heading", { name: "Hello" });
 
     const link = await screen.findByRole("link", { name: "the guide" });
@@ -365,7 +365,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     await screen.findByRole("heading", { name: "Hello" });
 
     const external = await screen.findByRole("link", { name: "the site" });
@@ -385,7 +385,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     await user.click(await screen.findByRole("link", { name: "the guide" }));
     await screen.findByRole("heading", { name: "The guide" });
 
@@ -397,7 +397,7 @@ describe("the file panel", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     await user.click(await screen.findByRole("link", { name: "the guide" }));
     await screen.findByRole("heading", { name: "The guide" });
 

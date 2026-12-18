@@ -410,7 +410,7 @@ describe("the terminal dock", () => {
     const terminal = FAKE.FakeTerminal.latest();
 
     // Opening a file adds a preview tab without disposing the terminal.
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     await screen.findByRole("tab", { name: "README.md" });
 
     expect(terminal.disposed).toBe(false);

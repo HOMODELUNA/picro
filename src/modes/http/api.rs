@@ -196,6 +196,7 @@ async fn read_file_at(state: AppState, path: String, query: FileQuery) -> Respon
         }
     };
     let kind = query.kind.unwrap_or_else(|| "list".to_string());
+    let download = kind == "download";
     let (mut roots, mut default) = file_roots(&state);
     if roots.is_empty() {
         return error_with_code(
@@ -230,6 +231,13 @@ async fn read_file_at(state: AppState, path: String, query: FileQuery) -> Respon
     // A directory is a listing whatever the caller asked for; anything else would
     // read as an error for a path the tree legitimately asks about.
     let is_dir = resolved.path.is_dir();
+
+    // A download is the file's own bytes, not a preview: it is streamed from the
+    // disk whatever its size and type, with `Content-Disposition: attachment`,
+    // and the roots check above is what keeps it inside the allowed folders.
+    if download {
+        return download_response(&resolved).await;
+    }
 
     let answer = tokio::task::spawn_blocking(move || match kind.as_str() {
         "read" => files::read(&roots, &resolved).map(|contents| {
@@ -286,6 +294,116 @@ async fn read_file_at(state: AppState, path: String, query: FileQuery) -> Respon
             None,
         ),
     }
+}
+
+/// A file's bytes as a download response.
+///
+/// The name the browser saves under is the file's own, encoded per RFC 5987 so a
+/// non-ASCII name survives; the ASCII `filename` is a fallback for old clients.
+/// The bytes go out as stored: a media type from the extension, no compression,
+/// and `nosniff` so a browser cannot decide an HTML file is a document to run.
+async fn download_response(resolved: &files::Resolved) -> Response {
+    let metadata = match tokio::fs::metadata(&resolved.path).await {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return refused_response(&files::Refused::Missing);
+        }
+        Err(err) => {
+            return refused_response(&files::Refused::Unreadable(err.to_string()));
+        }
+    };
+    if metadata.is_dir() {
+        return error_with_code(
+            StatusCode::BAD_REQUEST,
+            "a directory cannot be downloaded",
+            "not_a_file",
+        );
+    }
+
+    let file = match tokio::fs::File::open(&resolved.path).await {
+        Ok(file) => file,
+        Err(err) => return refused_response(&files::Refused::Unreadable(err.to_string())),
+    };
+
+    let content_type = mime_guess::from_path(&resolved.path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    let name = resolved
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let length = metadata.len();
+
+    let stream = reader_stream(file);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, length.to_string())
+        .header(
+            header::CONTENT_DISPOSITION,
+            content_disposition("attachment", &name, "download"),
+        )
+        // `no-transform` keeps a proxy from re-compressing the bytes: a media
+        // file served gzipped would not play.
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot build the response",
+            )
+        })
+}
+
+/// A file's bytes as a stream, chunk by chunk.
+///
+/// Reading through a stream is what keeps a large download out of the server's
+/// memory: the file is read at the rate the browser takes it.
+fn reader_stream(
+    file: tokio::fs::File,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    futures::stream::unfold(file, |mut file| async move {
+        // 64 KiB is one chunk a disk delivers without splitting it.
+        let mut buffer = vec![0u8; 64 * 1024];
+        match tokio::io::AsyncReadExt::read(&mut file, &mut buffer).await {
+            Ok(0) => None,
+            Ok(read) => {
+                buffer.truncate(read);
+                Some((Ok(Bytes::from(buffer)), file))
+            }
+            Err(err) => Some((Err(err), file)),
+        }
+    })
+}
+
+/// A `Content-Disposition` header naming `file_name`.
+///
+/// An ASCII `filename` for old clients, plus the exact name as UTF-8 in
+/// `filename*`, which is what every current browser reads.
+fn content_disposition(disposition: &str, file_name: &str, fallback: &str) -> String {
+    let ascii: String = file_name
+        .chars()
+        .map(|ch| {
+            if (' '..='~').contains(&ch) && !matches!(ch, '"' | '\\' | ';') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii = if ascii.is_empty() {
+        fallback.to_string()
+    } else {
+        ascii
+    };
+    // RFC 5987 percent-encoding: everything outside the unreserved set is
+    // escaped, so the header carries only ASCII whatever the name contains.
+    let encoded =
+        percent_encoding::utf8_percent_encode(file_name, percent_encoding::NON_ALPHANUMERIC);
+    format!("{disposition}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
 /// The HTTP answer for a refusal.

@@ -7,7 +7,14 @@
  */
 
 import { afterEach } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
+
+// These tests drive the whole page through several chained requests, and the
+// suite runs a dozen jsdom environments at once on a slow host. The default
+// one-second `findBy` window is short enough that a loaded machine fails a test
+// that is merely waiting for the second request, which reads as a real
+// regression the next time it is run alone.
+configure({ asyncUtilTimeout: 4000 });
 
 // jsdom has no layout, so the scrolling calls the page makes are missing.
 // Defining them as no-ops keeps the behaviour under test (the guard that decides

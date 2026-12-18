@@ -4,14 +4,14 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `POST /api/cwd/validate` 校验目录是否存在、可访问
-- [ ] `GET/POST /api/project-trust` 返回和更新项目信任状态
-- [ ] `GET /api/home` 和 `GET /api/default-cwd` 支持目录选择器
-- [ ] 侧边栏或新建会话栏显示当前项目和目录
-- [ ] 目录不存在或不可读时，新建会话被拒绝并显示原因
-- [ ] 未信任项目时，项目级 settings、skills、prompt templates 和 AGENTS.md 不被加载
-- [ ] 信任确认有明确的用户操作，不因打开页面自动信任
-- [ ] 信任状态变化后，新会话使用新的信任结果
-- [ ] 测试覆盖合法/非法目录、信任/不信任和项目资源加载边界
+- [x] `POST /api/cwd/validate` 校验目录是否存在、可访问
+- [x] `GET/POST /api/project-trust` 返回和更新项目信任状态
+- [x] `GET /api/home` 和 `GET /api/default-cwd` 支持目录选择器
+- [x] 侧边栏或新建会话栏显示当前项目和目录
+- [x] 目录不存在或不可读时，新建会话被拒绝并显示原因
+- [x] 未信任项目时，项目级 settings、skills、prompt templates 和 AGENTS.md 不被加载
+- [x] 信任确认有明确的用户操作，不因打开页面自动信任
+- [x] 信任状态变化后，新会话使用新的信任结果
+- [x] 测试覆盖合法/非法目录、信任/不信任和项目资源加载边界

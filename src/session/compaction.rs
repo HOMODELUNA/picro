@@ -372,7 +372,9 @@ fn estimate_entry_tokens(entry: &Entry) -> u64 {
         SessionMessage::ToolResult {
             content, tool_name, ..
         } => estimate_tokens(&text_of(&content)) + estimate_tokens(&tool_name),
-        SessionMessage::System { .. } | SessionMessage::Unknown => 0,
+        SessionMessage::System { .. }
+        | SessionMessage::BashExecution { .. }
+        | SessionMessage::Unknown => 0,
     }
 }
 

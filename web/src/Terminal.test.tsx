@@ -149,7 +149,7 @@ function install() {
           : null;
 
       if (url === "/healthz") {
-        return response({ status: "ok", version: "0.1.1", webui: true, cwd: "/work/project" });
+        return response({ status: "ok", version: "0.2.0", webui: true, cwd: "/work/project" });
       }
       if (url === "/api/capabilities") {
         return response({

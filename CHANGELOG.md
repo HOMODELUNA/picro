@@ -9,6 +9,8 @@
 
 ### Added
 
+- Web UI 的 Git 面板（只读）：左侧显示当前项目的分支、变更文件与增删行数，点击文件在右侧面板打开补丁；顶层目录下显示已有 worktree。后端新增 `GET /api/git/status`、`GET /api/git/diff`、`GET /api/worktrees`，查询由用户的 `git` 完成，`cwd` 与 `path` 必须在服务器允许的目录根内；`git` 能力由「不支持」改为「支持」。非 Git 目录、空仓库与分离 HEAD 都是正常回答（`isGitRepository:false` 或无分支），不是错误。
+
 - `--mode http` 的聊天 API（ticket 03）：`POST /api/agent/new` 新建会话、`POST /api/agent/:id` 发送命令、`GET /api/agent/:id` 读取状态、`GET /api/agent/:id/events` 事件流、`GET /api/agent/running` 运行中会话。每个会话一个独立 actor 任务，支持中止、多客户端订阅，断开 SSE 不影响运行中的 turn。
 - SSE 帧格式与 pi-web 对齐：注释行开头、`connected` 首帧、30 秒心跳、`seq` 与 `sessionId` 字段；pi-web 不消费的 `turn_start`/`turn_end`/`entry_appended`/`bash_execution_update` 不下发。
 - `PICRO_WEB_HEARTBEAT_MS` 覆盖 SSE 心跳间隔。

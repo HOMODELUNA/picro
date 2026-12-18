@@ -1,5 +1,5 @@
 /**
- * The right-hand panel: the file preview and the terminal, as tabs.
+ * The right-hand panel: the file preview, a Git diff, and the terminal, as tabs.
  *
  * Both are read-heavy surfaces — a source file, a shell — and both were cramped
  * in the sidebar and under the chat. They share the right half of the screen the
@@ -13,11 +13,13 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Preview } from "@/components/FilePanel";
+import { DiffPanel } from "@/components/GitPanel";
 import { TerminalPanel } from "@/components/TerminalPanel";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { highlight, isHighlighted } from "@/lib/highlight";
 import { resolveDocLink } from "@/lib/links";
 import type { DocTab, FileTree } from "@/hooks/useFileTree";
+import type { GitState } from "@/hooks/useGit";
 
 /** Whether the file panel has something to show: a file, an error, or a load. */
 function hasPreview(tree: FileTree): boolean {
@@ -107,12 +109,19 @@ type Tab = {
 
 export function RightPanel({
   tree,
+  git,
   terminalCwd,
   terminalOpen,
   onCloseTerminal,
   width,
 }: {
   tree: FileTree;
+  /**
+   * The Git state, whose selected file opens as a diff tab. A build without
+   * Git passes a state whose `selected` never becomes a path, so no tab is
+   * added.
+   */
+  git?: GitState;
   /** The folder the terminal runs in. */
   terminalCwd: string;
   terminalOpen: boolean;
@@ -122,8 +131,9 @@ export function RightPanel({
 }) {
   const previewOpen = hasPreview(tree);
   const docPaths = tree.docs.map((doc) => doc.path).join("\u0000");
+  const diffPath = git?.selected ?? null;
   const [active, setActive] = useState<string | null>(null);
-  const previous = useRef({ previewOpen, terminalOpen, docPaths });
+  const previous = useRef({ previewOpen, terminalOpen, docPaths, diffPath });
 
   // Follow a link from any document the panel shows: the preview itself or one
   // of the documents a link opened. Returns whether the link named a file of
@@ -149,6 +159,8 @@ export function RightPanel({
       setActive("preview");
     } else if (terminalOpen && !before.terminalOpen) {
       setActive("terminal");
+    } else if (diffPath && diffPath !== before.diffPath) {
+      setActive("diff");
     } else if (docPaths && docPaths !== before.docPaths) {
       // The newest document is the one the last link opened.
       const newest = docPaths.split("\u0000").pop();
@@ -156,8 +168,8 @@ export function RightPanel({
         setActive(`doc:${newest}`);
       }
     }
-    previous.current = { previewOpen, terminalOpen, docPaths };
-  }, [previewOpen, terminalOpen, docPaths]);
+    previous.current = { previewOpen, terminalOpen, docPaths, diffPath };
+  }, [previewOpen, terminalOpen, docPaths, diffPath]);
 
   const tabs: Tab[] = [];
   if (previewOpen) {
@@ -180,6 +192,16 @@ export function RightPanel({
       close: "Close",
       onClose: () => tree.closeDoc(doc.path),
       content: <LinkedDoc doc={doc} onFollow={followLink} />,
+    });
+  }
+  if (git && diffPath) {
+    tabs.push({
+      id: "diff",
+      label: diffPath.split("/").filter(Boolean).pop() ?? diffPath,
+      title: `Diff of ${diffPath}`,
+      close: "Close",
+      onClose: () => void git.select(null),
+      content: <DiffPanel git={git} />,
     });
   }
   if (terminalOpen) {

@@ -4,13 +4,13 @@
 
 **Blocked by:** 05, 10
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `/api/git/status` 返回当前项目分支和变更文件
-- [ ] `/api/git/diff` 返回指定文件的 diff
-- [ ] `/api/worktrees` 返回已有 worktree 列表
-- [ ] 复用 pi-web 的 Git 与 worktree 展示组件
-- [ ] 非 Git 目录、空仓库和分离 HEAD 有明确提示
-- [ ] diff 只显示允许范围内的项目文件
-- [ ] 会话切换项目时 Git 信息随之切换
-- [ ] 测试覆盖正常仓库、非仓库、重命名文件和空 diff
+- [x] `/api/git/status` 返回当前项目分支和变更文件
+- [x] `/api/git/diff` 返回指定文件的 diff
+- [x] `/api/worktrees` 返回已有 worktree 列表
+- [x] 复用 pi-web 的 Git 与 worktree 展示组件
+- [x] 非 Git 目录、空仓库和分离 HEAD 有明确提示
+- [x] diff 只显示允许范围内的项目文件
+- [x] 会话切换项目时 Git 信息随之切换
+- [x] 测试覆盖正常仓库、非仓库、重命名文件和空 diff

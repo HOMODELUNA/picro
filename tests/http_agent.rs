@@ -603,7 +603,7 @@ async fn a_body_that_is_not_a_json_object_is_refused() {
 #[tokio::test]
 async fn api_paths_outside_this_slice_answer_unsupported() {
     let server = Server::start().await;
-    for path in ["/api/mcp/status", "/api/git/status"] {
+    for path in ["/api/mcp/status", "/api/plugins"] {
         let (status, body) = server.get(path).await;
         assert_eq!(status, 501, "{path}: {body}");
         assert_eq!(body["code"], json!("unsupported"), "{path}");
@@ -1815,8 +1815,6 @@ async fn an_empty_change_set_is_refused() {
 
 /// Every path the plan lists as unimplemented, with the methods pi-web uses.
 const MISSING_PATHS: &[&str] = &[
-    "/api/git/status",
-    "/api/worktrees",
     "/api/mcp",
     "/api/plugins",
     "/api/skills",
@@ -2690,4 +2688,315 @@ async fn a_bang_command_reaches_the_page_as_bash_output() {
     assert_eq!(event["command"], json!("echo shell-hello"));
     assert_eq!(event["output"], json!("shell-hello\n"));
     assert_eq!(event["exitCode"], json!(0));
+}
+
+// --- Git status, diff, and worktrees (ticket 14) ---
+
+/// Run one `git` command in `dir`, panicking with its output on failure.
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        // A fixed identity and no user configuration: the test repository must
+        // behave the same on every machine.
+        .env("GIT_AUTHOR_NAME", "picro")
+        .env("GIT_AUTHOR_EMAIL", "picro@example.test")
+        .env("GIT_COMMITTER_NAME", "picro")
+        .env("GIT_COMMITTER_EMAIL", "picro@example.test")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A repository with one commit, a modified file, and an untracked file.
+fn git_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a project");
+    git(dir.path(), &["init", "-b", "main"]);
+    std::fs::create_dir_all(dir.path().join("src")).expect("src");
+    std::fs::write(dir.path().join("src").join("main.rs"), "fn main() {}\n").expect("main.rs");
+    std::fs::write(dir.path().join("README.md"), "# hello\n").expect("readme");
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "first"]);
+    std::fs::write(dir.path().join("src").join("main.rs"), "fn main() { }\n").expect("edit");
+    std::fs::write(dir.path().join("notes.txt"), "one\ntwo\n").expect("notes");
+    dir
+}
+
+#[tokio::test]
+async fn git_status_reports_the_branch_and_the_changed_files() {
+    let server = Server::start().await;
+    let project = git_project();
+    let _id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .get(&format!("/api/git/status?cwd={}", project.path().display()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["isGitRepository"], json!(true));
+    assert_eq!(body["branch"], json!("main"));
+    assert_eq!(
+        body["repositoryRoot"],
+        json!(
+            std::fs::canonicalize(project.path())
+                .expect("canonical")
+                .display()
+                .to_string()
+        )
+    );
+
+    let files = body["files"].as_array().expect("a list");
+    let modified = files
+        .iter()
+        .find(|file| file["filePath"].as_str().unwrap().ends_with("src/main.rs"))
+        .expect("the edited file is listed");
+    assert_eq!(modified["status"], json!("modified"));
+    let untracked = files
+        .iter()
+        .find(|file| file["filePath"].as_str().unwrap().ends_with("notes.txt"))
+        .expect("the new file is listed");
+    assert_eq!(untracked["status"], json!("untracked"));
+
+    // The totals count the diff against HEAD plus the new file's lines.
+    assert_eq!(body["additions"], json!(3));
+    assert_eq!(body["deletions"], json!(1));
+}
+
+#[tokio::test]
+async fn a_folder_that_is_not_a_repository_is_a_normal_answer() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("a plain folder");
+    let _id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .get(&format!("/api/git/status?cwd={}", project.path().display()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["isGitRepository"], json!(false));
+    assert_eq!(body["files"], json!([]));
+
+    // The worktree list says the same thing rather than answering an error.
+    let (status, body) = server
+        .get(&format!("/api/worktrees?cwd={}", project.path().display()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["isGit"], json!(false));
+    assert_eq!(body["worktrees"], json!([]));
+}
+
+#[tokio::test]
+async fn a_folder_outside_the_allowed_roots_is_refused() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let _id = server.open_in(project.path()).await;
+
+    let outside = tempfile::tempdir().expect("another folder");
+    for path in [
+        format!("/api/git/status?cwd={}", outside.path().display()),
+        format!("/api/git/diff?cwd={}&path=x", outside.path().display()),
+        format!("/api/worktrees?cwd={}", outside.path().display()),
+    ] {
+        let (status, body) = server.get(&path).await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(body["code"], json!("outside_roots"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_cwd_is_refused_on_every_git_route() {
+    let server = Server::start().await;
+    for path in ["/api/git/status", "/api/git/diff?path=x", "/api/worktrees"] {
+        let (status, body) = server.get(path).await;
+        assert_eq!(status, 400, "{path}: {body}");
+        assert_eq!(body["code"], json!("cwd_missing"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_diff_shows_the_patch_of_a_modified_file() {
+    let server = Server::start().await;
+    let project = git_project();
+    let _id = server.open_in(project.path()).await;
+    let file = project.path().join("src").join("main.rs");
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/git/diff?cwd={}&path={}",
+            project.path().display(),
+            file.display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["supported"], json!(true));
+    assert_eq!(body["status"], json!("modified"));
+    let patch = body["patch"].as_str().expect("a patch");
+    assert!(patch.contains("@@ "), "{patch}");
+    assert!(patch.contains("+fn main() { }"), "{patch}");
+    assert!(patch.contains("-fn main() {}"), "{patch}");
+}
+
+#[tokio::test]
+async fn an_untracked_file_has_a_synthesized_new_file_patch() {
+    let server = Server::start().await;
+    let project = git_project();
+    let _id = server.open_in(project.path()).await;
+    let file = project.path().join("notes.txt");
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/git/diff?cwd={}&path={}",
+            project.path().display(),
+            file.display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["supported"], json!(true));
+    assert_eq!(body["status"], json!("untracked"));
+    let patch = body["patch"].as_str().expect("a patch");
+    assert!(patch.contains("--- /dev/null"), "{patch}");
+    assert!(patch.contains("@@ -0,0 +1,2 @@"), "{patch}");
+    assert!(patch.contains("+one\n+two"), "{patch}");
+}
+
+#[tokio::test]
+async fn a_clean_file_has_no_diff_to_show() {
+    let server = Server::start().await;
+    let project = git_project();
+    let _id = server.open_in(project.path()).await;
+    let file = project.path().join("README.md");
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/git/diff?cwd={}&path={}",
+            project.path().display(),
+            file.display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["supported"], json!(false));
+}
+
+#[tokio::test]
+async fn a_diff_outside_the_allowed_roots_is_refused() {
+    let server = Server::start().await;
+    let project = git_project();
+    let _id = server.open_in(project.path()).await;
+    let outside = tempfile::tempdir().expect("another folder");
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "secret").expect("write");
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/git/diff?cwd={}&path={}",
+            project.path().display(),
+            secret.display()
+        ))
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], json!("outside_roots"));
+}
+
+#[tokio::test]
+async fn a_rename_reports_its_original_path() {
+    let server = Server::start().await;
+    let project = git_project();
+    git(project.path(), &["mv", "README.md", "READ.md"]);
+    let _id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .get(&format!("/api/git/status?cwd={}", project.path().display()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let files = body["files"].as_array().expect("a list");
+    let renamed = files
+        .iter()
+        .find(|file| file["status"] == json!("renamed"))
+        .expect("a rename is listed as one");
+    assert!(
+        renamed["filePath"].as_str().unwrap().ends_with("READ.md"),
+        "{renamed}"
+    );
+    let original = renamed["originalPath"].as_str().expect("the old path");
+    assert!(original.ends_with("README.md"), "{original}");
+}
+
+#[tokio::test]
+async fn worktrees_lists_the_main_checkout_and_a_linked_one() {
+    let server = Server::start().await;
+    let project = git_project();
+    let linked = tempfile::tempdir().expect("a folder for the worktree");
+    let linked_path = linked.path().join("other");
+    git(
+        project.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "other",
+            linked_path.to_str().unwrap(),
+        ],
+    );
+    let _id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .get(&format!("/api/worktrees?cwd={}", project.path().display()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["isGit"], json!(true));
+    assert_eq!(body["isTopLevel"], json!(true));
+    let worktrees = body["worktrees"].as_array().expect("a list");
+    assert_eq!(worktrees.len(), 2, "{worktrees:?}");
+    assert_eq!(worktrees[0]["isMain"], json!(true));
+    assert_eq!(worktrees[0]["branch"], json!("main"));
+    assert_eq!(worktrees[1]["isMain"], json!(false));
+    assert_eq!(worktrees[1]["branch"], json!("other"));
+    // The current worktree is the one the page is showing.
+    assert_eq!(
+        body["currentWorktreePath"],
+        json!(worktrees[0]["path"].as_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn a_subfolder_of_a_worktree_is_not_a_top_level_folder() {
+    let server = Server::start().await;
+    let project = git_project();
+    let _id = server.open_in(&project.path().join("src")).await;
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/worktrees?cwd={}",
+            project.path().join("src").display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["isGit"], json!(true));
+    // The worktree list belongs to the repository's top: a subfolder would only
+    // repeat it, so the page hides the list there.
+    assert_eq!(body["isTopLevel"], json!(false));
+}
+
+#[tokio::test]
+async fn an_empty_repository_with_a_detached_head_answers_without_a_branch() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("an empty repository");
+    git(project.path(), &["init", "-b", "main"]);
+    let _id = server.open_in(project.path()).await;
+
+    // No commits yet: `HEAD` names nothing, so there is no branch to report and
+    // no diff against it. The answer is still a repository.
+    let (status, body) = server
+        .get(&format!("/api/git/status?cwd={}", project.path().display()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["isGitRepository"], json!(true));
+    assert_eq!(body["branch"], json!(null));
+    assert_eq!(body["additions"], json!(0));
+    assert_eq!(body["deletions"], json!(0));
 }

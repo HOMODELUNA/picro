@@ -4,9 +4,10 @@ The `web/` project is the picro Web UI frontend.
 
 - Upstream reference: pi-web `0.22.2` (see `wang/plan-webui.md`).
 - pi baseline: `1.10.0`.
-- Current state: tickets 01–13. Chat, sessions, models/tools, projects and
-  trust, settings, capabilities, the file explorer, and the terminal dock are
-  implemented; Git and worktrees remain ticket 14.
+- Current state: tickets 01–14. Chat, sessions, models/tools, projects and
+  trust, settings, capabilities, the file explorer, the terminal dock, and the
+  read-only Git panel (status, diffs, worktrees) are implemented. Ticket 11
+  (release and end-to-end verification) remains.
 
 ## Why the components are not copied verbatim
 
@@ -39,6 +40,7 @@ ticket's verification: no Node built-in, no `next/`, no pi SDK.
 | `src/components/FilePanel.tsx`, `src/hooks/useFileTree.ts` | file explorer components | Rewritten against picro's file API; lazy directory tree and search in the left column, preview in the right panel |
 | `src/components/RightPanel.tsx` | `right-panel-container` plus pi-web's file panel | New: the right half of the layout, a tab strip over the file preview and the terminal |
 | `src/components/Splitter.tsx`, `src/hooks/useLayout.ts` | `right-panel-resize-handle`, `panel-resize-handle` | New: draggable dividers with keyboard access; sizes kept in `localStorage` |
+| `src/components/GitPanel.tsx`, `src/hooks/useGit.ts` | Git panel and worktree list | Rewritten as read-only views over picro's `git`, `git/diff`, and `worktrees` routes; the diff opens as a right-panel tab instead of an inline viewer |
 | `src/lib/composer.ts` | slash-command menu and `!` handling in `ChatInput.tsx` | New: the composer's input classification (`/command`, `/skill:`, `!command`) and the command menu's candidates |
 | `src/components/TerminalPanel.tsx` | `components/TerminalPanel.tsx` | Rewritten against picro's terminal API with `@xterm/xterm` and `@xterm/addon-fit`; no pi SDK or Node built-ins |
 | `src/styles.css` | `app/globals.css` (3417 lines) | Rewritten for the features implemented here, with pi-web's colour and spacing language |
@@ -50,7 +52,8 @@ upstream MIT notice alongside it.
 ## Known differences from pi-web
 
 - No KaTeX or Mermaid rendering; maths and diagrams show as their source.
-- No Git/worktree panels yet (ticket 14). The file explorer and terminal dock are
+- The Git panel is read-only: staging, committing, and creating or removing
+  worktrees are left to the terminal. The file explorer and terminal dock are
   written in pi-web's layout and vocabulary rather than copied.
 - No message editing, fork, or `/tree`; picro has no such API.
 - Tool cards show text output; image results are not rendered yet.

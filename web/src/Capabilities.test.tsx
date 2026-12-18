@@ -75,6 +75,15 @@ function install() {
       if (url.startsWith("/api/project-trust")) {
         return response({ requiresTrust: false, trusted: true, decision: null, inherited: false });
       }
+      if (url.startsWith("/api/git/status")) {
+        return response({ isGitRepository: false, repositoryRoot: null, files: [], additions: 0, deletions: 0 });
+      }
+      if (url.startsWith("/api/git/diff")) {
+        return response({ supported: false });
+      }
+      if (url.startsWith("/api/worktrees")) {
+        return response({ projectRoot: null, projectKey: null, isGit: false, isTopLevel: false, currentWorktreePath: null, worktrees: [] });
+      }
       if (url === "/api/sessions") {
         return response({ sessions: [], broken: [], runningSessionIds: [], sessionListVersion: "v" });
       }
@@ -124,6 +133,9 @@ describe("the capability list", () => {
     for (const key of ["chat", "sessions", "models", "tools", "projects", "settings", "terminal"]) {
       expect(supports(key)).toBe(true);
     }
+    // `files` and `git` are named by the server, not by this list: their panels
+    // fetch on mount, so promising them locally would make a build without them
+    // send requests for a feature it lacks.
     for (const key of ["files", "git", "mcp", "plugins", "subagents"]) {
       expect(supports(key)).toBe(false);
     }
@@ -175,11 +187,11 @@ describe("a URL for a missing feature", () => {
   });
 
   it("returns to the chat from the button", async () => {
-    window.history.replaceState(null, "", "/files");
+    window.history.replaceState(null, "", "/git");
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findByText(/The file explorer is not available yet/);
+    await screen.findByText(/Git integration is not available yet/);
     await user.click(screen.getByRole("button", { name: "Back to the chat" }));
 
     await waitFor(() => expect(window.location.pathname).toBe("/"));

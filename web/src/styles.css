@@ -1426,6 +1426,199 @@ code {
   overflow: hidden;
 }
 
+/* The Git half of the left column: a branch header, the changed files, and the
+   worktrees. It is a fixed-height block under the file tree, because the list of
+   changes is short and the file tree needs the rest of the column. */
+
+.git-panel {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  max-height: 40%;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+}
+
+.git-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem 0.4rem;
+}
+
+.git-panel-head h2 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.git-branch {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-refresh {
+  flex: none;
+  padding: 0 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  color: var(--foreground);
+  font-size: 0.75rem;
+}
+
+.git-panel-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 0.5rem;
+}
+
+.git-totals {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0 0.75rem 0.35rem;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+
+.git-added {
+  color: #4ade80;
+}
+
+.git-deleted {
+  color: #f87171;
+}
+
+.git-count {
+  color: var(--muted);
+}
+
+.git-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.git-file {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  width: 100%;
+  padding: 0.22rem 0.75rem;
+  border: 0;
+  background: none;
+  color: var(--foreground);
+  text-align: left;
+  font-size: 0.78rem;
+}
+
+.git-file:hover,
+.git-file.active {
+  background: var(--surface-2);
+}
+
+.git-status {
+  flex: none;
+  width: 0.85rem;
+  font-family: var(--mono);
+  font-weight: 600;
+  text-align: center;
+}
+
+.git-modified { color: #d6a84b; }
+.git-added, .git-untracked { color: #4ade80; }
+.git-deleted, .git-conflict { color: #f87171; }
+.git-renamed { color: #60a5fa; }
+
+.git-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-file-folder {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.7rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-worktrees {
+  padding: 0.4rem 0.75rem 0;
+}
+
+.git-worktrees h3 {
+  margin: 0 0 0.25rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.worktree-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.75rem;
+}
+
+.worktree-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  padding: 0.15rem 0;
+  color: var(--muted);
+}
+
+.worktree-row.current {
+  color: var(--foreground);
+}
+
+.worktree-branch {
+  color: var(--accent);
+  font-family: var(--mono);
+}
+
+.worktree-badge {
+  padding: 0 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  font-size: 0.65rem;
+  text-transform: uppercase;
+}
+
+.worktree-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A patch keeps its leading +/- and its column alignment, so it is plain text in
+   a monospace block rather than a highlighted Markdown body. */
+
+.diff-body {
+  margin: 0;
+  padding: 0.75rem;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  white-space: pre;
+}
+
 .file-panel-head {
   display: flex;
   flex-direction: column;

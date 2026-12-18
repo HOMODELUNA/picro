@@ -94,6 +94,15 @@ function installServer() {
       if (url === "/api/tools/settings") {
         return json({ tools: ["read", "bash", "edit", "write"], available: ["read", "bash", "edit", "write"] });
       }
+      if (url.startsWith("/api/git/status")) {
+        return json({ isGitRepository: false, repositoryRoot: null, files: [], additions: 0, deletions: 0 });
+      }
+      if (url.startsWith("/api/git/diff")) {
+        return json({ supported: false });
+      }
+      if (url.startsWith("/api/worktrees")) {
+        return json({ projectRoot: null, projectKey: null, isGit: false, isTopLevel: false, currentWorktreePath: null, worktrees: [] });
+      }
       if (url === "/api/sessions") {
         return json({
           sessions: [],

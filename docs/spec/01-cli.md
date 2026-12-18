@@ -160,6 +160,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 未实现的能力返回 `501` 与 `"code":"unsupported"`，`error` 里的名字是产品功能名（如 “The file explorer”），不是路由。
 - 不属于任何已知能力的 `/api/*` 路径返回 `404` 与 `"code":"unknown_route"`：拼错的地址不该被当成「功能未实现」，否则页面会隐藏一个从未存在过的入口。
 - `GET /api/capabilities` 返回本构建支持与不支持的能力清单；路由、该清单与前端判断共用 `src/modes/http/capabilities.rs` 一处定义。
+- 历史消息里的 role 只投影 `user`、`assistant`、`toolResult`、`bashExecution`：`system` 与 picro 未建模的 role（如 `hookMessage`）既不出现在 `messages` 中，也不计入 `messageCount`、不占分页窗口。`bashExecution` 记录 `command`、`output`、`exitCode`、`cancelled`、`excludeFromContext`，且不作为模型上下文。
 - 每个会话一个独立 actor 任务，同一会话同时只运行一轮；多个 SSE 客户端都会收到事件。
 - 事件流以注释行开头，随后是 `connected`，空闲时每 30 秒一个 `heartbeat`。
 - 客户端断开 SSE 不取消正在运行的 turn；落后的客户端收到 `session_ended` 后重连。

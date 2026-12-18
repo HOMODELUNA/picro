@@ -38,6 +38,10 @@
 
 ### Fixed
 
+- 打开由 pi 写入的会话时网页崩溃（`Cannot read properties of undefined (reading 'some')`）：会话文件里的 `bashExecution`（`!command` 的结果）与 picro 不认识的 role（如 `hookMessage`）此前被反序列化成 `{"role":"Unknown"}` 且没有 `content`，前端按 assistant 消息渲染时崩在 `message.content.some`。现在：
+  - 后端 `SessionMessage` 新增 `bashExecution` 变体（命令、输出、退出码等字段完整保留，可作为对话行渲染，不进入模型上下文），不认识的 role 不再出现在消息窗口、`messageCount` 与分页里。
+  - 前端新增 `normaliseMessage`/`normaliseMessages`：丢弃无法渲染的 role，把 `user` 消息的 blocks 数组（pi 的写法 `content: [{type:"text",...}]`）压平成文本，`assistant`/`toolResult` 缺 `content` 时补空数组；`MessageView.replyState` 也对缺失的 `content` 做了防护。
+
 - 切换会话不再在两个会话之间来回跳转：页面只在“没有选定会话”时才采纳 hook 报出的 session id，一次点击不会触发重复订阅与历史读取（此前会卡顿甚至拖垮浏览器）。
 
 - `readFile` 拼出 `??kind=read` 的查询串（`cwd` 参数与 `kind` 各带一个 `?`），已修正为单一查询串。

@@ -1114,7 +1114,11 @@ fn project_message(
             content: replace_blocks(content, edit),
             is_error,
         }),
-        SessionMessage::System { .. } | SessionMessage::Unknown => {}
+        // A `!command` run is transcript, not context: it only reaches the model
+        // when it was recorded as a user message by the shell path itself.
+        SessionMessage::System { .. }
+        | SessionMessage::BashExecution { .. }
+        | SessionMessage::Unknown => {}
     }
 }
 

@@ -14,15 +14,85 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Preview } from "@/components/FilePanel";
 import { TerminalPanel } from "@/components/TerminalPanel";
-import type { FileTree } from "@/hooks/useFileTree";
+import { MarkdownBody } from "@/components/MarkdownBody";
+import { highlight, isHighlighted } from "@/lib/highlight";
+import { resolveDocLink } from "@/lib/links";
+import type { DocTab, FileTree } from "@/hooks/useFileTree";
 
 /** Whether the file panel has something to show: a file, an error, or a load. */
 function hasPreview(tree: FileTree): boolean {
   return Boolean(tree.preview || tree.previewError || tree.loadingPreview);
 }
 
+/** One linked document: the text of a file reached by following a link. */
+function LinkedDoc({
+  doc,
+  onFollow,
+}: {
+  doc: DocTab;
+  /**
+   * Follow a link the document contains, resolved against this document.
+   * Returns true when the link was a file of the project and is being opened.
+   */
+  onFollow: (from: string, href: string) => boolean;
+}) {
+  if (doc.loading) {
+    return <p className="file-note">Loading…</p>;
+  }
+  if (doc.error) {
+    return (
+      <p className="file-note file-error" role="alert">
+        {doc.error}
+      </p>
+    );
+  }
+  const file = doc.contents;
+  if (!file) {
+    return null;
+  }
+  if (file.kind === "binary") {
+    return (
+      <p className="file-note">
+        {file.path} is a binary file ({file.size} bytes). picro shows text previews
+        only.
+      </p>
+    );
+  }
+  const text = file.text ?? "";
+  if (file.language === "markdown") {
+    return (
+      <div className="file-preview">
+        <MarkdownBody
+          text={text}
+          onFollowLink={(href) => {
+            // Only a link that names a file of this project is ours; an
+            // external address is left to the browser's new tab.
+            if (!resolveDocLink(doc.path, href)) {
+              return false;
+            }
+            return onFollow(doc.path, href);
+          }}
+        />
+      </div>
+    );
+  }
+  const language = file.language;
+  const html = language && isHighlighted(language) ? highlight(text, language) : null;
+  return (
+    <div className="file-preview">
+      <pre className="file-code">
+        {html ? (
+          <code dangerouslySetInnerHTML={{ __html: html }} />
+        ) : (
+          <code>{text}</code>
+        )}
+      </pre>
+    </div>
+  );
+}
+
 type Tab = {
-  id: "preview" | "terminal";
+  id: string;
   label: string;
   title: string;
   /**
@@ -51,20 +121,39 @@ export function RightPanel({
   width?: number | null;
 }) {
   const previewOpen = hasPreview(tree);
+  const docPaths = tree.docs.map((doc) => doc.path).join("\u0000");
   const [active, setActive] = useState<string | null>(null);
-  const previous = useRef({ previewOpen, terminalOpen });
+  const previous = useRef({ previewOpen, terminalOpen, docPaths });
+
+  // Follow a link from any document the panel shows: the preview itself or one
+  // of the documents a link opened. Returns whether the link named a file of
+  // this project, which is what decides between the panel and a browser tab.
+  const followLink = (from: string, href: string): boolean => {
+    if (!resolveDocLink(from, href)) {
+      return false;
+    }
+    void tree.openLinkedFile(from, href);
+    return true;
+  };
 
   // Opening something brings its tab to the front: a click on a file must show
-  // the file, and a click on "Terminal" must show the shell.
+  // the file, a link must show what it points at, and "Terminal" must show the
+  // shell.
   useEffect(() => {
     const before = previous.current;
     if (previewOpen && !before.previewOpen) {
       setActive("preview");
     } else if (terminalOpen && !before.terminalOpen) {
       setActive("terminal");
+    } else if (docPaths && docPaths !== before.docPaths) {
+      // The newest document is the one the last link opened.
+      const newest = docPaths.split("\u0000").pop();
+      if (newest) {
+        setActive(`doc:${newest}`);
+      }
     }
-    previous.current = { previewOpen, terminalOpen };
-  }, [previewOpen, terminalOpen]);
+    previous.current = { previewOpen, terminalOpen, docPaths };
+  }, [previewOpen, terminalOpen, docPaths]);
 
   const tabs: Tab[] = [];
   if (previewOpen) {
@@ -74,7 +163,19 @@ export function RightPanel({
       title: tree.preview?.path ?? "preview",
       close: "Close",
       onClose: tree.closePreview,
-      content: <Preview tree={tree} />,
+      // The preview names the document it is showing, so the link resolves
+      // against that path rather than a second guess at it.
+      content: <Preview tree={tree} onFollowLink={followLink} />,
+    });
+  }
+  for (const doc of tree.docs) {
+    tabs.push({
+      id: `doc:${doc.path}`,
+      label: doc.path,
+      title: doc.path,
+      close: "Close",
+      onClose: () => tree.closeDoc(doc.path),
+      content: <LinkedDoc doc={doc} onFollow={followLink} />,
     });
   }
   if (terminalOpen) {

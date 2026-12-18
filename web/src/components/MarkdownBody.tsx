@@ -9,6 +9,12 @@
  *
  * The same plugins and element mapping are used everywhere, so a code block
  * looks the same in a reply and in a tool result.
+ *
+ * Links are the one place where context matters. A reply's links leave picro —
+ * they are the web pages the model is talking about — while a link inside a
+ * previewed file names a document in the project, and opening that in a second
+ * browser tab would lose the page the user is working in. So the preview passes
+ * a handler, and the link becomes a way to read the next file in the panel.
  */
 
 import { memo } from "react";
@@ -21,6 +27,12 @@ type Props = {
   text: string;
   /** Rendered inside a tool card, which already has its own frame. */
   compact?: boolean;
+  /**
+   * Follow a link inside a previewed document instead of leaving the page.
+   * Returns true when it took the link; false leaves the anchor to the browser,
+   * which opens it in a new tab as any other link in the transcript does.
+   */
+  onFollowLink?: (href: string) => boolean;
 };
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
@@ -41,17 +53,29 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export const MarkdownBody = memo(function MarkdownBody({ text, compact }: Props) {
+export const MarkdownBody = memo(function MarkdownBody({ text, compact, onFollowLink }: Props) {
   return (
     <div className={compact ? "markdown markdown-compact" : "markdown"}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
           a({ href, children }) {
-            // A transcript's links open elsewhere; keeping the page in place
-            // means a misclick never loses the conversation.
+            // Every link opens in a new tab by default: keeping the page in
+            // place means a misclick never loses the conversation. In a
+            // previewed document the caller may claim the link first, because a
+            // relative link there is a file of this project rather than a page
+            // on the web.
             return (
-              <a href={href} target="_blank" rel="noreferrer noopener">
+              <a
+                href={href}
+                target="_blank"
+                rel="noreferrer noopener"
+                onClick={(event) => {
+                  if (onFollowLink && href && onFollowLink(href)) {
+                    event.preventDefault();
+                  }
+                }}
+              >
                 {children}
               </a>
             );

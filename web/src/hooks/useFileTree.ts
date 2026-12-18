@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { describe } from "@/hooks/useAgentSession";
+import { resolveDocLink } from "@/lib/links";
 import { listFiles, readFile, readFileIndex } from "@/api/client";
 import type { FileContents, FileEntry } from "@/api/types";
 
@@ -17,6 +18,15 @@ export type LoadedDirectory = {
   entries: FileEntry[];
   loading: boolean;
   error: string | null;
+};
+
+/** A document opened from a link inside the previewed file. */
+export type DocTab = {
+  /** The path below the project root, which is the tab's key and title. */
+  path: string;
+  contents: FileContents | null;
+  error: string | null;
+  loading: boolean;
 };
 
 export type FileTree = {
@@ -31,6 +41,12 @@ export type FileTree = {
   /** A preview request failed. */
   previewError: string | null;
   loadingPreview: boolean;
+  /** Documents opened by following a link, in the order they were opened. */
+  docs: DocTab[];
+  /** Follow a link from a previewed document to another file of the project. */
+  openLinkedFile: (from: string, href: string) => Promise<void>;
+  /** Close one of the linked documents. */
+  closeDoc: (path: string) => void;
   open: (path: string) => Promise<void>;
   collapse: (path: string) => void;
   previewFile: (path: string) => Promise<void>;
@@ -68,6 +84,7 @@ export function useFileTree(root: string, enabled = true): FileTree {
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [results, setResults] = useState<FileEntry[] | null>(null);
+  const [docs, setDocs] = useState<DocTab[]>([]);
   const index = useRef<FileEntry[] | null>(null);
   const mounted = useRef(true);
 
@@ -111,6 +128,7 @@ export function useFileTree(root: string, enabled = true): FileTree {
     setExpanded(new Set());
     setPreview(null);
     setPreviewError(null);
+    setDocs([]);
     setResults(null);
     index.current = null;
     void load("");
@@ -164,6 +182,53 @@ export function useFileTree(root: string, enabled = true): FileTree {
     setPreviewError(null);
   }, []);
 
+  /**
+   * Follow a link in the previewed document.
+   *
+   * The link is written the way a reader of the file would write it, so it is
+   * resolved against the document that contains it. A link that leaves the
+   * project is not ours to open, and the browser is left to handle it.
+   */
+  const openLinkedFile = useCallback(
+    async (from: string, href: string) => {
+      const path = resolveDocLink(from, href);
+      if (!path) {
+        return;
+      }
+      setDocs((previous) =>
+        previous.some((doc) => doc.path === path)
+          ? previous
+          : [...previous, { path, contents: null, error: null, loading: true }],
+      );
+      try {
+        const contents = await readFile(path, root);
+        if (!mounted.current) {
+          return;
+        }
+        setDocs((previous) =>
+          previous.map((doc) =>
+            doc.path === path ? { ...doc, contents, error: null, loading: false } : doc,
+          ),
+        );
+      } catch (cause) {
+        if (mounted.current) {
+          setDocs((previous) =>
+            previous.map((doc) =>
+              doc.path === path
+                ? { ...doc, contents: null, error: describe(cause), loading: false }
+                : doc,
+            ),
+          );
+        }
+      }
+    },
+    [root],
+  );
+
+  const closeDoc = useCallback((path: string) => {
+    setDocs((previous) => previous.filter((doc) => doc.path !== path));
+  }, []);
+
   const search = useCallback(
     async (query: string) => {
       const trimmed = query.trim().toLowerCase();
@@ -210,6 +275,9 @@ export function useFileTree(root: string, enabled = true): FileTree {
     preview,
     previewError,
     loadingPreview,
+    docs,
+    openLinkedFile,
+    closeDoc,
     open,
     collapse,
     previewFile,

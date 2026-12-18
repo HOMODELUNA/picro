@@ -196,8 +196,7 @@ export async function listFiles(path: string, cwd: string): Promise<FileListing>
 
 /** Read a file's contents. */
 export async function readFile(path: string, cwd: string): Promise<FileContents> {
-  const query = cwdQuery(cwd, "kind=read");
-  return request<FileContents>(`/api/files${encodePath(path)}?${query}`);
+  return request<FileContents>(`/api/files${encodePath(path)}${cwdQuery(cwd, "kind=read")}`);
 }
 
 /**

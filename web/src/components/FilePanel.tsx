@@ -20,7 +20,19 @@ import { parentOf, type FileTree } from "@/hooks/useFileTree";
 import { highlight, isHighlighted } from "@/lib/highlight";
 
 /** Render the file being previewed the way its type deserves. */
-export function Preview({ tree }: { tree: FileTree }) {
+export function Preview({
+  tree,
+  onFollowLink,
+}: {
+  tree: FileTree;
+  /**
+   * Follow a link inside the document. A previewed README's `docs/guide.md` is
+   * a file of the project: opening it here keeps the reader in the panel
+   * instead of sending them to a second browser tab. Returns true when the link
+   * was one of ours; an external link is left to the browser.
+   */
+  onFollowLink?: (from: string, href: string) => boolean;
+}) {
   const file = tree.preview;
   if (tree.loadingPreview) {
     return <p className="file-note">Loading…</p>;
@@ -50,7 +62,12 @@ export function Preview({ tree }: { tree: FileTree }) {
   if (file.language === "markdown") {
     return (
       <div className="file-preview">
-        <MarkdownBody text={text} />
+        <MarkdownBody
+          text={text}
+          onFollowLink={
+            onFollowLink ? (href) => onFollowLink(file.path, href) : undefined
+          }
+        />
       </div>
     );
   }

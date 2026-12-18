@@ -65,7 +65,18 @@ function install() {
     src: [entry("main.rs", false, "src/main.rs")],
   };
   CONTROL.files = {
-    "README.md": { kind: "text", text: "# Hello\n\nSome **markdown**.", size: 26, language: "markdown" },
+    "README.md": {
+      kind: "text",
+      text: "# Hello\n\nSome **markdown**.\n\nSee [the guide](docs/guide.md) and [the site](https://pi.dev).",
+      size: 26,
+      language: "markdown",
+    },
+    "docs/guide.md": {
+      kind: "text",
+      text: "# The guide\n\nBack to [the readme](../README.md).",
+      size: 30,
+      language: "markdown",
+    },
     "src/main.rs": { kind: "text", text: "fn main() {}", size: 13, language: "rust" },
     "blob.bin": { kind: "binary", text: null, size: 4, language: null },
   };
@@ -315,6 +326,62 @@ describe("the file panel", () => {
     expect(column.contains(tree)).toBe(true);
     expect(column.contains(screen.getByRole("region", { name: "Sessions" }))).toBe(true);
     expect(column.contains(panel)).toBe(false);
+  });
+
+  it("opens a link inside a previewed document in a panel tab instead of a new page", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await screen.findByRole("heading", { name: "Hello" });
+
+    const link = await screen.findByRole("link", { name: "the guide" });
+    // A relative link names a file of this project, so it is the panel's
+    // business: a second browser tab would lose the page being read.
+    expect(link.getAttribute("target")).toBe("_blank");
+    await user.click(link);
+
+    // The document opens in its own tab of the right panel, beside the readme.
+    expect(await screen.findByRole("heading", { name: "The guide" })).toBeTruthy();
+    const panel = screen.getByRole("complementary", { name: "Panel" });
+    expect(panel.textContent).toContain("docs/guide.md");
+    const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
+    expect(tabs).toContain("README.md");
+    expect(tabs).toContain("docs/guide.md");
+    // The file was read from the server, under the project the tree shows.
+    expect(CONTROL.requests.some((url) => url.startsWith("/api/files/docs/guide.md"))).toBe(true);
+  });
+
+  it("leaves an external link in a previewed document to the browser", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await screen.findByRole("heading", { name: "Hello" });
+
+    const external = await screen.findByRole("link", { name: "the site" });
+    expect(external.getAttribute("href")).toBe("https://pi.dev");
+    expect(external.getAttribute("target")).toBe("_blank");
+    await user.click(external);
+
+    // No panel tab was opened for a page this server does not hold.
+    await waitFor(() => {
+      const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
+      expect(tabs).not.toContain("https://pi.dev");
+    });
+    expect(CONTROL.requests.some((url) => url.includes("pi.dev"))).toBe(false);
+  });
+
+  it("returns to the readme from the linked document's tab", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("link", { name: "the guide" }));
+    await screen.findByRole("heading", { name: "The guide" });
+
+    await user.click(screen.getByRole("tab", { name: "README.md" }));
+    expect(await screen.findByRole("heading", { name: "Hello" })).toBeTruthy();
   });
 
   it("does not exist when the build lacks the file explorer", async () => {

@@ -30,7 +30,7 @@ ticket's verification: no Node built-in, no `next/`, no pi SDK.
 | picro file | pi-web counterpart | Change |
 |---|---|---|
 | `src/components/MessageView.tsx` | `components/MessageView.tsx` (2414 lines) | Rewritten: keeps the user/assistant/thinking layout and the aborted/error/empty notices; drops subagents, codemode, MCP and web cards, which picro does not have |
-| `src/components/MarkdownBody.tsx` | `components/MarkdownBody.tsx` | Rewritten: GFM plus Prism code blocks; no KaTeX or Mermaid yet |
+| `src/components/MarkdownBody.tsx` | `components/MarkdownBody.tsx` | Rewritten: GFM plus Prism code blocks; no KaTeX or Mermaid yet. Links open in a new tab by default, and a preview claims project-relative ones (`src/lib/links.ts`) to open in the right panel |
 | `src/components/ToolCallCard.tsx` | part of `MessageView.tsx` | Rewritten: name, argument summary, collapsible output, duration, failure state |
 | `src/lib/transcript.ts` | `hooks/useAgentSession.ts` (2706 lines) | New: a pure reducer for streamed deltas, which upstream does inline in the hook |
 | `src/lib/highlight.ts` | `hooks/usePrismLanguages.ts`, `lib/prism-languages.ts` | Rewritten: a fixed language set instead of a runtime-loaded one |

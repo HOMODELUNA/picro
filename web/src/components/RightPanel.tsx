@@ -129,10 +129,14 @@ export function RightPanel({
   // of the documents a link opened. Returns whether the link named a file of
   // this project, which is what decides between the panel and a browser tab.
   const followLink = (from: string, href: string): boolean => {
-    if (!resolveDocLink(from, href)) {
+    const path = resolveDocLink(from, href);
+    if (!path) {
       return false;
     }
     void tree.openLinkedFile(from, href);
+    // A link to a document whose tab is already open brings that tab forward
+    // rather than adding a second one.
+    setActive(`doc:${path}`);
     return true;
   };
 

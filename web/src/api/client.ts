@@ -20,6 +20,7 @@ import type {
   FileContents,
   FileIndex,
   FileListing,
+  ServerCommand,
   SessionInfo,
   TerminalSession,
   TerminalWireEvent,
@@ -418,4 +419,39 @@ export function streamTerminal(
     source.onerror = onError;
   }
   return () => source.close();
+}
+
+/** The slash commands the server discovered: templates and skills. */
+export async function readCommands(sessionId: string): Promise<ServerCommand[]> {
+  // `get_commands` is an idle command; a session that is running answers with a
+  // refusal, and the menu simply has no server commands to add.
+  const answer = await sendCommand<{ commands?: ServerCommand[] }>(sessionId, {
+    type: "get_commands",
+  });
+  return answer?.commands ?? [];
+}
+
+/** Run a shell command in the session's folder, as `!`/`!!` do in the TUI. */
+export async function runShell(
+  sessionId: string,
+  command: string,
+  excludeFromContext: boolean,
+): Promise<{ output?: string; exitCode?: number | null; cancelled?: boolean }> {
+  return sendCommand(sessionId, { type: "bash", command, excludeFromContext });
+}
+
+/** Compact the session's context, optionally with a focus instruction. */
+export async function compactSession(
+  sessionId: string,
+  customInstructions: string | null,
+): Promise<void> {
+  await sendCommand(sessionId, {
+    type: "compact",
+    ...(customInstructions ? { customInstructions } : {}),
+  });
+}
+
+/** Name the session; the name is what the sidebar and the header show. */
+export async function nameSession(sessionId: string, name: string): Promise<void> {
+  await sendCommand(sessionId, { type: "set_session_name", name });
 }

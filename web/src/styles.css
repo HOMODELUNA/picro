@@ -635,9 +635,62 @@ code {
 /* Composer */
 
 .composer {
+  position: relative;
   flex: none;
   padding: 0.75rem 0 1rem;
   border-top: 1px solid var(--border);
+}
+
+/* The slash-command menu, floating above the composer. */
+
+.command-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 0.25rem);
+  z-index: 5;
+  max-height: 16rem;
+  margin: 0;
+  padding: 0.25rem;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.command-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  width: 100%;
+  padding: 0.3rem 0.5rem;
+  border: 0;
+  border-radius: 0.35rem;
+  background: none;
+  text-align: left;
+  font-size: 0.8rem;
+}
+
+.command-row:hover,
+.command-row.active {
+  background: var(--surface-2);
+}
+
+.command-name {
+  flex: none;
+  color: var(--accent);
+  font-family: var(--mono);
+}
+
+.command-description {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer textarea {

@@ -129,12 +129,23 @@ export type AgentWireEvent =
       isError?: boolean;
       durationMs?: number;
     }
-  | { type: "bash_output"; command: string; output: string }
+  | {
+      type: "bash_output";
+      command: string;
+      output: string;
+      exitCode?: number | null;
+      cancelled?: boolean;
+    }
   | { type: "queue_update"; followUp?: string[] }
   | { type: "auto_retry_start"; attempt: number; maxAttempts: number; errorMessage?: string }
   | { type: "auto_retry_end"; success: boolean; attempt: number }
   | { type: "compaction_start"; reason: string }
-  | { type: "compaction_end"; reason: string; errorMessage?: string }
+  | {
+      type: "compaction_end";
+      reason: string;
+      errorMessage?: string;
+      result?: unknown;
+    }
   | { type: "prompt_done"; aborted?: boolean }
   | { type: "prompt_error"; errorMessage: string }
   | { type: "session_ended"; sessionId: string; reason?: string }
@@ -153,6 +164,13 @@ export type AgentState = {
   pendingMessageCount?: number;
   autoCompactionEnabled?: boolean;
   followUpMode?: string;
+};
+
+/** One command the server discovered: a prompt template or a skill. */
+export type ServerCommand = {
+  name: string;
+  description?: string;
+  source: "prompt" | "skill";
 };
 
 /** The error body every API route uses. */

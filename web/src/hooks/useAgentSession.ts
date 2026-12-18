@@ -438,18 +438,18 @@ export function useAgentSession(options: SessionOptions): SessionController {
   }, [sessionId]);
 
   // The commands the server discovered — prompt templates and skills — are a
-  // property of the session's folder and settings, so they are re-read when the
-  // session changes. A session that is running answers `get_commands` with a
-  // refusal; the menu then simply offers the built-ins until it settles.
-  const settling = running || waiting;
-  const settledId = sessionId;
+  // property of the session's folder and settings, so they are read once when
+  // the session changes. The server answers this while a turn is running too, so
+  // there is nothing to re-ask for when a turn starts or settles: a second
+  // request per turn was only noise (and, before the server learned to answer
+  // it, a 400 the browser logged as a console error).
   useEffect(() => {
-    if (!settledId) {
+    if (!sessionId) {
       setCommands([]);
       return;
     }
     let active = true;
-    readCommands(settledId)
+    readCommands(sessionId)
       .then((list) => {
         if (active) {
           setCommands(list);
@@ -461,7 +461,7 @@ export function useAgentSession(options: SessionOptions): SessionController {
     return () => {
       active = false;
     };
-  }, [settledId, settling]);
+  }, [sessionId]);
 
   const prompt = useCallback(
     async (message: string) => {

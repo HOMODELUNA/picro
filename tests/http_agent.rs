@@ -3415,3 +3415,36 @@ async fn deleting_a_session_that_another_process_holds_is_refused() {
     assert_eq!(status, 200);
     drop(store);
 }
+
+// --- get_commands while a turn is running (composer's `/` menu) ---
+
+#[tokio::test]
+async fn get_commands_is_answered_while_a_turn_runs() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let id = server.open_in(project.path()).await;
+
+    // A turn that stays open: the page now opens its `/` menu mid-turn, and a
+    // refused request was a 400 the browser logged as a console error.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "start a turn" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    server.provider.wait_for_request(0).await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "get_commands" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let commands = body["data"]["commands"].as_array().expect("a list");
+    assert!(
+        !commands.is_empty(),
+        "the built-in prompt templates are listed: {body}"
+    );
+}

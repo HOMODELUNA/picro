@@ -265,6 +265,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 
 - `modelList` 每项含 `provider`、`providerName`、`id`、`name`、`reasoning`、`input`、`contextWindow`、`maxTokens`；`models` 是 `provider:id` 到显示名的映射。
 - `thinkingLevels` 按 `provider:id` 给出该模型能表达的级别；模型不接受某级别时不列出，避免界面提供会被静默钳制的选项。
+- `get_commands` 在 turn 运行中与 `bash` 运行中都照常回答：模板与 skill 列表是会话目录与设置决定的，与当前轮次无关；会话准备时快照一次，运行中从快照回答。前端只在会话切换时请求一次。
 - `get_state`（`GET /api/agent/:id` 的 `state`）带 `contextUsage`：`{tokens, contextWindow, percent}`，`tokens` 与控制层状态行、自动压缩阈值用的是同一个估算（`estimate_context_tokens`），所以仪表与压缩点不会互相矛盾。模型没有 `contextWindow` 时整个字段不出现，而不是给一个 `null`。
 - 切换走会话命令：`set_model`（`provider` + `modelId`）、`set_thinking_level`（`level`）、`set_tools`（`toolNames`）。三者都作用于**下一轮**请求。
 - `set_thinking_level` 的响应用 `level` 报告实际生效的级别，`requested` 保留请求值；模型不能表达时 `level` 可能低于 `requested`。

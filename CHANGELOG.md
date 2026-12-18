@@ -45,6 +45,8 @@
 
 ### Fixed
 
+- 输入文本开始一轮对话时控制台出现 `POST /api/agent/:id 400 (Bad Request)`：页面在 `waiting` 变化时重发 `get_commands`，而该命令此前只在空闲分支回答，运行中会落到「不能运行」的兜底被拒。现在 `get_commands` 在 turn 运行中与 `bash` 运行中都正常回答（列表在会话准备时快照一次，与轮次无关），前端也只在会话切换时请求一次，不再在每轮开始时重发。
+
 - 打开由 pi 写入的会话时网页崩溃（`Cannot read properties of undefined (reading 'some')`）：会话文件里的 `bashExecution`（`!command` 的结果）与 picro 不认识的 role（如 `hookMessage`）此前被反序列化成 `{"role":"Unknown"}` 且没有 `content`，前端按 assistant 消息渲染时崩在 `message.content.some`。现在：
   - 后端 `SessionMessage` 新增 `bashExecution` 变体（命令、输出、退出码等字段完整保留，可作为对话行渲染，不进入模型上下文），不认识的 role 不再出现在消息窗口、`messageCount` 与分页里。
   - 前端新增 `normaliseMessage`/`normaliseMessages`：丢弃无法渲染的 role，把 `user` 消息的 blocks 数组（pi 的写法 `content: [{type:"text",...}]`）压平成文本，`assistant`/`toolResult` 缺 `content` 时补空数组；`MessageView.replyState` 也对缺失的 `content` 做了防护。

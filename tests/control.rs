@@ -447,6 +447,20 @@ fn a_command_that_needs_an_idle_session_is_refused_while_streaming() {
         assert_eq!(state["success"], json!(true));
         assert_eq!(state["data"]["isStreaming"], json!(true));
 
+        // `get_commands` is answered mid-turn as well: the composer's `/` menu
+        // asks for the same list and the answer does not depend on the turn.
+        harness.send(r#"{"id":"cmds","type":"get_commands"}"#);
+        let commands = harness
+            .wait_for("commands response", |record| {
+                record["type"] == json!("response") && record["id"] == json!("cmds")
+            })
+            .await;
+        assert_eq!(commands["success"], json!(true), "{commands}");
+        assert!(
+            commands["data"]["commands"].is_array(),
+            "the list is answered, not refused: {commands}"
+        );
+
         // Nothing is left running once the stream ends.
         for event in text_events("done") {
             provider.channel(0).send(event).unwrap();

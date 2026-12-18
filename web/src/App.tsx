@@ -11,12 +11,21 @@ import { useEffect, useRef, useState } from "react";
 import { ChatWindow } from "@/components/ChatWindow";
 import { FilePanel } from "@/components/FilePanel";
 import { RightPanel } from "@/components/RightPanel";
+import { Splitter } from "@/components/Splitter";
 import { UnknownPage, UnsupportedPage } from "@/components/UnsupportedPage";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
 import { useAppearance } from "@/hooks/useAppearance";
 import { useCapabilities } from "@/hooks/useCapabilities";
 import { useFileTree } from "@/hooks/useFileTree";
+import {
+  clampRightWidth,
+  clampSessionsHeight,
+  defaultRightWidth,
+  defaultSessionsHeight,
+  useLayoutSizes,
+  useViewport,
+} from "@/hooks/useLayout";
 import { usePreferences } from "@/hooks/usePreferences";
 import { useProject } from "@/hooks/useProject";
 import { useSessionSettings } from "@/hooks/useSessionSettings";
@@ -181,6 +190,10 @@ function Shell({
   const capabilities = useCapabilities();
   // The tree follows the folder; a build without the file explorer never mounts it.
   const files = useFileTree(project.cwd, capabilities.supports("files"));
+  // The dragged pane sizes live in the browser, like the appearance: which pane
+  // deserves the room depends on the window, not on the project.
+  const layout = useLayoutSizes();
+  const viewport = useViewport();
   // The terminal is a tab of the right panel, opened on request and bound to
   // the project the page is showing.
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -222,6 +235,28 @@ function Shell({
     catalog.refresh();
   }, [session.sessionId, active, catalog, session.transcript.messages.length, session.running]);
 
+  // The two dividers. Each drag is a delta from where the handle was, clamped
+  // so neither pane can be dragged to nothing or push the chat off screen; the
+  // keyboard moves the same handle by whole steps. The stored sizes are clamped
+  // again on render, so a window that shrank cannot leave a pane off screen.
+  const filesEnabled = capabilities.supports("files");
+  const rightOpen =
+    Boolean(files.preview || files.previewError || files.loadingPreview) ||
+    (terminalOpen && terminalEnabled);
+  const sessionsHeight =
+    layout.sessionsHeight === null
+      ? null
+      : clampSessionsHeight(layout.sessionsHeight, viewport.height);
+  const rightWidth =
+    layout.rightWidth === null ? null : clampRightWidth(layout.rightWidth, viewport.width);
+
+  const dragSessions = (value: number) => {
+    layout.setSessionsHeight(clampSessionsHeight(value, viewport.height));
+  };
+  const dragRight = (value: number) => {
+    layout.setRightWidth(clampRightWidth(value, viewport.width));
+  };
+
   return (
     <div className="layout">
       {/* One column on the left: the sessions above, the project's files below. */}
@@ -234,8 +269,25 @@ function Shell({
           activeId={session.sessionId}
           onNew={startNew}
           onOpen={open}
+          height={sessionsHeight}
         />
-        {capabilities.supports("files") ? <FilePanel tree={files} /> : null}
+        {filesEnabled ? (
+          <Splitter
+            axis="horizontal"
+            label="Resize the session list and the file tree"
+            position={sessionsHeight ?? defaultSessionsHeight(viewport.height)}
+            min={0}
+            max={viewport.height}
+            onMove={dragSessions}
+            onStep={(delta) =>
+              dragSessions((sessionsHeight ?? defaultSessionsHeight(viewport.height)) + delta)
+            }
+            onEdge={(edge) =>
+              dragSessions(edge === "start" ? 0 : viewport.height)
+            }
+          />
+        ) : null}
+        {filesEnabled ? <FilePanel tree={files} /> : null}
       </aside>
       <div className="app">
         <ChatWindow
@@ -263,11 +315,26 @@ function Shell({
         </footer>
       </div>
       {/* The right half: the file being previewed and the shell, as tabs. */}
+      {rightOpen ? (
+        <Splitter
+          axis="vertical"
+          label="Resize the chat and the panel"
+          // The divider is the chat's right edge, so its position is the chat's
+          // width; the panel takes what is left of the window.
+          position={viewport.width - (rightWidth ?? defaultRightWidth(viewport.width))}
+          min={0}
+          max={viewport.width}
+          onMove={(value) => dragRight(viewport.width - value)}
+          onStep={(delta) => dragRight((rightWidth ?? defaultRightWidth(viewport.width)) - delta)}
+          onEdge={(edge) => dragRight(edge === "start" ? viewport.width : 0)}
+        />
+      ) : null}
       <RightPanel
         tree={files}
         terminalCwd={project.cwd}
         terminalOpen={terminalOpen && terminalEnabled}
         onCloseTerminal={() => setTerminalOpen(false)}
+        width={rightWidth}
       />
     </div>
   );

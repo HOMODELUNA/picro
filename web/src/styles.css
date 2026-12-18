@@ -1,95 +1,2096 @@
+/*
+ * The chat page.
+ *
+ * pi-web's CSS is a 3400-line stylesheet tied to its sidebar, settings and
+ * optional panels. Rather than copy it and delete most of it, this file styles
+ * the parts the page actually renders; the design language (colours, spacing,
+ * monospace code) follows pi-web so the panels look like one product.
+ */
+
 :root {
   color-scheme: dark light;
   --background: #101014;
+  --surface: #17171d;
+  --surface-2: #1d1d25;
   --foreground: #f3f2ef;
   --muted: #a8a6a0;
   --accent: #7dd3fc;
+  --accent-dim: #3b6b83;
   --border: #2a2a31;
   --error: #fca5a5;
-  font-family:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --error-bg: #2a1719;
+  --warn: #fcd34d;
+  --user-bg: #1a2430;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  /* Set from the appearance settings; the values here are the defaults. */
+  --font-size-base: 16px;
+  --chat-max-width: 52rem;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: var(--font-size-base);
+}
+
+/*
+ * The light palette. `data-theme` is written by the appearance settings, which
+ * resolve `system` against the OS preference before setting it.
+ */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #fbfaf7;
+  --surface: #ffffff;
+  --surface-2: #f1efea;
+  --foreground: #1a1a1c;
+  --muted: #63615c;
+  --accent: #0369a1;
+  --accent-dim: #7dd3fc;
+  --border: #dcd9d2;
+  --error: #b91c1c;
+  --error-bg: #fef2f2;
+  --warn: #a16207;
+  --user-bg: #eef6fb;
+}
+
+:root[data-theme="light"] body {
+  background: var(--background);
+}
+
+:root[data-theme="light"] .code-block {
+  background: #f8f7f4;
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
+body,
+#root {
+  height: 100%;
+}
+
 body {
   margin: 0;
-  min-height: 100vh;
   background:
     radial-gradient(circle at top, #1d2733 0, transparent 46rem),
     var(--background);
   color: var(--foreground);
 }
 
-.placeholder {
-  max-width: 46rem;
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+code {
+  font-family: var(--mono);
+}
+
+/* The gate: no working directory yet, or the server is unreachable. */
+
+.gate {
+  max-width: 40rem;
   margin: 0 auto;
-  padding: 5rem 1.5rem 3rem;
+  padding: 5rem 1.5rem;
 }
 
-.eyebrow {
-  margin: 0 0 1rem;
-  color: var(--accent);
-  font-size: 0.8rem;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-}
-
-h1 {
-  margin: 0;
-  font-size: clamp(2rem, 6vw, 3.4rem);
-  line-height: 1.05;
-}
-
-.lede {
-  max-width: 34rem;
-  color: var(--muted);
-  font-size: 1.05rem;
-  line-height: 1.65;
-}
-
-.status {
-  margin-top: 2.5rem;
-  padding: 1.25rem 1.5rem;
-  border: 1px solid var(--border);
-  border-radius: 0.9rem;
-  background: rgb(255 255 255 / 3%);
-}
-
-.status h2 {
+.gate h1 {
   margin: 0 0 0.75rem;
-  font-size: 1rem;
+  font-size: 1.4rem;
 }
 
-.status p,
-.status dl {
-  margin: 0;
+.gate-hint {
   color: var(--muted);
 }
 
-.status dl {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.45rem 1.5rem;
+.gate-hint code {
+  padding: 0.15rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
 }
 
-.status dt {
-  color: var(--foreground);
+/* Layout */
+
+.app {
+  display: flex;
+  flex-direction: column;
+  /* The middle column takes what the two side columns leave. */
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
 }
 
-.status dd {
-  margin: 0;
+.chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  max-width: var(--chat-max-width);
+  width: 100%;
+  margin: 0 auto;
+  padding: 0 1.5rem;
 }
 
-.error {
+.app-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 1.5rem;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.app-foot-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The context gauge: a small bar plus its numbers, beside the working path. The
+   track is fixed-width so the footer does not reflow as the percentage changes,
+   and the fill's colour is the whole state — a number is already in the label. */
+
+.context-gauge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: none;
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
+.context-track {
+  display: inline-block;
+  width: 4.5rem;
+  height: 0.35rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.context-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.context-warn .context-fill {
+  background: var(--warn);
+}
+
+.context-danger .context-fill {
+  background: var(--error);
+}
+
+.context-warn .context-text {
+  color: var(--warn);
+}
+
+.context-danger .context-text {
   color: var(--error);
 }
 
-footer {
-  margin-top: 3rem;
+.terminal-toggle {
+  flex: none;
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: transparent;
   color: var(--muted);
-  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 0.72rem;
+}
+
+.terminal-toggle[aria-pressed="true"] {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+.chat-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.chat-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.25rem 0 0.75rem;
+}
+
+.chat-head h1 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.chat-meta {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+
+.chat-state {
+  flex: none;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.chat-running {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* Scroll area */
+
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 1rem;
+}
+
+.chat-empty {
+  padding: 3rem 0;
+  color: var(--muted);
+}
+
+.chat-empty h2 {
+  margin: 0 0 0.5rem;
+  color: var(--foreground);
+  font-size: 1rem;
+}
+
+.chat-empty p {
+  margin: 0;
+  max-width: 34rem;
+  line-height: 1.55;
+}
+
+.chat-waiting {
+  margin: 0.75rem 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+/* Banners */
+
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.banner button {
+  flex: none;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid currentColor;
+  border-radius: 0.35rem;
+  background: transparent;
+  font-size: 0.78rem;
+}
+
+.banner-error {
+  border: 1px solid var(--error);
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.banner-warn {
+  border: 1px solid var(--warn);
+  color: var(--warn);
+}
+
+/* Messages */
+
+.message {
+  margin: 0 0 1rem;
+  border-radius: 0.65rem;
+}
+
+.message-body {
+  padding: 0.85rem 1rem;
+}
+
+.message-user {
+  background: var(--user-bg);
+  border: 1px solid var(--accent-dim);
+}
+
+.message-assistant {
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.message-aborted,
+.message-error {
+  border-color: #4a2a2e;
+}
+
+.message-bash {
+  padding: 0.6rem 0.85rem;
+  border: 1px dashed var(--border);
+  background: var(--surface-2);
+}
+
+.message-label {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.bash-output {
+  margin: 0.4rem 0 0;
+  overflow-x: auto;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+}
+
+.message-note {
+  margin: 0.5rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.message-note-error {
+  color: var(--error);
+}
+
+/* A streaming reply's caret, so a pause never looks like the end. */
+
+.cursor {
+  display: inline-block;
+  width: 0.5rem;
+  height: 1rem;
+  margin-left: 0.15rem;
+  background: var(--accent);
+  vertical-align: text-bottom;
+  animation: blink 1s steps(2, start) infinite;
+}
+
+@keyframes blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+/* Thinking */
+
+.thinking {
+  margin: 0 0 0.75rem;
+  border-left: 2px solid var(--border);
+  padding-left: 0.75rem;
+}
+
+.thinking-head {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.thinking-head:hover {
+  color: var(--accent);
+}
+
+/* Markdown */
+
+.markdown > *:first-child {
+  margin-top: 0;
+}
+
+.markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown table {
+  margin: 0 0 0.7rem;
+  line-height: 1.6;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  margin: 1.1rem 0 0.5rem;
+  font-size: 1rem;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 1.3rem;
+}
+
+.markdown li {
+  margin: 0.2rem 0;
+}
+
+.markdown a {
+  color: var(--accent);
+}
+
+.markdown blockquote {
+  padding-left: 0.8rem;
+  border-left: 2px solid var(--border);
+  color: var(--muted);
+}
+
+.markdown table {
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.markdown th,
+.markdown td {
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--border);
+}
+
+.markdown-compact {
+  font-size: 0.85rem;
+}
+
+.inline-code {
+  padding: 0.1rem 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  font-size: 0.85em;
+}
+
+.code-block {
+  position: relative;
+  margin: 0 0 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: #0c0c10;
+  overflow: hidden;
+}
+
+.code-language {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.6rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.code-block pre {
+  margin: 0;
+  padding: 0.8rem 0.9rem;
+  overflow-x: auto;
+  font-family: var(--mono);
   font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+/* A small Prism palette, matching the page rather than importing a theme. */
+
+.token.comment,
+.token.prolog,
+.token.doctype,
+.token.cdata {
+  color: #6b7280;
+}
+
+.token.string,
+.token.attr-value {
+  color: #a5d6a7;
+}
+
+.token.keyword,
+.token.tag,
+.token.selector {
+  color: #c4a7e7;
+}
+
+.token.function,
+.token.class-name {
+  color: #7dd3fc;
+}
+
+.token.number,
+.token.boolean,
+.token.constant {
+  color: #f0b67f;
+}
+
+.token.operator,
+.token.punctuation {
+  color: #a8a6a0;
+}
+
+.token.inserted {
+  color: #a5d6a7;
+}
+
+.token.deleted {
+  color: var(--error);
+}
+
+/* Tool cards */
+
+.tool-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0 0 0.75rem;
+}
+
+/* A card inside a reply sits between the blocks that surround it. */
+.message-body .tool-cards:last-child {
+  margin-bottom: 0;
+}
+
+.tool-card {
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.tool-failed {
+  border-color: #4a2a2e;
+}
+
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+.tool-head:hover {
+  background: var(--surface);
+}
+
+.tool-status {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  background: var(--muted);
+}
+
+.tool-running .tool-status {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.tool-done .tool-status {
+  background: #86efac;
+}
+
+.tool-failed .tool-status {
+  background: var(--error);
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.tool-name {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}
+
+.tool-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.tool-body {
+  padding: 0 0.7rem 0.6rem;
+  border-top: 1px solid var(--border);
+  max-height: 24rem;
+  overflow: auto;
+}
+
+/*
+ * A tool's output is the text it produced, kept exactly as it was printed:
+ * Markdown's emphasis, headings and tables would rewrite a build log into
+ * something else.
+ */
+.tool-output {
+  margin: 0.5rem 0 0;
+  color: var(--foreground);
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+.tool-more {
+  margin-top: 0.4rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+/* Composer */
+
+.composer {
+  position: relative;
+  flex: none;
+  padding: 0.75rem 0 1rem;
+  border-top: 1px solid var(--border);
+}
+
+/* The slash-command menu, floating above the composer. */
+
+.command-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 0.25rem);
+  z-index: 5;
+  max-height: 16rem;
+  margin: 0;
+  padding: 0.25rem;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.command-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  width: 100%;
+  padding: 0.3rem 0.5rem;
+  border: 0;
+  border-radius: 0.35rem;
+  background: none;
+  text-align: left;
+  font-size: 0.8rem;
+}
+
+.command-row:hover,
+.command-row.active {
+  background: var(--surface-2);
+}
+
+.command-name {
+  flex: none;
+  color: var(--accent);
+  font-family: var(--mono);
+}
+
+.command-description {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer textarea {
+  width: 100%;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  resize: vertical;
+}
+
+.composer textarea:focus {
+  outline: 2px solid var(--accent-dim);
+  outline-offset: 1px;
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.5rem;
+}
+
+.composer-hint {
+  flex: 1;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.composer button {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--surface-2);
+  font-size: 0.85rem;
+}
+
+.composer .send {
+  border-color: var(--accent-dim);
+  background: var(--accent-dim);
+  color: #f8ffff;
+}
+
+.composer .send:disabled {
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.composer .stop {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+@media (max-width: 40rem) {
+  .chat {
+    padding: 0 0.75rem;
+  }
+
+  .composer-hint {
+    display: none;
+  }
+}
+
+/* Layout with the session sidebar */
+
+.layout {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+
+/*
+ * The left column: the session list in the top half, the project's files in the
+ * bottom half. Both scroll inside their own half, so a project with many
+ * sessions cannot push the file tree out of reach.
+ */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 17rem;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.sidebar-sessions {
+  display: flex;
+  flex-direction: column;
+  /* Half the column until the divider is dragged; the dragged height arrives
+     as an inline `height`, which this does not fight. */
+  flex: none;
+  height: 50%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/*
+ * The two dividers the user drags. Each is a hit area wider than the line the
+ * eye sees: a one-pixel target is not something a hand can find.
+ */
+.splitter {
+  flex: none;
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  touch-action: none;
+}
+
+.splitter::before {
+  content: "";
+  position: absolute;
+  background: var(--border);
+  transition: background 0.12s;
+}
+
+.splitter:hover::before,
+.splitter:focus-visible::before,
+.splitter.dragging::before {
+  background: var(--accent);
+}
+
+.splitter:focus-visible {
+  outline: none;
+}
+
+.splitter-horizontal {
+  height: 0.5rem;
+  margin: -0.25rem 0;
+  cursor: row-resize;
+}
+
+.splitter-horizontal::before {
+  inset: 50% 0 auto;
+  height: 1px;
+  transform: translateY(-50%);
+}
+
+.splitter-vertical {
+  width: 0.5rem;
+  margin: 0 -0.25rem;
+  cursor: col-resize;
+}
+
+.splitter-vertical::before {
+  inset: 0 auto 0 50%;
+  width: 1px;
+  transform: translateX(-50%);
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 1rem 0.9rem 0.6rem;
+}
+
+.sidebar-head h2 {
+  margin: 0;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+.new-session {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.78rem;
+}
+
+.sidebar-note {
+  margin: 0 0.9rem 0.75rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.sidebar-error {
+  color: var(--error);
+}
+
+.sidebar-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 0.4rem 0.6rem;
+}
+
+.project {
+  margin-bottom: 0.75rem;
+}
+
+.project-name {
+  margin: 0.4rem 0.5rem 0.25rem;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* A session row: the button that opens it, plus the delete control that appears
+   over the row's right edge on hover or keyboard focus. The control is laid out
+   rather than overlaid in normal flow, so revealing it cannot change the row's
+   height and shift the list under the pointer. */
+
+.session-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.session-row > .session {
+  flex: 1;
+  min-width: 0;
+}
+
+.session {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+  background: none;
+  text-align: left;
+  font-size: 0.82rem;
+}
+
+.session:hover {
+  background: var(--surface);
+}
+
+.session-delete {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.3rem;
+  height: 1.3rem;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1;
+  transform: translateY(-50%);
+  visibility: hidden;
+}
+
+.session-row:hover .session-delete,
+.session-row:focus-within .session-delete {
+  visibility: visible;
+}
+
+.session-delete:hover {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+/* The confirmation replaces the button in place: a question, Cancel focused, and
+   Delete. It is wider than the button because the question has to be readable. */
+
+.session-confirm {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.25rem;
+  border: 1px solid var(--error);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  font-size: 0.7rem;
+  transform: translateY(-50%);
+}
+
+.session-confirm-text {
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.session-confirm button {
+  padding: 0.05rem 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: 0.7rem;
+}
+
+.session-confirm-cancel:focus-visible {
+  outline: 2px solid var(--accent-dim);
+  outline-offset: 1px;
+}
+
+.session-confirm-delete {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.session-confirm-delete:disabled {
+  opacity: 0.6;
+}
+
+/* While a row asks its question its own open button is dimmed, so the question
+   and the session it is about read as one row. */
+
+.session-row.confirming > .session {
+  opacity: 0.5;
+}
+
+.session.active {
+  border-color: var(--accent-dim);
+  background: var(--surface);
+}
+
+.session-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex: none;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.session-running {
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.sidebar-broken {
+  flex: none;
+  margin: 0 0.9rem 0.75rem;
+  color: var(--warn);
+  font-size: 0.75rem;
+}
+
+.sidebar-broken ul {
+  margin: 0.4rem 0 0;
+  padding-left: 1rem;
+  color: var(--muted);
+}
+
+.load-older {
+  display: block;
+  margin: 0.5rem auto 1rem;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.load-older:disabled {
+  opacity: 0.6;
+}
+
+@media (max-width: 60rem) {
+  .layout {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    width: 100%;
+    max-height: 16rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .right-panel {
+    width: 100%;
+    min-width: 0;
+    flex: 1;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+
+  /* Stacked, the panes are rows: a dragged height or width would be a guess. */
+  .splitter {
+    display: none;
+  }
+}
+
+/* Settings bar: model, thinking, tools */
+
+.settings-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0 0 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.setting {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+}
+
+.setting > span {
+  color: var(--muted);
+}
+
+.setting select {
+  max-width: 14rem;
+  padding: 0.2rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+}
+
+.setting select:disabled {
+  opacity: 0.6;
+}
+
+.setting-tools {
+  position: relative;
+}
+
+.tools-toggle {
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  font-size: 0.78rem;
+}
+
+.tools-menu {
+  position: absolute;
+  top: 1.9rem;
+  left: 0;
+  z-index: 5;
+  min-width: 11rem;
+  padding: 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--surface-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.tool-option {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.2rem 0.3rem;
+  border-radius: 0.3rem;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.tool-option:hover {
+  background: var(--surface);
+}
+
+.tools-hint {
+  margin: 0.4rem 0.3rem 0.1rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.setting-note {
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 0.7rem;
+}
+
+.settings-error {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--error);
+  border-radius: 0.4rem;
+  background: var(--error-bg);
+  color: var(--error);
+  font-size: 0.78rem;
+}
+
+.settings-error button {
+  margin-left: auto;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid currentColor;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: inherit;
+  font-size: 0.72rem;
+}
+
+/* Project bar: folder and trust */
+
+.project-bar {
+  padding: 0.85rem 0 0.5rem;
+}
+
+.project-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.project-label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.project-path {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  min-width: 0;
+  padding: 0.15rem 0.4rem;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  background: none;
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}
+
+.project-path:hover {
+  border-color: var(--border);
+  background: var(--surface);
+}
+
+.project-full {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 24rem;
+}
+
+.project-input {
+  flex: 1;
+  min-width: 12rem;
+  padding: 0.2rem 0.4rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}
+
+.trust {
+  flex: none;
+  padding: 0.12rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.7rem;
+}
+
+.trust-on {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+.trust-off {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.trust-none {
+  color: var(--muted);
+}
+
+.trust-prompt {
+  margin-top: 0.5rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--warn);
+  border-radius: 0.4rem;
+  background: rgba(252, 211, 77, 0.06);
+  font-size: 0.78rem;
+}
+
+.trust-prompt p {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.trust-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.trust-allow {
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--warn);
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--warn);
+  font-size: 0.78rem;
+}
+
+.trust-revoke {
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.trust-note {
+  margin: 0.4rem 0 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+/* Settings panel */
+
+.settings-panel-wrap {
+  position: relative;
+}
+
+.settings-toggle {
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.settings-toggle:hover {
+  color: var(--foreground);
+}
+
+.settings-panel {
+  position: absolute;
+  top: 2rem;
+  right: 0;
+  z-index: 20;
+  width: min(24rem, 90vw);
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  background: var(--surface-2);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+  text-align: left;
+}
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.6rem;
+}
+
+.settings-head h2 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.settings-close {
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.settings-section {
+  margin-bottom: 0.9rem;
+  padding-bottom: 0.7rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-section:last-of-type {
+  border-bottom: 0;
+}
+
+.settings-section h3 {
+  margin: 0 0 0.15rem;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.settings-note {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-bottom: 0.45rem;
+  font-size: 0.8rem;
+}
+
+.settings-row > span {
+  flex: none;
+  color: var(--muted);
+}
+
+.settings-row select,
+.settings-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  padding: 0.2rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.settings-row-tools {
+  align-items: flex-start;
+  flex-direction: column;
+}
+
+.settings-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.6rem;
+  width: 100%;
+}
+
+@media (max-width: 48rem) {
+  .settings-panel {
+    position: fixed;
+    inset: auto 0 0 0;
+    width: 100%;
+    max-height: 80vh;
+    border-radius: 0.8rem 0.8rem 0 0;
+  }
+}
+
+/* Capability boundary: a page for a feature this build lacks */
+
+.unsupported-page {
+  max-width: 34rem;
+}
+
+.unsupported-page h1 {
+  margin-bottom: 0.75rem;
+}
+
+.unsupported-page p {
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.unsupported-page code {
+  padding: 0.1rem 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface);
+}
+
+.unsupported-hint {
+  color: var(--foreground) !important;
+  font-size: 0.85rem;
+}
+
+.unsupported-back {
+  margin-top: 0.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 0.4rem;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.85rem;
+}
+
+/* File panel */
+
+.file-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* The Git half of the left column: a branch header, the changed files, and the
+   worktrees. It is a fixed-height block under the file tree, because the list of
+   changes is short and the file tree needs the rest of the column. */
+
+.git-panel {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  max-height: 40%;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+}
+
+.git-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem 0.4rem;
+}
+
+.git-panel-head h2 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.git-branch {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-refresh {
+  flex: none;
+  padding: 0 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  color: var(--foreground);
+  font-size: 0.75rem;
+}
+
+.git-panel-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 0.5rem;
+}
+
+.git-totals {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0 0.75rem 0.35rem;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+
+.git-added {
+  color: #4ade80;
+}
+
+.git-deleted {
+  color: #f87171;
+}
+
+.git-count {
+  color: var(--muted);
+}
+
+.git-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.git-file {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  width: 100%;
+  padding: 0.22rem 0.75rem;
+  border: 0;
+  background: none;
+  color: var(--foreground);
+  text-align: left;
+  font-size: 0.78rem;
+}
+
+.git-file:hover,
+.git-file.active {
+  background: var(--surface-2);
+}
+
+.git-status {
+  flex: none;
+  width: 0.85rem;
+  font-family: var(--mono);
+  font-weight: 600;
+  text-align: center;
+}
+
+.git-modified { color: #d6a84b; }
+.git-added, .git-untracked { color: #4ade80; }
+.git-deleted, .git-conflict { color: #f87171; }
+.git-renamed { color: #60a5fa; }
+
+.git-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-file-folder {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.7rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-worktrees {
+  padding: 0.4rem 0.75rem 0;
+}
+
+.git-worktrees h3 {
+  margin: 0 0 0.25rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.worktree-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.75rem;
+}
+
+.worktree-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  padding: 0.15rem 0;
+  color: var(--muted);
+}
+
+.worktree-row.current {
+  color: var(--foreground);
+}
+
+.worktree-branch {
+  color: var(--accent);
+  font-family: var(--mono);
+}
+
+.worktree-badge {
+  padding: 0 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  font-size: 0.65rem;
+  text-transform: uppercase;
+}
+
+.worktree-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A patch keeps its leading +/- and its column alignment, so it is plain text in
+   a monospace block rather than a highlighted Markdown body. */
+
+.diff-body {
+  margin: 0;
+  padding: 0.75rem;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  white-space: pre;
+}
+
+.file-panel-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.75rem 0.75rem 0.6rem;
+}
+
+.file-panel-head h2 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.file-search {
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.file-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 0.6rem;
+}
+
+.file-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0.2rem 0.4rem;
+  border: 0;
+  background: none;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  text-align: left;
+}
+
+.file-row:hover:not(:disabled) {
+  background: var(--surface);
+}
+
+.file-row:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.file-dir .file-name::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+
+.file-dir.open .file-name::before {
+  content: "▾ ";
+}
+
+.file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A tree row plus the actions that appear over it on hover. The actions are laid
+   over the row's right edge rather than in the flow, so hovering cannot change a
+   row's width and shift the tree under the pointer. */
+
+.file-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.file-item > .file-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.file-actions {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding-left: 0.4rem;
+  /* A hover-revealed action must not cover the row's own name. */
+  background: linear-gradient(to right, transparent, var(--surface-2) 0.4rem);
+  transform: translateY(-50%);
+  visibility: hidden;
+}
+
+.file-item:hover .file-actions,
+.file-item:focus-within .file-actions {
+  visibility: visible;
+}
+
+.file-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  height: 1.2rem;
+  padding: 0 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+}
+
+.file-action:hover {
+  border-color: var(--accent-dim);
+  background: var(--surface-2);
+}
+
+.file-badge {
+  flex: none;
+  padding: 0 0.3rem;
+  border: 1px solid var(--warn);
+  border-radius: 999px;
+  color: var(--warn);
+  font-size: 0.62rem;
+}
+
+.file-note {
+  margin: 0.4rem 0.75rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.file-error {
+  color: var(--error);
+}
+
+.file-preview {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.75rem 1rem;
+}
+
+.file-code {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  line-height: 1.5;
+}
+
+
+/* The right panel: the file preview and the terminal as tabs */
+
+.right-panel {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: clamp(24rem, 42vw, 46rem);
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+}
+
+.right-panel-tabs {
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  gap: 0.25rem;
+  padding: 0.35rem 0.5rem 0;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.right-tab {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 16rem;
+  padding: 0.2rem 0.35rem 0.2rem 0.5rem;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 0.35rem 0.35rem 0 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+
+.right-tab.active {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--foreground);
+}
+
+.right-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.right-tab-close {
+  flex: none;
+  padding: 0 0.2rem;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
+.right-tab-close:hover {
+  color: var(--error);
+}
+
+.right-panel-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.right-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* A hidden pane keeps its terminal alive: it is only taken off the screen. */
+.right-pane[hidden] {
+  display: none;
+}
+
+.terminal-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  background: var(--surface);
+}
+
+.terminal-head {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 0.5rem;
+  padding: 0.35rem 0.9rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.75rem;
+}
+
+.terminal-head h2 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.terminal-cwd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.terminal-status {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.terminal-running {
+  color: var(--accent);
+}
+
+.terminal-error {
+  margin: 0;
+  padding: 0.35rem 0.9rem;
+  color: var(--error);
+  background: var(--error-bg);
+  font-size: 0.75rem;
+}
+
+.terminal-close {
+  flex: none;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.terminal-surface {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0.25rem 0.5rem;
+}
+
+.terminal-surface .xterm {
+  height: 100%;
 }

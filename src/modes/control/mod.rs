@@ -267,6 +267,41 @@ struct State {
     retry_cancel: Option<CancellationToken>,
     /// Set while a `bash` command runs.
     bash_cancel: Option<CancellationToken>,
+    /// The prompt templates and skills as `get_commands` reports them.
+    ///
+    /// Captured once when the session is prepared: they are a property of the
+    /// folder and settings, not of a turn, and a page asks for them while a turn
+    /// is running too (the composer's `/` menu). Without this the running turn
+    /// had only `state` to answer from and refused the request, which the
+    /// browser reports as a failed HTTP call even though the page recovered.
+    commands: Vec<Value>,
+}
+
+/// Prompt templates and skills of one prepared session, in pi's `get_commands`
+/// shape.
+///
+/// A free function so the list can be captured when the session is prepared: it
+/// does not change during a turn, and a running session answers `get_commands`
+/// from that capture (see [`State::commands`]).
+fn commands_of(base: &PreparedBase) -> Vec<Value> {
+    let mut commands = Vec::new();
+    for template in &base.prompt_templates {
+        commands.push(json!({
+            "name": template.name,
+            "description": template.description,
+            "source": "prompt",
+            "path": template.path.display().to_string(),
+        }));
+    }
+    for skill in &base.skills {
+        commands.push(json!({
+            "name": format!("skill:{}", skill.name),
+            "description": skill.description,
+            "source": "skill",
+            "path": skill.location.display().to_string(),
+        }));
+    }
+    commands
 }
 
 /// The transport-neutral command loop.
@@ -286,6 +321,7 @@ impl<'a> Control<'a> {
         interrupts: Option<&'a dyn Interrupts>,
     ) -> Self {
         let auto_compaction = base.settings.compaction.enabled;
+        let commands = commands_of(&base);
         Self {
             base,
             provider,
@@ -300,6 +336,7 @@ impl<'a> Control<'a> {
                 snapshot: None,
                 retry_cancel: None,
                 bash_cancel: None,
+                commands,
             },
         }
     }
@@ -393,8 +430,62 @@ impl<'a> Control<'a> {
             self.respond_failure(command.id, "prompt", message)?;
             return Ok(false);
         }
+        // A prompt that names a skill or a prompt template is the user message
+        // that skill or template expands to. The browser composer sends what
+        // was typed, the way the TUI does, so the expansion belongs here rather
+        // than in each client.
+        let message = match self.expand_command(&message) {
+            Ok(message) => message,
+            Err(message) => {
+                self.respond_failure(command.id, "prompt", message)?;
+                return Ok(false);
+            }
+        };
         success(self.out, command.id.as_ref(), "prompt", Value::Null)?;
         self.run_turn(message, input).await
+    }
+
+    /// Expand a `/skill:<name>` or `/<template>` message into its text.
+    ///
+    /// Only those two forms expand: a message that merely starts with a slash
+    /// is the user's own text, and an unknown name is not an error here — the
+    /// model sees what was typed, as it does in print mode.
+    fn expand_command(&self, message: &str) -> Result<String, String> {
+        // A multi-line message is never a command (spec section 9.8).
+        if message.contains('\n') {
+            return Ok(message.to_string());
+        }
+        let Some(rest) = message.strip_prefix('/') else {
+            return Ok(message.to_string());
+        };
+        let (name, args) = match rest.split_once(char::is_whitespace) {
+            Some((name, args)) => (name, args.trim()),
+            None => (rest, ""),
+        };
+        if let Some(skill_name) = name.strip_prefix("skill:") {
+            let Some(skill) = self
+                .base
+                .skills
+                .iter()
+                .find(|skill| skill.name == skill_name)
+            else {
+                let available = self
+                    .base
+                    .skills
+                    .iter()
+                    .map(|skill| format!("skill:{}", skill.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "unknown skill '{skill_name}'; available skills: {available}"
+                ));
+            };
+            return crate::prompt::skills::expand(skill, args).map_err(|err| err.to_string());
+        }
+        Ok(
+            crate::prompt::templates::expand(message, &self.base.prompt_templates)
+                .unwrap_or_else(|| message.to_string()),
+        )
     }
 
     /// Queue and run any follow-up messages that arrived during the last turn.
@@ -551,7 +642,7 @@ impl<'a> Control<'a> {
                 item = input.next(), if !closed => {
                     match item {
                         Input::Command(command) => {
-                            if handle_during_bash(command, self.out)? {
+                            if handle_during_bash(command, &self.state, self.out)? {
                                 cancel.cancel();
                             }
                         }
@@ -584,10 +675,16 @@ impl<'a> Control<'a> {
             }
         };
 
+        // `command` is carried alongside the output so a client can show the
+        // whole result, not just its text: pi-web's `bash_output` shape needs
+        // both, and this record is where it comes from.
         self.out.event(&json!({
             "type": "bash_execution_update",
             "id": command.id,
             "delta": outcome.output,
+            "command": text,
+            "exitCode": outcome.exit_code,
+            "cancelled": outcome.cancelled,
         }))?;
 
         if into_context && !outcome.output.is_empty() {
@@ -635,7 +732,7 @@ impl<'a> Control<'a> {
                 self.out,
                 command.id(),
                 "get_commands",
-                json!({ "commands": self.commands() }),
+                json!({ "commands": self.state.commands }),
             ),
             "set_session_name" => match command.string("name") {
                 Ok(name) => self.set_session_name(name, command.id()),
@@ -660,6 +757,35 @@ impl<'a> Control<'a> {
                 Ok(()) => Ok(()),
                 Err(message) => self.respond_failure(command.id.clone(), "set_model", message),
             },
+            "get_tools" => success(
+                self.out,
+                command.id(),
+                "get_tools",
+                json!({ "tools": self.base.tools.names() }),
+            ),
+            "set_tools" => {
+                let names = match tool_names(&command.body) {
+                    Ok(names) => names,
+                    Err(message) => {
+                        return self.respond_failure(command.id.clone(), "set_tools", message);
+                    }
+                };
+                match select_tools(&names) {
+                    Ok(tools) => {
+                        // The request carries the declarations the next turn
+                        // sends, so the switch takes effect immediately.
+                        self.base.request.tools = tools.declarations();
+                        self.base.tools = tools;
+                        success(
+                            self.out,
+                            command.id(),
+                            "set_tools",
+                            json!({ "tools": self.base.tools.names() }),
+                        )
+                    }
+                    Err(message) => self.respond_failure(command.id.clone(), "set_tools", message),
+                }
+            }
             "cycle_model" => {
                 let data = self.cycle_model();
                 success(self.out, command.id(), "cycle_model", data)
@@ -1047,7 +1173,31 @@ impl<'a> Control<'a> {
         if let Some(name) = session::latest_name(self.base.session.entries()) {
             state.insert("sessionName".to_string(), json!(name));
         }
+        if let Some(usage) = self.context_usage() {
+            state.insert("contextUsage".to_string(), usage);
+        }
         Value::Object(state)
+    }
+
+    /// How full the model's context window is, in pi's `contextUsage` shape.
+    ///
+    /// The token count is the same estimate the status line and the compaction
+    /// threshold use, so the gauge a page draws and the point at which picro
+    /// compacts cannot disagree. A model without a window has no percentage to
+    /// show and answers `None`, which leaves the field out rather than sending
+    /// a `null` the page would have to distinguish from "unknown".
+    fn context_usage(&self) -> Option<Value> {
+        let window = self.base.request.model.context_window;
+        if window == 0 {
+            return None;
+        }
+        let tokens = session::compaction::estimate_context_tokens(&self.base.request.messages);
+        let percent = (tokens as f64 / window as f64) * 100.0;
+        Some(json!({
+            "tokens": tokens,
+            "contextWindow": window,
+            "percent": percent,
+        }))
     }
 
     /// Conversation messages in pi's `AgentMessage` shape.
@@ -1087,28 +1237,6 @@ impl<'a> Control<'a> {
             })
     }
 
-    /// Prompt templates and skills, in pi's `get_commands` shape.
-    fn commands(&self) -> Vec<Value> {
-        let mut commands = Vec::new();
-        for template in &self.base.prompt_templates {
-            commands.push(json!({
-                "name": template.name,
-                "description": template.description,
-                "source": "prompt",
-                "path": template.path.display().to_string(),
-            }));
-        }
-        for skill in &self.base.skills {
-            commands.push(json!({
-                "name": format!("skill:{}", skill.name),
-                "description": skill.description,
-                "source": "skill",
-                "path": skill.location.display().to_string(),
-            }));
-        }
-        commands
-    }
-
     fn set_session_name(&mut self, name: &str, id: Option<&Value>) -> Result<(), AppError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -1132,13 +1260,23 @@ impl<'a> Control<'a> {
 
 /// Answer a command that arrives while `bash` runs.
 ///
-/// Only `abort_bash` does anything; the token it carries stops the process
-/// group. Every other command is refused so the client knows the layer is busy.
-fn handle_during_bash(command: Command, out: &dyn Output) -> Result<bool, AppError> {
+/// `abort_bash` stops the process group, and `get_commands` is answered because
+/// the list does not depend on the shell at all. Every other command is refused
+/// so the client knows the layer is busy.
+fn handle_during_bash(command: Command, state: &State, out: &dyn Output) -> Result<bool, AppError> {
     match command.name() {
         "abort_bash" => {
             success(out, command.id(), "abort_bash", Value::Null)?;
             Ok(true)
+        }
+        "get_commands" => {
+            success(
+                out,
+                command.id(),
+                "get_commands",
+                json!({ "commands": state.commands }),
+            )?;
+            Ok(false)
         }
         other if UNSUPPORTED.iter().any(|(name, _)| *name == other) => {
             let (_, reason) = UNSUPPORTED
@@ -1226,6 +1364,17 @@ fn streaming_command(
                 "the agent is running; retry get_state after agent_settled",
             ),
         },
+        // The composer's `/` menu asks for these on mount and whenever the shape
+        // of the page changes, including while a turn runs. Refusing the request
+        // made the browser log a failed HTTP call for an answer the page already
+        // knew how to live without; the list is static for the session, so it is
+        // answered from the capture instead.
+        "get_commands" => success(
+            out,
+            command.id(),
+            "get_commands",
+            json!({ "commands": state.commands }),
+        ),
         "abort_bash" => match &state.bash_cancel {
             Some(token) => {
                 token.cancel();
@@ -1252,6 +1401,51 @@ fn streaming_command(
             format!("`{other}` cannot run while the agent is running"),
         ),
     }
+}
+
+/// The `toolNames` a `set_tools` command asked for.
+fn tool_names(body: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let value = body
+        .get("toolNames")
+        .or_else(|| body.get("tools"))
+        .ok_or_else(|| "`toolNames` is required".to_string())?;
+    let Value::Array(items) = value else {
+        return Err("`toolNames` must be an array of strings".to_string());
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "`toolNames` must be an array of strings".to_string())
+        })
+        .collect()
+}
+
+/// Resolve a tool selection, reporting the reason on failure.
+///
+/// Shared with the HTTP layer: both transports must refuse the same names and
+/// accept the same sets, or a tool switch would differ by client.
+pub fn select_tools(names: &[String]) -> Result<crate::tools::ToolSet, String> {
+    if names.is_empty() {
+        return Err("at least one tool must stay enabled".to_string());
+    }
+    for name in names {
+        if !crate::tools::BUILTIN_NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "unknown tool '{name}'; available: {}",
+                crate::tools::BUILTIN_NAMES.join(", ")
+            ));
+        }
+    }
+    crate::tools::ToolSet::from_selection(&crate::tools::Selection {
+        default_tools: Some(names.to_vec()),
+        cli_tools: None,
+        exclude_tools: None,
+        no_tools: false,
+        no_builtin_tools: false,
+    })
+    .map_err(|err| err.to_string())
 }
 
 /// Read a required boolean field.
@@ -1285,6 +1479,31 @@ fn failure(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tool_selection_narrows_the_set() {
+        let set = select_tools(&["read".to_string(), "bash".to_string()]).unwrap();
+        let mut names = set.names();
+        names.sort();
+        assert_eq!(names, vec!["bash", "read"]);
+    }
+
+    #[test]
+    fn an_unknown_tool_is_refused_and_the_choices_are_named() {
+        let error = select_tools(&["read".to_string(), "teleport".to_string()])
+            .err()
+            .expect("an unknown tool is refused");
+        assert!(error.contains("teleport"), "{error}");
+        assert!(error.contains("read"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_tool_selection_is_refused() {
+        let error = select_tools(&[])
+            .err()
+            .expect("an empty selection is refused");
+        assert!(error.contains("at least one"), "{error}");
+    }
+
     use super::*;
     use std::sync::Mutex;
 

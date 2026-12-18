@@ -356,6 +356,30 @@ pub enum SessionMessage {
         #[serde(default)]
         timestamp: i64,
     },
+    /// A `!command` run recorded in the session (pi's `bashExecution`).
+    ///
+    /// pi stores the command and its output outside the message list the model
+    /// reads, unless the run was meant to enter the context. picro does not
+    /// project it back into the provider context, but it is part of the
+    /// transcript a user sees, so it is read rather than dropped: a session
+    /// written by pi would otherwise lose the row.
+    #[serde(rename = "bashExecution")]
+    BashExecution {
+        #[serde(default)]
+        command: String,
+        #[serde(default)]
+        output: String,
+        #[serde(rename = "exitCode", default)]
+        exit_code: Option<i64>,
+        #[serde(default)]
+        cancelled: bool,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(rename = "excludeFromContext", default)]
+        exclude_from_context: bool,
+        #[serde(default)]
+        timestamp: i64,
+    },
     #[serde(rename = "system")]
     System {
         #[serde(default)]
@@ -414,7 +438,7 @@ impl SessionMessage {
                     })
                     .collect(),
             ),
-            Self::System { .. } | Self::Unknown => None,
+            Self::System { .. } | Self::BashExecution { .. } | Self::Unknown => None,
         }
     }
 }
@@ -489,6 +513,43 @@ mod tests {
             serde_json::to_value(SessionMessage::user("hi", 5)).unwrap(),
             json!({ "role": "user", "content": "hi", "timestamp": 5 })
         );
+    }
+
+    #[test]
+    fn a_bash_execution_message_round_trips() {
+        // A `!command` run as pi records it: a role of its own, outside the
+        // message list the model reads. Reading it back keeps the row, which is
+        // what a session written by pi and reopened in the Web UI depends on.
+        let raw = json!({
+            "role": "bashExecution",
+            "command": "systemctl --failed",
+            "output": "1 loaded units listed.\n",
+            "exitCode": 0,
+            "cancelled": false,
+            "truncated": false,
+            "timestamp": 1795490051837i64,
+            "excludeFromContext": false
+        });
+        let message: SessionMessage = serde_json::from_value(raw.clone()).unwrap();
+        let SessionMessage::BashExecution {
+            command,
+            output,
+            exit_code,
+            cancelled,
+            exclude_from_context,
+            ..
+        } = &message
+        else {
+            panic!("expected a bashExecution message, got {message:?}");
+        };
+        assert_eq!(command, "systemctl --failed");
+        assert!(output.contains("1 loaded units listed."));
+        assert_eq!(*exit_code, Some(0));
+        assert!(!cancelled);
+        assert!(!exclude_from_context);
+        // It is transcript, not context: the projection leaves it out.
+        assert_eq!(message.text(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), raw);
     }
 
     #[test]

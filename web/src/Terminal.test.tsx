@@ -105,6 +105,8 @@ type FakeStream = {
 
 type Control = {
   supportsTerminal: boolean;
+  /** Whether the build also has the file explorer, for the shared-panel tests. */
+  supportsFiles: boolean;
   requests: TerminalRequest[];
   streams: FakeStream[];
   terminalId: string;
@@ -112,6 +114,7 @@ type Control = {
 
 const CONTROL: Control = {
   supportsTerminal: true,
+  supportsFiles: false,
   requests: [],
   streams: [],
   terminalId: "0123456789abcdef0123456789abcdef",
@@ -132,6 +135,7 @@ function install() {
   CONTROL.requests = [];
   CONTROL.streams = [];
   CONTROL.supportsTerminal = true;
+  CONTROL.supportsFiles = false;
   FAKE.FakeTerminal.instances = [];
 
   vi.stubGlobal(
@@ -152,6 +156,7 @@ function install() {
           supported: [
             { key: "chat", description: "chat" },
             { key: "projects", description: "projects" },
+            ...(CONTROL.supportsFiles ? [{ key: "files", description: "files" }] : []),
             ...(CONTROL.supportsTerminal ? [{ key: "terminal", description: "terminal" }] : []),
           ],
           unsupported: CONTROL.supportsTerminal
@@ -198,6 +203,25 @@ function install() {
       }
       if (url.startsWith("/api/agent/")) {
         return response({ running: false, state: {} });
+      }
+      if (url.startsWith("/api/files")) {
+        const at = url.indexOf("?");
+        const path = url.slice("/api/files".length, at === -1 ? undefined : at);
+        if (path === "") {
+          return response({
+            path: "",
+            entries: [
+              { name: "README.md", path: "README.md", isDir: false, escaping: false, size: 8 },
+            ],
+          });
+        }
+        return response({
+          path: path.slice(1),
+          kind: "text",
+          text: "# Read me\n",
+          size: 8,
+          language: "markdown",
+        });
       }
       if (url === "/api/terminal") {
         CONTROL.requests.push({ url, method, body });
@@ -353,6 +377,39 @@ describe("the terminal dock", () => {
     expect(FAKE.FakeTerminal.latest().disposed).toBe(true);
     // The event stream ends with the shell, not with the next request.
     expect(CONTROL.streams.every((stream) => stream.closed)).toBe(true);
+  });
+
+  it("lives in the right-hand panel rather than under the chat", async () => {
+    await openTerminal();
+
+    const panel = screen.getByRole("complementary", { name: "Panel" });
+    const terminal = screen.getByRole("region", { name: "Terminal" });
+    expect(panel.contains(terminal)).toBe(true);
+    // The chat column ends with the composer; the shell is not inside it.
+    const chat = document.querySelector(".chat");
+    expect(chat?.contains(terminal)).toBe(false);
+    // The shell is a tab of the panel, next to the file preview's tab.
+    expect(screen.getByRole("tab", { name: "Terminal" })).toBeTruthy();
+  });
+
+  it("keeps the shell alive while another tab is in front", async () => {
+    // A terminal that unmounted when a file was previewed would be a shell that
+    // died when the user turned the page. It stays mounted, hidden.
+    install();
+    CONTROL.supportsFiles = true;
+    const user = await openTerminal();
+    const terminal = FAKE.FakeTerminal.latest();
+
+    // Opening a file adds a preview tab without disposing the terminal.
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await screen.findByRole("tab", { name: "README.md" });
+
+    expect(terminal.disposed).toBe(false);
+    expect(CONTROL.requests.some((request) => request.method === "DELETE")).toBe(false);
+
+    // Switching back shows the same shell again, still one session.
+    await user.click(screen.getByRole("tab", { name: "Terminal" }));
+    expect(terminalCalls("POST").length).toBe(1);
   });
 
   it("replaces the shell when the project changes", async () => {

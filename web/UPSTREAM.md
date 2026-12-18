@@ -36,7 +36,8 @@ ticket's verification: no Node built-in, no `next/`, no pi SDK.
 | `src/lib/highlight.ts` | `hooks/usePrismLanguages.ts`, `lib/prism-languages.ts` | Rewritten: a fixed language set instead of a runtime-loaded one |
 | `src/lib/router.ts` | `next/navigation` | New: History API for one route |
 | `src/api/client.ts`, `src/api/types.ts` | `lib/api-types.ts`, `lib/agent-events.ts` | Rewritten against `docs/spec/01-cli.md` section 4.8 |
-| `src/components/FilePanel.tsx`, `src/hooks/useFileTree.ts` | file explorer components | Rewritten against picro's file API; lazy directory tree, search, preview |
+| `src/components/FilePanel.tsx`, `src/hooks/useFileTree.ts` | file explorer components | Rewritten against picro's file API; lazy directory tree and search in the left column, preview in the right panel |
+| `src/components/RightPanel.tsx` | `right-panel-container` plus pi-web's file panel | New: the right half of the layout, a tab strip over the file preview and the terminal |
 | `src/components/TerminalPanel.tsx` | `components/TerminalPanel.tsx` | Rewritten against picro's terminal API with `@xterm/xterm` and `@xterm/addon-fit`; no pi SDK or Node built-ins |
 | `src/styles.css` | `app/globals.css` (3417 lines) | Rewritten for the features implemented here, with pi-web's colour and spacing language |
 

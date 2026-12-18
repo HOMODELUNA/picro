@@ -1,5 +1,9 @@
 /**
- * The file panel: a collapsible tree on the left, a preview beside it.
+ * The files half of the left column: a lazy project tree and a search box.
+ *
+ * It sits below the session list, in the same column. The preview is not here:
+ * a file is a document to read, so it opens in the right-hand panel where it has
+ * the whole screen height instead of the bottom third of a sidebar.
  *
  * The panel exists only when the build supports it — `capabilities.supports("files")`
  * decides, which is why a build without it shows no entry rather than an empty
@@ -15,8 +19,8 @@ import { describe } from "@/hooks/useAgentSession";
 import { parentOf, type FileTree } from "@/hooks/useFileTree";
 import { highlight, isHighlighted } from "@/lib/highlight";
 
-/** Render a file's text the way its type deserves. */
-function Preview({ tree }: { tree: FileTree }) {
+/** Render the file being previewed the way its type deserves. */
+export function Preview({ tree }: { tree: FileTree }) {
   const file = tree.preview;
   if (tree.loadingPreview) {
     return <p className="file-note">Loading…</p>;
@@ -134,7 +138,7 @@ export function FilePanel({ tree }: { tree: FileTree }) {
   const [query, setQuery] = useState("");
 
   return (
-    <aside className="file-panel" aria-label="Files">
+    <section className="file-panel" aria-label="Files">
       <div className="file-panel-head">
         <h2>Files</h2>
         <input
@@ -181,18 +185,7 @@ export function FilePanel({ tree }: { tree: FileTree }) {
         )}
       </div>
 
-      {tree.preview || tree.previewError || tree.loadingPreview ? (
-        <div className="file-preview-wrap">
-          <div className="file-preview-head">
-            <span>{tree.preview?.path ?? "preview"}</span>
-            <button type="button" onClick={tree.closePreview}>
-              Close
-            </button>
-          </div>
-          <Preview tree={tree} />
-        </div>
-      ) : null}
-    </aside>
+    </section>
   );
 }
 

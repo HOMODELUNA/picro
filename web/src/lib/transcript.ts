@@ -90,8 +90,15 @@ export function reduce(state: Transcript, event: AgentWireEvent): Transcript {
         return state;
       }
       if (message.role === "user") {
-        // The reply to a prompt is preceded by the user's own message. It is
-        // appended here, not optimistically, so a reload shows the same order.
+        // The user's own message is already on screen: the page appends it the
+        // moment it is sent, so the composer never looks unresponsive, and the
+        // server then echoes it as `message_end`. Appending the echo too would
+        // show one message twice, so an echo of what is already the last message
+        // is absorbed.
+        const last = state.messages[state.messages.length - 1];
+        if (last && last.role === "user" && last.content === message.content) {
+          return state;
+        }
         return { ...state, messages: [...state.messages, message] };
       }
       if (message.role === "assistant") {

@@ -82,6 +82,24 @@ describe("reduce", () => {
     expect(state.messages).toEqual([user]);
   });
 
+  it("absorbs the echo of a message the page already showed", () => {
+    // The page appends the user's message when it is sent; the server then
+    // echoes it on the stream. One copy, not two.
+    const sent = { role: "user" as const, content: "hi", timestamp: 1 };
+    const echoed = { role: "user" as const, content: "hi", timestamp: 2 };
+    let state = reduce(emptyTranscript(), { type: "message_end", message: sent });
+    state = reduce(state, { type: "message_end", message: echoed });
+    expect(state.messages).toEqual([sent]);
+
+    // A second, genuinely later message with the same text is still its own
+    // message: it is not adjacent to the first one.
+    const reply = assistant([{ type: "text", text: "hello" }]);
+    state = reduce(state, { type: "message_start", message: assistant([]) });
+    state = reduce(state, { type: "message_end", message: reply });
+    state = reduce(state, { type: "message_end", message: echoed });
+    expect(state.messages.map((message) => message.role)).toEqual(["user", "assistant", "user"]);
+  });
+
   it("does not add a message_start bubble for a user message", () => {
     const state = reduce(emptyTranscript(), {
       type: "message_start",

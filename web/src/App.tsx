@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { ChatWindow } from "@/components/ChatWindow";
 import { FilePanel } from "@/components/FilePanel";
-import { TerminalPanel } from "@/components/TerminalPanel";
+import { RightPanel } from "@/components/RightPanel";
 import { UnknownPage, UnsupportedPage } from "@/components/UnsupportedPage";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
@@ -181,8 +181,8 @@ function Shell({
   const capabilities = useCapabilities();
   // The tree follows the folder; a build without the file explorer never mounts it.
   const files = useFileTree(project.cwd, capabilities.supports("files"));
-  // The terminal is a dock below the chat, opened on request and bound to the
-  // project the page is showing.
+  // The terminal is a tab of the right panel, opened on request and bound to
+  // the project the page is showing.
   const [terminalOpen, setTerminalOpen] = useState(false);
   const terminalEnabled = capabilities.supports("terminal");
   useEffect(() => {
@@ -224,16 +224,19 @@ function Shell({
 
   return (
     <div className="layout">
-      <SessionSidebar
-        projects={catalog.projects}
-        broken={catalog.broken}
-        error={catalog.error}
-        loading={catalog.loading}
-        activeId={session.sessionId}
-        onNew={startNew}
-        onOpen={open}
-      />
-      {capabilities.supports("files") ? <FilePanel tree={files} /> : null}
+      {/* One column on the left: the sessions above, the project's files below. */}
+      <aside className="sidebar" aria-label="Sessions and files">
+        <SessionSidebar
+          projects={catalog.projects}
+          broken={catalog.broken}
+          error={catalog.error}
+          loading={catalog.loading}
+          activeId={session.sessionId}
+          onNew={startNew}
+          onOpen={open}
+        />
+        {capabilities.supports("files") ? <FilePanel tree={files} /> : null}
+      </aside>
       <div className="app">
         <ChatWindow
           session={session}
@@ -242,9 +245,6 @@ function Shell({
           preferences={preferences}
           appearance={appearance}
         />
-        {terminalOpen && terminalEnabled ? (
-          <TerminalPanel cwd={project.cwd} onClose={() => setTerminalOpen(false)} />
-        ) : null}
         <footer className="app-foot">
           <span className="app-foot-meta">
             {version ? `picro ${version}` : "picro"}
@@ -262,6 +262,13 @@ function Shell({
           ) : null}
         </footer>
       </div>
+      {/* The right half: the file being previewed and the shell, as tabs. */}
+      <RightPanel
+        tree={files}
+        terminalCwd={project.cwd}
+        terminalOpen={terminalOpen && terminalEnabled}
+        onCloseTerminal={() => setTerminalOpen(false)}
+      />
     </div>
   );
 }

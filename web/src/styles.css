@@ -1696,6 +1696,62 @@ code {
   white-space: nowrap;
 }
 
+/* A tree row plus the actions that appear over it on hover. The actions are laid
+   over the row's right edge rather than in the flow, so hovering cannot change a
+   row's width and shift the tree under the pointer. */
+
+.file-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.file-item > .file-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.file-actions {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding-left: 0.4rem;
+  /* A hover-revealed action must not cover the row's own name. */
+  background: linear-gradient(to right, transparent, var(--surface-2) 0.4rem);
+  transform: translateY(-50%);
+  visibility: hidden;
+}
+
+.file-item:hover .file-actions,
+.file-item:focus-within .file-actions {
+  visibility: visible;
+}
+
+.file-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  height: 1.2rem;
+  padding: 0 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+}
+
+.file-action:hover {
+  border-color: var(--accent-dim);
+  background: var(--surface-2);
+}
+
 .file-badge {
   flex: none;
   padding: 0 0.3rem;

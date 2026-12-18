@@ -18,6 +18,7 @@ import { SessionSidebar } from "@/components/SessionSidebar";
 import { useAgentSession } from "@/hooks/useAgentSession";
 import { useAppearance } from "@/hooks/useAppearance";
 import { useCapabilities } from "@/hooks/useCapabilities";
+import { useDraft } from "@/hooks/useDraft";
 import { useFileTree } from "@/hooks/useFileTree";
 import { useGit } from "@/hooks/useGit";
 import {
@@ -33,6 +34,7 @@ import { useProject } from "@/hooks/useProject";
 import { useSessionSettings } from "@/hooks/useSessionSettings";
 import { useSessionCatalog } from "@/hooks/useSessionCatalog";
 import { missingRouteFor } from "@/lib/capabilities";
+import { atMention } from "@/lib/mention";
 import { isChatPath, replaceSessionPath, sessionIdFromPath } from "@/lib/router";
 
 type Health = {
@@ -190,6 +192,9 @@ function Shell({
   const appearance = useAppearance();
   const preferences = usePreferences(settings.levels, settings.tools?.available ?? []);
   const capabilities = useCapabilities();
+  // The composer's draft lives here, above both columns, so a file panel can
+  // write a mention into it.
+  const box = useDraft();
   // The tree follows the folder; a build without the file explorer never mounts it.
   const files = useFileTree(project.cwd, capabilities.supports("files"));
   // Git is read-only here: the branch, the changes, and the worktrees of the
@@ -309,7 +314,19 @@ function Shell({
             }
           />
         ) : null}
-        {filesEnabled ? <FilePanel tree={files} /> : null}
+        {filesEnabled ? (
+          <FilePanel
+            tree={files}
+            cwd={project.cwd}
+            onMention={(path, isDir) => {
+              // The mention carries its own trailing space, so two references in
+              // a row are two tokens. The box then takes the keyboard, which is
+              // what makes the button usable without a second click.
+              box.insert(atMention(path, isDir));
+              box.focus();
+            }}
+          />
+        ) : null}
         {gitEnabled ? <GitPanel git={git} /> : null}
       </aside>
       <div className="app">
@@ -319,6 +336,7 @@ function Shell({
           project={project}
           preferences={preferences}
           appearance={appearance}
+          draft={box}
         />
         <footer className="app-foot">
           <span className="app-foot-meta">

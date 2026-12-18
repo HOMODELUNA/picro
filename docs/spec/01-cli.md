@@ -197,6 +197,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 路径先解码一次再校验：`..`、NUL、反斜杠一律拒绝。
 - 解析时先 `canonicalize` 再比较前缀，因此**符号链接逃逸会被拒绝**（`403` 与 `"code":"escaping_link"`）；逃逸链接在目录列表中标记为 `escaping:true`，可显示但不可打开。
 - 文本文件在 1 MiB 以内返回内容；更大的文件返回 `413` 与 `"code":"too_large"`。含 NUL 或非 UTF-8 的文件按二进制处理，只返回大小，不回传字节。
+- `?kind=download` 返回文件本身的字节，不受 1 MiB 预览上限限制，按 64 KiB 分块流式下发；带 `Content-Disposition: attachment`（`filename` 为 ASCII 回退，`filename*` 为 RFC 5987 编码的原始文件名）、`Content-Type` 由扩展名推断、`Cache-Control: no-cache, no-transform`。目录返回 `400` 与 `"code":"not_a_file"`；路径规则与读取一致（越界仍是 `403`）。
 - `file-index` 跳过 `node_modules`、`target`、`dist`、`.git` 等目录，条目上限 20000，超出时 `truncated` 为 `true`。
 - 本切片**只读**：上传、编辑、删除与文件监听都不在其中。
 

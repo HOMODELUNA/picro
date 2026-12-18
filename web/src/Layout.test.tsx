@@ -206,7 +206,7 @@ describe("the dividers between the panes", () => {
       screen.queryByRole("separator", { name: "Resize the chat and the panel" }),
     ).toBeNull();
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
     const handle = await screen.findByRole("separator", {
       name: "Resize the chat and the panel",
     });

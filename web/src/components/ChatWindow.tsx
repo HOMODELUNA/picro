@@ -19,6 +19,7 @@ import { SettingsPanel, type PreferenceState } from "@/components/SettingsPanel"
 import { SettingsBar } from "@/components/SettingsBar";
 import { ToolCallCard } from "@/components/ToolCallCard";
 import type { SessionController } from "@/hooks/useAgentSession";
+import type { DraftStore } from "@/hooks/useDraft";
 import { slashMenu, type CompletionCandidate } from "@/lib/composer";
 import { calledToolIds, toolCards } from "@/lib/transcript";
 import type { AppearanceStore } from "@/hooks/useAppearance";
@@ -67,16 +68,40 @@ export function ChatWindow({
   project,
   preferences,
   appearance,
+  draft: box,
 }: {
   session: SessionController;
   settings: Settings;
   project: Project;
   preferences: PreferenceState;
   appearance: AppearanceStore;
+  /**
+   * The composer's draft, owned above this component so a panel can insert a
+   * file mention into it. The textarea stays here: the box is shared, the
+   * editing is not.
+   */
+  draft: DraftStore;
 }) {
-  const [draft, setDraft] = useState("");
+  const draft = box.draft;
+  const setDraft = box.setDraft;
+  const input = useRef<HTMLTextAreaElement | null>(null);
   // Which candidate the arrow keys have selected in the command menu.
   const [highlight, setHighlight] = useState(0);
+
+  // A mention inserted from the file panel lands in this box; the caret belongs
+  // at the end of it so the user can keep typing straight away.
+  useEffect(() => {
+    if (box.focusTicket === 0) {
+      return;
+    }
+    const node = input.current;
+    if (!node) {
+      return;
+    }
+    node.focus();
+    const end = node.value.length;
+    node.setSelectionRange(end, end);
+  }, [box.focusTicket]);
   const { transcript } = session;
   const end = useStickToBottom(transcript);
   // A tool call renders inside the reply that made it, so a card only appears
@@ -95,7 +120,7 @@ export function ChatWindow({
     if (!text.trim() || session.busy) {
       return;
     }
-    setDraft("");
+    box.clear();
     setHighlight(0);
     await session.send(text);
   };
@@ -254,6 +279,7 @@ export function ChatWindow({
           </ul>
         ) : null}
         <textarea
+          ref={input}
           value={draft}
           onChange={(event) => {
             setDraft(event.target.value);

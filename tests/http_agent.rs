@@ -3000,3 +3000,170 @@ async fn an_empty_repository_with_a_detached_head_answers_without_a_branch() {
     assert_eq!(body["additions"], json!(0));
     assert_eq!(body["deletions"], json!(0));
 }
+
+// --- Download button on the file tree (attached feature) ---
+
+#[tokio::test]
+async fn a_file_can_be_downloaded_as_its_own_bytes() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let _id = server.open_in(project.path()).await;
+
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/files/README.md?kind=download&cwd={}",
+            server.base,
+            project.path().display()
+        ))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 200);
+
+    // The download is the file as stored, with its own name attached.
+    let headers = response.headers().clone();
+    assert_eq!(headers.get("content-type").unwrap(), "text/markdown");
+    assert_eq!(
+        headers
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "attachment; filename=\"README.md\"; filename*=UTF-8''README%2Emd"
+    );
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(headers.get("content-length").unwrap(), "8");
+
+    let bytes = response.bytes().await.expect("body");
+    assert_eq!(&bytes[..], b"# hello\n");
+
+    // The same file as a preview is still the JSON shape the page reads, so the
+    // download is a separate request rather than a change to `read`.
+    let (status, body) = server
+        .get(&format!(
+            "/api/files/README.md?kind=read&cwd={}",
+            project.path().display()
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["text"], json!("# hello\n"));
+}
+
+#[tokio::test]
+async fn a_download_of_a_binary_file_keeps_its_bytes() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let _id = server.open_in(project.path()).await;
+
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/files/blob.bin?kind=download&cwd={}",
+            server.base,
+            project.path().display()
+        ))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "application/octet-stream"
+    );
+    // A preview of a binary is a description; a download is the bytes.
+    assert_eq!(&response.bytes().await.expect("body")[..], &[0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_download_of_a_large_file_is_streamed_whole() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let _id = server.open_in(project.path()).await;
+    // Bigger than one read chunk and bigger than the preview limit: a download
+    // is not a preview, so it is neither truncated nor refused.
+    let size = 2 * 1024 * 1024;
+    std::fs::write(project.path().join("big.bin"), vec![7u8; size]).expect("write");
+
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/files/big.bin?kind=download&cwd={}",
+            server.base,
+            project.path().display()
+        ))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers().get("content-length").unwrap(),
+        &size.to_string().as_str()
+    );
+    let bytes = response.bytes().await.expect("body");
+    assert_eq!(bytes.len(), size);
+    assert!(bytes.iter().all(|byte| *byte == 7));
+}
+
+#[tokio::test]
+async fn a_download_outside_the_allowed_roots_is_refused() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let _id = server.open_in(project.path()).await;
+    let outside = tempfile::tempdir().expect("another folder");
+    std::fs::write(outside.path().join("secret.txt"), "secret").expect("write");
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/files/secret.txt?kind=download&cwd={}",
+            outside.path().display()
+        ))
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], json!("outside_roots"));
+}
+
+#[tokio::test]
+async fn a_directory_cannot_be_downloaded() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let _id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .get(&format!(
+            "/api/files/src?kind=download&cwd={}",
+            project.path().display()
+        ))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], json!("not_a_file"));
+}
+
+#[tokio::test]
+async fn a_non_ascii_name_is_encoded_in_the_disposition_header() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let _id = server.open_in(project.path()).await;
+    // A space and a non-ASCII name: the ASCII fallback replaces both, the
+    // `filename*` carries the exact name.
+    std::fs::write(project.path().join("我的 notes.txt"), "hello\n").expect("write");
+
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/files/%E6%88%91%E7%9A%84%20notes.txt?kind=download&cwd={}",
+            server.base,
+            project.path().display()
+        ))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 200);
+    let header = response
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(header.starts_with("attachment;"), "{header}");
+    assert!(header.contains("filename=\"__ notes.txt\""), "{header}");
+    assert!(header.contains("filename*=UTF-8''"), "{header}");
+    assert_eq!(&response.bytes().await.expect("body")[..], b"hello\n");
+}

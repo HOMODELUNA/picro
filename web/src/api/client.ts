@@ -204,6 +204,17 @@ export async function readFile(path: string, cwd: string): Promise<FileContents>
 }
 
 /**
+ * The URL a file is downloaded from.
+ *
+ * A download is a plain link rather than a fetch: the browser saves the bytes
+ * itself, so a large file costs the page nothing and the server sends
+ * `Content-Disposition: attachment` with the file's own name.
+ */
+export function fileDownloadUrl(path: string, cwd: string): string {
+  return `/api/files${encodePath(path)}${cwdQuery(cwd, "kind=download")}`;
+}
+
+/**
  * The `cwd` parameter that says which project a relative path belongs to.
  *
  * The tree keys its entries by the path below the project it shows, so the

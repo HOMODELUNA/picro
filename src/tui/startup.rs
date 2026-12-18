@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "picro v0.1.1  openai/gpt-5.1  thinking=medium",
+                "picro v0.2.0  openai/gpt-5.1  thinking=medium",
                 "cwd: /work",
                 "session: 0190-session  in-memory",
                 "resources: AGENTS.md, 2 skills, 3 prompts",
@@ -277,7 +277,7 @@ mod tests {
     fn quiet_startup_keeps_only_the_first_line() {
         assert_eq!(
             lines(&info(), QuietStartup::True),
-            vec!["picro v0.1.1  openai/gpt-5.1  thinking=medium"]
+            vec!["picro v0.2.0  openai/gpt-5.1  thinking=medium"]
         );
     }
 
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(
             lines(&info(), QuietStartup::Header),
             vec![
-                "picro v0.1.1  openai/gpt-5.1  thinking=medium",
+                "picro v0.2.0  openai/gpt-5.1  thinking=medium",
                 SHORTCUT_HINT,
             ]
         );
@@ -297,7 +297,7 @@ mod tests {
         let header = HeaderState::from_startup(&info(), QuietStartup::False);
         let lines = header.render(80);
         let texts: Vec<String> = lines.iter().map(StyledLine::text).collect();
-        assert_eq!(texts[0], "picro v0.1.1  openai/gpt-5.1  thinking=medium");
+        assert_eq!(texts[0], "picro v0.2.0  openai/gpt-5.1  thinking=medium");
         assert_eq!(texts[1], HEADER_HINT);
         assert_eq!(texts[2], "▸ resources: AGENTS.md, 2 skills, 3 prompts");
         assert_eq!(texts.last().unwrap(), "");
@@ -326,12 +326,12 @@ mod tests {
         let texts: Vec<String> = quiet.render(80).iter().map(StyledLine::text).collect();
         assert_eq!(
             texts,
-            vec!["picro v0.1.1  openai/gpt-5.1  thinking=medium", ""]
+            vec!["picro v0.2.0  openai/gpt-5.1  thinking=medium", ""]
         );
 
         let header = HeaderState::from_startup(&info(), QuietStartup::Header);
         let texts: Vec<String> = header.render(80).iter().map(StyledLine::text).collect();
-        assert_eq!(texts[0], "picro v0.1.1  openai/gpt-5.1  thinking=medium");
+        assert_eq!(texts[0], "picro v0.2.0  openai/gpt-5.1  thinking=medium");
         assert_eq!(texts[1], HEADER_HINT);
         assert!(!texts.iter().any(|line| line.contains("resources")));
 

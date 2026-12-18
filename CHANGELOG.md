@@ -7,6 +7,66 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+自 0.1.1 起的变更：`--mode http` 的 Web UI（tickets 01–10、12–14）与配套重构、修复。
+
+### Added
+
+**Web UI**
+
+- `--mode http` 静态服务与 `--webui-assets`，无 Node.js 也能打开页面。
+- 传输无关控制层 `src/modes/control/`，RPC 与 HTTP 共用命令循环与事件。
+- 聊天 API 与 SSE：`/api/agent/new`、`POST/GET /api/agent/:id`、`/api/agent/:id/events`、`/api/agent/running`。
+- SSE 帧与 pi-web 对齐：`connected` 首帧、30 秒心跳、`seq`、`sessionId`，`PICRO_WEB_HEARTBEAT_MS` 可覆盖。
+- 聊天界面：流式回复、工具调用卡片、停止运行，会话 id 写入 URL。
+- 会话目录与历史分页：`/api/sessions`、`/api/sessions/:id`、`/api/sessions/:id/context`，侧边栏按项目分组。
+- 事件流恢复与租约：`/api/agent/:id/lease`、重连重放、空闲回收并释放文件锁。
+- 模型、思考级别与工具选择：`/api/models`、`/api/models/default`、`/api/models/enabled`、`/api/tools/settings`。
+- 项目目录与信任：`/api/cwd/validate`、`/api/project-trust`、`/api/home`、`/api/default-cwd`。
+- 设置与外观：`GET/PUT /api/settings` 只接受已实现的键，外观存于 `localStorage`。
+- 能力边界：`/api/capabilities` 与 `501`/`404` 的稳定 `code`。
+- 文件浏览与预览：`/api/files/{path}`、`/api/file-index`，路径穿越与符号链接逃逸被拒。
+- 集成终端：`/api/terminal`、`/api/terminal/:id`、`/api/terminal/:id/events`。
+- Git 只读面板：`/api/git/status`、`/api/git/diff`、`/api/worktrees`。
+- 三栏布局与可拖拽分隔条，尺寸存于 `localStorage`。
+- 文件树悬浮动作：`@` 写入相对路径，文件另有下载按钮（`?kind=download`）。
+- 输入框兼作命令行：`/` 命令菜单、`/compact`、`/name`、`/skill:<name>`、`!` / `!!` shell 命令。
+- `prompt` 展开 `/skill:<name>` 与 prompt template，未知 skill 返回 `400`；SSE 把 `bash_execution_update` 译为 `bash_output`。
+- 底栏上下文仪表；`get_state` 返回 `contextUsage`。
+- 会话删除：悬浮 `×` 就地确认后 `DELETE /api/sessions/:id`。
+- 前端测试 187 项（Vitest + jsdom）。
+
+**其他**
+
+- `SessionMessage` 支持 pi 的 `bashExecution` 记录，TUI 回放同步显示。
+- `docs/spec/01-cli.md` 补充 HTTP 模式、端口、资源目录与安全边界。
+
+### Fixed
+
+- 对话中控制台报 `400`：`get_commands` 现在运行中也正常回答，前端只请求一次。
+- 打开 pi 写入的会话网页崩溃：丢弃未知 role，压平 blocks 形式的 `user` 内容。
+- 切换会话来回跳转并拖垮浏览器。
+- 会话 `close()` 后仍持有文件锁直到下一个空闲检查。
+- `sessionListVersion` 改动后删除非最新会话页面不刷新。
+- 对话内容被撕裂：思考块、文本块与工具卡片按回复顺序渲染。
+- 工具输出改为纯文本渲染，不再被 Markdown 改写。
+- 用户消息在对话里重复显示。
+- 多项目根下文件预览报 “no such file or directory”，以及 `??kind=read` 查询串。
+- Markdown 预览中的项目内链接改在右侧面板打开。
+- 异步测试等待窗口放宽，解决偶发超时。
+
+### Changed
+
+- 未实现的 `/api/*` 从 `404` 改为 `501` 并带稳定 `code`。
+- 文件预览与终端移到右侧面板标签页，终端隐藏而不卸载。
+
+### Limitations
+
+- Git 面板只读，不含暂存、提交与 worktree 增删。
+- 仍未实现 MCP、Plugins、Skills 面板、Subagents、Web cards、Web 认证、Web Push、App 更新。
+- ticket 11（发布与端到端验证）未完成，无 Playwright 测试。
+
 ## [0.1.1] - 2026-12-15
 
 自 0.1.0 起的变更：slash 补全模糊匹配、RPC 模式、退出时的恢复提示，以及两处行为修复。

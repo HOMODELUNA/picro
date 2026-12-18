@@ -82,7 +82,17 @@ pub fn list_sessions(dir: &Path, cwd: &Path) -> Vec<SessionSummary> {
         let message_count = entries
             .iter()
             .filter(|entry| {
-                matches!(entry.message(), Some(message) if !matches!(message, SessionMessage::System { .. }))
+                // A role the transcript cannot render is not a message the
+                // count promises: the sidebar's number and the history that
+                // opens must agree.
+                matches!(
+                    entry.message(),
+                    Some(message)
+                        if !matches!(
+                            message,
+                            SessionMessage::System { .. } | SessionMessage::Unknown
+                        )
+                )
             })
             .count();
         let modified = item

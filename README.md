@@ -8,7 +8,7 @@ picro 是用 Rust 重写的 [pi](https://pi.dev) 兼容编码代理：单二进�
 - **四个内置工具**：`read`、`bash`、`edit`、`write`，输入 schema 与截断语义与 pi 对齐。
 - **无 Node.js 依赖**：Provider 只实现 OpenAI-compatible（`openai-completions`）。
 
-范围与行为契约见 [docs/spec/](docs/spec/README.md)（v1.0 规格）。本文档对应当前版本 **0.1.1**。
+范围与行为契约见 [docs/spec/](docs/spec/README.md)（v1.0 规格）。本文档对应当前版本 **0.2.0**。
 
 
 ## 为什么编写 Picro?
@@ -147,7 +147,7 @@ echo "解释这段错误" | picro     # stdin 作为首条消息
 | `defaultProjectTrust` | `ask` | `ask` / `always` / `never`（仅用户级） |
 | `shellPath`、`shellCommandPrefix` | `$SHELL` | `bash` 工具使用的 shell |
 
-未列出的键忽略并警告一次；`theme`、`packages`、`extensions`、`transport` 在 0.1.1 中不生效。完整列表见 [docs/spec/02-config.md](docs/spec/02-config.md)。
+未列出的键忽略并警告一次；`theme`、`packages`、`extensions`、`transport` 在 0.2.0 中不生效。完整列表见 [docs/spec/02-config.md](docs/spec/02-config.md)。
 
 ### 3.3 环境变量
 
@@ -158,7 +158,7 @@ echo "解释这段错误" | picro     # stdin 作为首条消息
 | `HTTP_PROXY` / `HTTPS_PROXY` | HTTP 代理 |
 | `OPENAI_API_KEY` 等 | provider 凭证 |
 | `NO_COLOR` | 关闭 TUI 颜色，保留结构 |
-| `PI_OFFLINE` / `--offline` | 兼容参数，0.1.1 不发起模型目录请求，无实际效果 |
+| `PI_OFFLINE` / `--offline` | 兼容参数，0.2.0 不发起模型目录请求，无实际效果 |
 
 `bash` 工具启动的子进程会收到 `AI_AGENT=picro`、`PI_CODING_AGENT=true`、`PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL`。用户 `!` 命令不注入这些变量。
 
@@ -183,7 +183,7 @@ Slash 命令：
 | `/trust` | 保存当前目录的信任决定 |
 | `/quit`、`/exit` | 退出 |
 
-`!command` 在会话 cwd 执行并把输出以 user 消息加入上下文；`!!command` 执行但不入上下文。`/tree`、`/fork`、`/clone`、`/share`、`/export`、`/copy`、`/debug` 在 0.1.1 明确提示不支持。
+`!command` 在会话 cwd 执行并把输出以 user 消息加入上下文；`!!command` 执行但不入上下文。`/tree`、`/fork`、`/clone`、`/share`、`/export`、`/copy`、`/debug` 在 0.2.0 明确提示不支持。
 
 `/model` 无参与 `/resume` 目前打印编号列表，按编号选择；`/login` 尚未实现，凭证请写入 `auth.json`、`models.json` 或使用环境变量。
 
@@ -226,7 +226,7 @@ Slash 命令：
 
 逐条对应 [docs/spec/README.md 附录 C](docs/spec/README.md)：
 
-| 项目 | pi 1.10.0 | picro 0.1.1 |
+| 项目 | pi 1.10.0 | picro 0.2.0 |
 |---|---|---|
 | 运行时 | Node.js | Rust 单二进制 |
 | 扩展 | TypeScript 扩展 | 不支持 |

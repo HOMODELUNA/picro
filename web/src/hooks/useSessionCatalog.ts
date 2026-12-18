@@ -9,8 +9,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { readCatalog } from "@/api/client";
+import { deleteSession, readCatalog } from "@/api/client";
 import type { BrokenSession, ProjectGroup, SessionInfo } from "@/api/types";
+import { describe } from "@/hooks/useAgentSession";
 
 /** How often the catalog is re-read while the page is visible. */
 const POLL_MS = 5000;
@@ -22,7 +23,14 @@ export type Catalog = {
   error: string | null;
   /** The first read has not finished yet. */
   loading: boolean;
+  /** The session whose delete request is in flight, for a disabled row. */
+  deleting: string | null;
+  /** A delete failed; the sidebar shows the server's reason. */
+  deleteError: string | null;
   refresh: () => void;
+  /** Delete one session; resolves true when the server confirmed it. */
+  remove: (id: string) => Promise<boolean>;
+  clearDeleteError: () => void;
 };
 
 /** Group sessions by project, newest first, in one pass. */
@@ -44,6 +52,8 @@ export function useSessionCatalog(): Catalog {
   const [broken, setBroken] = useState<BrokenSession[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const version = useRef<string | null>(null);
   const mounted = useRef(true);
 
@@ -90,12 +100,72 @@ export function useSessionCatalog(): Catalog {
     };
   }, [load]);
 
+  /**
+   * Delete one session.
+   *
+   * The list is re-read afterwards whether or not the delete succeeded: a
+   * refusal means the row is still there, and the version the server answers
+   * with is what tells this page whether anything moved. The row is also dropped
+   * from the local list right away, so a confirmed delete does not wait a poll
+   * to disappear.
+   */
+  const remove = useCallback(
+    async (id: string): Promise<boolean> => {
+      setDeleting(id);
+      setDeleteError(null);
+      try {
+        await deleteSession(id);
+        setProjects((previous) =>
+          previous
+            .map((group) => ({
+              ...group,
+              sessions: group.sessions.filter((session) => session.id !== id),
+            }))
+            .filter((group) => group.sessions.length > 0),
+        );
+        // The version was computed before the delete, so the next load has to
+        // treat its answer as new even if the count happens to match.
+        version.current = null;
+        await load();
+        return true;
+      } catch (cause) {
+        setDeleteError(describe(cause));
+        return false;
+      } finally {
+        setDeleting(null);
+      }
+    },
+    [load],
+  );
+
+  const clearDeleteError = useCallback(() => setDeleteError(null), []);
+
   // The identity of this object matters: it is a dependency of effects that
   // refresh the catalog, and a fresh object every render would re-run them —
   // and with them a fetch — on every render of the page.
   const refresh = useCallback(() => void load(), [load]);
   return useMemo(
-    () => ({ projects, broken, error, loading, refresh }),
-    [projects, broken, error, loading, refresh],
+    () => ({
+      projects,
+      broken,
+      error,
+      loading,
+      deleting,
+      deleteError,
+      refresh,
+      remove,
+      clearDeleteError,
+    }),
+    [
+      projects,
+      broken,
+      error,
+      loading,
+      deleting,
+      deleteError,
+      refresh,
+      remove,
+      clearDeleteError,
+    ],
   );
 }

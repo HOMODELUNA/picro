@@ -958,6 +958,22 @@ code {
   list-style: none;
 }
 
+/* A session row: the button that opens it, plus the delete control that appears
+   over the row's right edge on hover or keyboard focus. The control is laid out
+   rather than overlaid in normal flow, so revealing it cannot change the row's
+   height and shift the list under the pointer. */
+
+.session-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.session-row > .session {
+  flex: 1;
+  min-width: 0;
+}
+
 .session {
   display: flex;
   align-items: baseline;
@@ -973,6 +989,89 @@ code {
 
 .session:hover {
   background: var(--surface);
+}
+
+.session-delete {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.3rem;
+  height: 1.3rem;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1;
+  transform: translateY(-50%);
+  visibility: hidden;
+}
+
+.session-row:hover .session-delete,
+.session-row:focus-within .session-delete {
+  visibility: visible;
+}
+
+.session-delete:hover {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+/* The confirmation replaces the button in place: a question, Cancel focused, and
+   Delete. It is wider than the button because the question has to be readable. */
+
+.session-confirm {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.25rem;
+  border: 1px solid var(--error);
+  border-radius: 0.3rem;
+  background: var(--surface-2);
+  font-size: 0.7rem;
+  transform: translateY(-50%);
+}
+
+.session-confirm-text {
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.session-confirm button {
+  padding: 0.05rem 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: 0.7rem;
+}
+
+.session-confirm-cancel:focus-visible {
+  outline: 2px solid var(--accent-dim);
+  outline-offset: 1px;
+}
+
+.session-confirm-delete {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.session-confirm-delete:disabled {
+  opacity: 0.6;
+}
+
+/* While a row asks its question its own open button is dimmed, so the question
+   and the session it is about read as one row. */
+
+.session-row.confirming > .session {
+  opacity: 0.5;
 }
 
 .session.active {

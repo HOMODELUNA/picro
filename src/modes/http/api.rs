@@ -792,6 +792,97 @@ pub async fn sessions(
     )
 }
 
+/// `DELETE /api/sessions/:id`: remove a session file.
+///
+/// The session is shut down first when this server holds it: its actor keeps an
+/// exclusive lock on the file, so unlinking it without closing the actor would
+/// leave a running turn writing to a file nobody can open again. A session that
+/// runs in another process (the TUI, `pi`, a second picro) is refused with `409`
+/// rather than deleted out from under it — `session_busy` tells the page the row
+/// is real and its owner is alive.
+///
+/// The answer is pi-web's: `{ok: true}`, and `404` for an id with no file. The
+/// delete is by file, so a session id that names nothing never removes anything.
+pub async fn delete_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let stored = match resolve_stored(&state, &id, "request_failed") {
+        Ok(stored) => stored,
+        Err(response) => return response,
+    };
+
+    // A session this server has open is closed first: its actor holds an
+    // exclusive lock on the file and would keep writing to an unlinked inode.
+    if let Some(handle) = state.sessions.get(&id) {
+        if handle.is_running() {
+            return error_with_code(
+                StatusCode::CONFLICT,
+                "this session is running a turn; stop it before deleting",
+                "session_running",
+            );
+        }
+        handle.close();
+        state.sessions.forget(&id);
+        // Dropping our own handle drops the last command sender, which is what
+        // ends the actor's loop; the lock below waits for its thread to let go.
+        drop(handle);
+    }
+
+    let path = stored.path;
+    let removed = tokio::task::spawn_blocking(move || -> Result<(), DeleteFailure> {
+        // Another picro, the TUI or `pi` may hold the file's lock. Taking the
+        // lock ourselves is how that is noticed: the session is alive somewhere
+        // else, and unlinking it would pull the file out from under a run that
+        // is still appending to it. An actor this server just closed releases
+        // the lock on its own thread, so the attempt is retried briefly before
+        // the holder is called someone else.
+        let mut locked = None;
+        for attempt in 0..40 {
+            match crate::session::store::Store::open(&path) {
+                Ok(store) => {
+                    locked = Some(store);
+                    break;
+                }
+                Err(err) => {
+                    if attempt == 39 {
+                        return Err(DeleteFailure::Busy(err.to_string()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        drop(locked);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            // A file that vanished between the scan and the unlink is not an
+            // error: the row the user asked to delete is gone.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(DeleteFailure::Busy(format!(
+                "cannot delete the session file: {err}"
+            ))),
+        }
+    })
+    .await;
+
+    match removed {
+        Ok(Ok(())) => json_response(StatusCode::OK, json!({ "ok": true })),
+        Ok(Err(DeleteFailure::Busy(message))) => {
+            error_with_code(StatusCode::CONFLICT, message, "session_busy")
+        }
+        Err(err) => session_error(
+            AppError::runtime(format!("cannot delete the session: {err}")),
+            None,
+        ),
+    }
+}
+
+/// Why a session file could not be removed.
+enum DeleteFailure {
+    /// Another process holds the session, or the file could not be removed.
+    Busy(String),
+}
+
 /// `GET /api/sessions/:id`: one session with its newest window of messages.
 pub async fn session_detail(
     State(state): State<AppState>,

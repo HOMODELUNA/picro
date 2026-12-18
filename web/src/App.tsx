@@ -297,6 +297,18 @@ function Shell({
           activeId={session.sessionId}
           onNew={startNew}
           onOpen={open}
+          deleting={catalog.deleting}
+          deleteError={catalog.deleteError}
+          onDismissDeleteError={catalog.clearDeleteError}
+          onDelete={(id) => {
+            // Deleting the session on screen leaves the page pointing at it:
+            // a new session is the honest next view, and the deleted id must
+            // not stay in the URL for a reload to fail on.
+            if (id === session.sessionId) {
+              startNew();
+            }
+            return catalog.remove(id);
+          }}
           height={sessionsHeight}
         />
         {filesEnabled ? (

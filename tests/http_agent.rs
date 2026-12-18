@@ -3290,3 +3290,128 @@ async fn a_role_the_page_cannot_render_does_not_count_as_a_message() {
     );
     assert_eq!(body["context"]["hasMore"], json!(false));
 }
+
+// --- Deleting a session (sidebar delete button) ---
+
+#[tokio::test]
+async fn deleting_a_session_removes_its_file_and_the_row() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("project");
+    let keep = server.write_session(project.path(), 1);
+    let drop = server.write_session(project.path(), 1);
+
+    // The catalog lists both before the delete.
+    let (status, body) = server.get("/api/sessions").await;
+    assert_eq!(status, 200, "{body}");
+    let ids = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(ids.contains(&keep) && ids.contains(&drop), "{ids:?}");
+    let before = body["sessionListVersion"].clone();
+
+    let (status, body) = server.delete(&format!("/api/sessions/{drop}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], json!(true));
+
+    // The file is gone and the catalog no longer lists it; the other stays.
+    let (status, body) = server.get("/api/sessions").await;
+    assert_eq!(status, 200, "{body}");
+    let ids = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![keep.clone()], "{ids:?}");
+    // The version moved, so a polling page notices a row went away even when the
+    // deleted session was not the newest one.
+    assert_ne!(body["sessionListVersion"], before, "{body}");
+
+    // Its detail is a 404 now rather than an empty session.
+    let (status, _) = server.get(&format!("/api/sessions/{drop}")).await;
+    assert_eq!(status, 404);
+
+    // Deleting it again is not an error: the row the user asked to delete is gone.
+    let (status, _) = server.delete(&format!("/api/sessions/{drop}")).await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn deleting_an_unknown_session_is_a_404_and_removes_nothing() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("project");
+    let id = server.write_session(project.path(), 1);
+
+    let (status, body) = server.delete("/api/sessions/no-such-session").await;
+    assert_eq!(status, 404, "{body}");
+
+    let (status, _) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200, "the real session is untouched");
+}
+
+#[tokio::test]
+async fn deleting_a_session_this_server_holds_closes_its_session_first() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("project");
+    let id = server.write_session(project.path(), 1);
+
+    // Opening the session starts an actor, which locks the file.
+    let (status, body) = server.get(&format!("/api/agent/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+
+    // The delete closes the actor and then removes the file: unlinking it while
+    // the actor still held it would leave a running turn writing to nothing.
+    let (status, body) = server.delete(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn a_running_session_is_refused_a_delete_while_its_turn_runs() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let id = server.open_in(project.path()).await;
+
+    // A turn that never finishes: the provider's stream stays open.
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "start a turn" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    server.provider.wait_for_request(0).await;
+
+    let (status, body) = server.delete(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], json!("session_running"), "{body}");
+
+    // The session is still there: a refused delete removes nothing.
+    let (status, _) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn deleting_a_session_that_another_process_holds_is_refused() {
+    let server = Server::start().await;
+    let project = tempfile::tempdir().expect("project");
+    let id = server.write_session(project.path(), 1);
+
+    // Stand in for the TUI or a second picro: open the file and take its lock.
+    let catalog = server.get("/api/sessions").await.1;
+    let path = catalog["sessions"][0]["path"].as_str().expect("a path");
+    let store = picro::session::store::Store::open(std::path::Path::new(path)).expect("lock");
+
+    let (status, body) = server.delete(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], json!("session_busy"), "{body}");
+
+    // Nothing was removed: the owner still has its file.
+    let (status, _) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200);
+    drop(store);
+}

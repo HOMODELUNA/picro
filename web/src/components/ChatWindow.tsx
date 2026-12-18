@@ -4,6 +4,11 @@
  * The composer stays enabled while a turn runs, because the control layer queues
  * a follow-up instead of rejecting it; the stop button appears beside it for the
  * same reason.
+ *
+ * The composer is also the command line. A `/` at the start of an empty-ish
+ * draft opens the command menu — built-ins plus whatever templates and skills
+ * the server discovered — and a `!` or `!!` runs a shell command in the project
+ * folder. What the text means is classified by `lib/composer`, not here.
  */
 
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
@@ -14,6 +19,7 @@ import { SettingsPanel, type PreferenceState } from "@/components/SettingsPanel"
 import { SettingsBar } from "@/components/SettingsBar";
 import { ToolCallCard } from "@/components/ToolCallCard";
 import type { SessionController } from "@/hooks/useAgentSession";
+import { slashMenu, type CompletionCandidate } from "@/lib/composer";
 import { calledToolIds, toolCards } from "@/lib/transcript";
 import type { AppearanceStore } from "@/hooks/useAppearance";
 import type { Project } from "@/hooks/useProject";
@@ -69,6 +75,8 @@ export function ChatWindow({
   appearance: AppearanceStore;
 }) {
   const [draft, setDraft] = useState("");
+  // Which candidate the arrow keys have selected in the command menu.
+  const [highlight, setHighlight] = useState(0);
   const { transcript } = session;
   const end = useStickToBottom(transcript);
   // A tool call renders inside the reply that made it, so a card only appears
@@ -77,6 +85,10 @@ export function ChatWindow({
   const named = new Set(calledToolIds(transcript.messages, transcript.streaming));
   const orphans = transcript.toolOrder.filter((id) => !named.has(id));
 
+  const menu = slashMenu(draft, session.commands);
+  const candidates: CompletionCandidate[] = menu ?? [];
+  const selected = candidates.length > 0 ? Math.min(highlight, candidates.length - 1) : -1;
+
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
     const text = draft;
@@ -84,10 +96,43 @@ export function ChatWindow({
       return;
     }
     setDraft("");
-    await session.prompt(text);
+    setHighlight(0);
+    await session.send(text);
+  };
+
+  /** Put a candidate into the draft, ready for its arguments. */
+  const complete = (candidate: CompletionCandidate) => {
+    setDraft(`${candidate.insert} `);
+    setHighlight(0);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // The command menu answers the arrow keys and Tab while it is open, so a
+    // command can be chosen without typing all of it. Enter still sends what is
+    // in the box: a bare `/compact` is a complete command on its own.
+    if (candidates.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setHighlight((value) => (value + 1) % candidates.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setHighlight((value) => (value - 1 + candidates.length) % candidates.length);
+        return;
+      }
+      if (event.key === "Tab") {
+        event.preventDefault();
+        complete(candidates[selected]);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDraft("");
+        setHighlight(0);
+        return;
+      }
+    }
     // Enter sends, Shift+Enter breaks the line: the convention every chat has.
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -187,11 +232,35 @@ export function ChatWindow({
       </div>
 
       <form className="composer" onSubmit={submit}>
+        {candidates.length > 0 ? (
+          <ul className="command-menu" role="listbox" aria-label="Commands">
+            {candidates.map((candidate, index) => (
+              <li key={`${candidate.source}:${candidate.name}`}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={index === selected}
+                  className={index === selected ? "command-row active" : "command-row"}
+                  // A click must not take focus from the composer, or the
+                  // command it inserts could not be typed into.
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => complete(candidate)}
+                >
+                  <span className="command-name">{candidate.name}</span>
+                  <span className="command-description">{candidate.description}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <textarea
           value={draft}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setHighlight(0);
+          }}
           onKeyDown={onKeyDown}
-          placeholder="Send a message…"
+          placeholder="Send a message, / for commands, ! for a shell command…"
           rows={3}
           aria-label="Message"
         />

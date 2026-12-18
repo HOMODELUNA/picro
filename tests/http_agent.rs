@@ -2556,3 +2556,138 @@ async fn the_terminal_is_an_active_capability_now() {
         "{missing:?}"
     );
 }
+
+// --- Composer commands (tickets 04 and 07) ---
+
+/// A project with one skill and one prompt template the session can load.
+fn project_with_commands(server: &Server) -> tempfile::TempDir {
+    let project = server.project_with_resources();
+    std::fs::create_dir_all(project.path().join(".pi").join("skills").join("demo"))
+        .expect("skill dir");
+    std::fs::write(
+        project
+            .path()
+            .join(".pi")
+            .join("skills")
+            .join("demo")
+            .join("SKILL.md"),
+        "---\nname: demo\ndescription: a project skill\n---\n\nskill body line\n",
+    )
+    .expect("write skill");
+    std::fs::create_dir_all(project.path().join(".pi").join("prompts")).expect("prompts dir");
+    std::fs::write(
+        project.path().join(".pi").join("prompts").join("greet.md"),
+        "---\ndescription: say hi\n---\n\nhello $1\n",
+    )
+    .expect("write template");
+    project
+}
+
+#[tokio::test]
+async fn a_skill_command_expands_into_the_prompt_the_model_reads() {
+    let server = Server::start().await;
+    let project = project_with_commands(&server);
+    // The project's skills and templates only load once it is trusted.
+    let (status, _) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": project.path().display().to_string(), "trusted": true }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "/skill:demo with args" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // The model is sent the skill's own text, not the slash command: the
+    // expansion belongs to the server so every client gets the same message.
+    server.provider.wait_for_request(0).await;
+    let request = server.provider.received().remove(0);
+    let sent = format!("{:?}", request.messages);
+    assert!(sent.contains("skill body line"), "{sent}");
+    assert!(sent.contains("with args"), "{sent}");
+    assert!(!sent.contains("/skill:demo"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_prompt_template_expands_into_the_prompt_the_model_reads() {
+    let server = Server::start().await;
+    let project = project_with_commands(&server);
+    let (status, _) = server
+        .post(
+            "/api/project-trust",
+            json!({ "cwd": project.path().display().to_string(), "trusted": true }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "/greet world" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    server.provider.wait_for_request(0).await;
+    let request = server.provider.received().remove(0);
+    let sent = format!("{:?}", request.messages);
+    assert!(sent.contains("hello world"), "{sent}");
+    assert!(!sent.contains("/greet"), "{sent}");
+}
+
+#[tokio::test]
+async fn an_unknown_skill_is_refused_before_it_reaches_the_model() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let id = server.open_in(project.path()).await;
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "prompt", "message": "/skill:nope" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("unknown skill"),
+        "{body}"
+    );
+    assert_eq!(body["code"], json!("prompt_rejected"));
+}
+
+#[tokio::test]
+async fn a_bang_command_reaches_the_page_as_bash_output() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let id = server.open_in(project.path()).await;
+
+    // The event stream is opened first, because the output is an event.
+    let mut events = Events::open(&server, &id).await;
+    let (connected, _) = events.until("connected").await;
+    assert_eq!(connected["sessionId"], json!(id));
+
+    let (status, body) = server
+        .post(
+            &format!("/api/agent/{id}"),
+            json!({ "type": "bash", "command": "echo shell-hello", "excludeFromContext": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["output"], json!("shell-hello\n"));
+
+    // What pi-web's page reads is `bash_output`, not picro's
+    // `bash_execution_update`: the rename happens in the wire translation so
+    // the page can render the shell result it was built to render.
+    let (event, _) = events.until("bash_output").await;
+    assert_eq!(event["command"], json!("echo shell-hello"));
+    assert_eq!(event["output"], json!("shell-hello\n"));
+    assert_eq!(event["exitCode"], json!(0));
+}

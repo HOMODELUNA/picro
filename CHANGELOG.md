@@ -33,6 +33,8 @@
 
 ### Fixed
 
+- 切换会话不再在两个会话之间来回跳转：页面只在“没有选定会话”时才采纳 hook 报出的 session id，一次点击不会触发重复订阅与历史读取（此前会卡顿甚至拖垮浏览器）。
+
 - `readFile` 拼出 `??kind=read` 的查询串（`cwd` 参数与 `kind` 各带一个 `?`），已修正为单一查询串。
 - 文件预览请求 `?cwd=` 指明所属项目，相对路径不再因多个项目根而对不上文件（在 Web UI 里点开 `Cargo.toml` 却提示 “no such file or directory”）。
 - Web UI 的对话内容不再被撕裂：思考块、文本块与工具调用卡片按回复中的实际顺序渲染，重新打开的历史会话也带有工具卡片。
@@ -41,6 +43,12 @@
 - 用户自己发出的消息在对话里只显示一次：页面发送时立即显示的那条与服务器随后的 `message_end` 回显会去重。
 - 可拖拽的分隔条：sessions 与 files 之间、chat 与右侧面板之间各一条，拖动或用方向键调整（Home/End 把空间全给一侧），尺寸按浏览器存于 `localStorage`，窗口变小后自动夹回可用范围。
 - 文件 Markdown 预览里的项目内链接（`docs/guide.md`、`../README.md` 等）改为在右侧面板新标签页中打开目标文档，不再跳到新网页；外部链接（`https:`、`mailto:`）仍由浏览器新标签页打开。
+
+### Added
+
+- Web UI 的输入框同时是命令行：`/` 打开命令菜单（内置命令 + 服务器发现的 prompt template 与 skill，方向键选择、Tab 补全），支持 `/compact [focus]`、`/name <name>`、`/session`、`/skill:<name> [args]` 与已加载的 prompt template；`!command` 在项目目录执行并把输出写入上下文，`!!command` 执行但不入上下文，输出在对话里以 `$ 命令` + 输出显示。
+- 服务器在 `prompt` 中展开 `/skill:<name>` 与 prompt template；未知 skill 在到达模型前被拒绝（`400` + `prompt_rejected`）。
+- SSE 把 `bash_execution_update` 翻译成 pi-web 读取的 `bash_output` 事件。
 
 ### Changed
 

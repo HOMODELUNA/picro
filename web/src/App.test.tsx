@@ -124,6 +124,27 @@ function installServer() {
           failure = null;
           return json({ error: message, code: "prompt_rejected" }, status);
         }
+        const body = JSON.parse(String(init.body ?? "{}")) as { type?: string };
+        if (body.type === "get_commands") {
+          return json({
+            success: true,
+            data: {
+              commands: [
+                { name: "greet", description: "say hi", source: "prompt" },
+                { name: "skill:pdf-tools", description: "read a pdf", source: "skill" },
+              ],
+            },
+          });
+        }
+        if (body.type === "bash") {
+          return json({ success: true, data: { output: "", exitCode: 0, cancelled: false } });
+        }
+        if (body.type === "compact") {
+          return json({ success: true, data: { summary: "ok" } });
+        }
+        if (body.type === "set_session_name") {
+          return json({ success: true, data: null });
+        }
         return json({ success: true, data: null });
       }
       return json({ error: "unexpected request" }, 500);
@@ -151,6 +172,13 @@ function installServer() {
     }
   }
   vi.stubGlobal("EventSource", FakeEventSource);
+}
+
+/** The commands the page posted to the session, by type. */
+function sentCommands(): Array<Record<string, unknown>> {
+  return SERVER.calls
+    .filter((call) => call.url === "/api/agent/session-1" && call.init?.method === "POST")
+    .map((call) => JSON.parse(String(call.init?.body ?? "{}")) as Record<string, unknown>);
 }
 
 function json(body: unknown, status = 200) {
@@ -268,6 +296,112 @@ describe("the chat page", () => {
     });
     // No `POST /api/agent/new`: the id was already known.
     expect(SERVER.calls.some((call) => call.url === "/api/agent/new")).toBe(false);
+  });
+
+  it("sends /compact as a compact command, not as a message to the model", async () => {
+    const user = userEvent.setup();
+    // A session already exists, so the command has something to compact.
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "/compact focus on the parser{Enter}");
+
+    await waitFor(() =>
+      expect(sentCommands().some((body) => body.type === "compact")).toBe(true),
+    );
+    const compact = sentCommands().find((body) => body.type === "compact");
+    expect(compact?.customInstructions).toBe("focus on the parser");
+    // Nothing went to the model: a command is not a prompt.
+    expect(sentCommands().some((body) => body.type === "prompt")).toBe(false);
+    expect(document.querySelectorAll(".message-user").length).toBe(0);
+  });
+
+  it("runs a !command as a shell command and shows its output", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "!echo hello{Enter}");
+
+    await waitFor(() => expect(sentCommands().some((body) => body.type === "bash")).toBe(true));
+    const bash = sentCommands().find((body) => body.type === "bash");
+    expect(bash?.command).toBe("echo hello");
+    // A single `!` puts the output in the model's context; `!!` does not.
+    expect(bash?.excludeFromContext).toBe(false);
+
+    SERVER.emit({ type: "bash_output", command: "echo hello", output: "hello\n", exitCode: 0 });
+    await waitFor(() => expect(screen.getByText("hello")).toBeTruthy());
+    expect(document.querySelector(".message-bash")?.textContent).toContain("$ echo hello");
+
+    // Two bangs are the same run without the context.
+    await user.type(composer, "!!git status{Enter}");
+    await waitFor(() => expect(sentCommands().filter((body) => body.type === "bash").length).toBe(2));
+    expect(sentCommands().filter((body) => body.type === "bash")[1].excludeFromContext).toBe(true);
+  });
+
+  it("shows the command menu for a slash and completes with Tab", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "/");
+
+    // The built-ins are there, and so are the server's templates and skills.
+    expect(await screen.findByRole("listbox", { name: "Commands" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: /\/compact/ })).toBeTruthy();
+    expect(await screen.findByRole("option", { name: /\/greet/ })).toBeTruthy();
+    expect(screen.getByRole("option", { name: /\/skill:pdf-tools/ })).toBeTruthy();
+
+    // Tab completes the highlighted command into the draft.
+    await user.type(composer, "co");
+    expect(screen.queryByRole("option", { name: /\/greet/ })).toBeNull();
+    await user.keyboard("{Tab}");
+    expect((composer as HTMLTextAreaElement).value).toBe("/compact ");
+    // The menu closes once the arguments begin.
+    expect(screen.queryByRole("listbox", { name: "Commands" })).toBeNull();
+  });
+
+  it("sends a skill command as a message the server can expand", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "/skill:pdf-tools extract page 2{Enter}");
+
+    await waitFor(() => expect(sentCommands().some((body) => body.type === "prompt")).toBe(true));
+    const prompt = sentCommands().find((body) => body.type === "prompt");
+    expect(prompt?.message).toBe("/skill:pdf-tools extract page 2");
+  });
+
+  it("says a command the Web UI cannot run instead of sending it", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "/fork{Enter}");
+
+    const banner = await screen.findByRole("alert");
+    expect(banner.textContent).toContain("/fork");
+    expect(sentCommands().some((body) => body.type === "prompt")).toBe(false);
+  });
+
+  it("names the session from /name", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "/name Docs pass{Enter}");
+
+    await waitFor(() =>
+      expect(sentCommands().some((body) => body.type === "set_session_name")).toBe(true),
+    );
+    expect(sentCommands().find((body) => body.type === "set_session_name")?.name).toBe("Docs pass");
   });
 
   it("shows the reason a rejected prompt was refused", async () => {

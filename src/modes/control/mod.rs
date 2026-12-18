@@ -393,8 +393,62 @@ impl<'a> Control<'a> {
             self.respond_failure(command.id, "prompt", message)?;
             return Ok(false);
         }
+        // A prompt that names a skill or a prompt template is the user message
+        // that skill or template expands to. The browser composer sends what
+        // was typed, the way the TUI does, so the expansion belongs here rather
+        // than in each client.
+        let message = match self.expand_command(&message) {
+            Ok(message) => message,
+            Err(message) => {
+                self.respond_failure(command.id, "prompt", message)?;
+                return Ok(false);
+            }
+        };
         success(self.out, command.id.as_ref(), "prompt", Value::Null)?;
         self.run_turn(message, input).await
+    }
+
+    /// Expand a `/skill:<name>` or `/<template>` message into its text.
+    ///
+    /// Only those two forms expand: a message that merely starts with a slash
+    /// is the user's own text, and an unknown name is not an error here — the
+    /// model sees what was typed, as it does in print mode.
+    fn expand_command(&self, message: &str) -> Result<String, String> {
+        // A multi-line message is never a command (spec section 9.8).
+        if message.contains('\n') {
+            return Ok(message.to_string());
+        }
+        let Some(rest) = message.strip_prefix('/') else {
+            return Ok(message.to_string());
+        };
+        let (name, args) = match rest.split_once(char::is_whitespace) {
+            Some((name, args)) => (name, args.trim()),
+            None => (rest, ""),
+        };
+        if let Some(skill_name) = name.strip_prefix("skill:") {
+            let Some(skill) = self
+                .base
+                .skills
+                .iter()
+                .find(|skill| skill.name == skill_name)
+            else {
+                let available = self
+                    .base
+                    .skills
+                    .iter()
+                    .map(|skill| format!("skill:{}", skill.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "unknown skill '{skill_name}'; available skills: {available}"
+                ));
+            };
+            return crate::prompt::skills::expand(skill, args).map_err(|err| err.to_string());
+        }
+        Ok(
+            crate::prompt::templates::expand(message, &self.base.prompt_templates)
+                .unwrap_or_else(|| message.to_string()),
+        )
     }
 
     /// Queue and run any follow-up messages that arrived during the last turn.
@@ -584,10 +638,16 @@ impl<'a> Control<'a> {
             }
         };
 
+        // `command` is carried alongside the output so a client can show the
+        // whole result, not just its text: pi-web's `bash_output` shape needs
+        // both, and this record is where it comes from.
         self.out.event(&json!({
             "type": "bash_execution_update",
             "id": command.id,
             "delta": outcome.output,
+            "command": text,
+            "exitCode": outcome.exit_code,
+            "cancelled": outcome.cancelled,
         }))?;
 
         if into_context && !outcome.output.is_empty() {

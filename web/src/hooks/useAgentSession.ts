@@ -10,16 +10,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   ApiFailure,
+  compactSession,
+  nameSession,
   openSession,
+  readCommands,
   readContext,
   readSession,
   readState,
   renewLease,
+  runShell,
   sendCommand,
   streamEvents,
   type NewSession,
 } from "@/api/client";
-import type { AgentState, AgentWireEvent } from "@/api/types";
+import type { AgentState, AgentWireEvent, ServerCommand } from "@/api/types";
+import { BUILTIN_COMMANDS, classifyInput } from "@/lib/composer";
 import { emptyTranscript, reduce, type Transcript } from "@/lib/transcript";
 
 /** A problem the page shows above the transcript. */
@@ -50,7 +55,14 @@ export type SessionController = {
   /** The transcript is being read from the session file. */
   loadingHistory: boolean;
   dismissNotice: () => void;
-  prompt: (message: string) => Promise<void>;
+  /**
+   * Send whatever was typed in the composer: a prompt, a slash command, or a
+   * shell command. The page's one entry point, so the classification lives here
+   * rather than in the view.
+   */
+  send: (text: string) => Promise<void>;
+  /** The slash commands the server discovered: prompt templates and skills. */
+  commands: ServerCommand[];
   abort: () => Promise<void>;
   /** Prepend the next older window of messages. */
   loadOlder: () => Promise<void>;
@@ -85,6 +97,7 @@ export function useAgentSession(options: SessionOptions): SessionController {
   const oldestEntryId = useRef<string | null>(null);
   const hasOlder = useRef(false);
   const [olderState, setOlderState] = useState({ hasOlder: false });
+  const [commands, setCommands] = useState<ServerCommand[]>([]);
 
   const sessionIdRef = useRef<string | null>(sessionId);
   sessionIdRef.current = sessionId;
@@ -207,6 +220,25 @@ export function useAgentSession(options: SessionOptions): SessionController {
         if (event.type === "agent_settled") {
           setRunning(false);
           setWaiting(false);
+        }
+        if (event.type === "compaction_start") {
+          // A compaction is a request to the provider too: the page says it is
+          // waiting, since nothing is streaming into the transcript yet.
+          setWaiting(true);
+        }
+        if (event.type === "compaction_end") {
+          setWaiting(false);
+          if (event.errorMessage) {
+            setNotice({ kind: "error", message: event.errorMessage });
+          } else {
+            // Compaction rewrites the stored history in place: the transcript
+            // has to come from the file again, or the page would keep showing
+            // the messages the summary replaced.
+            const id = sessionIdRef.current;
+            if (id) {
+              void reloadTranscript(id);
+            }
+          }
         }
         setTranscript((previous) => reduce(previous, event));
       },
@@ -376,6 +408,32 @@ export function useAgentSession(options: SessionOptions): SessionController {
     };
   }, [sessionId]);
 
+  // The commands the server discovered — prompt templates and skills — are a
+  // property of the session's folder and settings, so they are re-read when the
+  // session changes. A session that is running answers `get_commands` with a
+  // refusal; the menu then simply offers the built-ins until it settles.
+  const settling = running || waiting;
+  const settledId = sessionId;
+  useEffect(() => {
+    if (!settledId) {
+      setCommands([]);
+      return;
+    }
+    let active = true;
+    readCommands(settledId)
+      .then((list) => {
+        if (active) {
+          setCommands(list);
+        }
+      })
+      .catch(() => {
+        // No server commands is a usable state: the built-ins still work.
+      });
+    return () => {
+      active = false;
+    };
+  }, [settledId, settling]);
+
   const prompt = useCallback(
     async (message: string) => {
       const text = message.trim();
@@ -407,6 +465,122 @@ export function useAgentSession(options: SessionOptions): SessionController {
     [ensureSession],
   );
 
+  /**
+   * Send whatever was typed in the composer.
+   *
+   * The classification is the TUI's: a `/name` is a command, a `!command` runs a
+   * shell, and anything else is a prompt. A command that fails is reported in
+   * the banner, not added to the transcript, so a typo never looks like a
+   * message the model read.
+   */
+  const send = useCallback(
+    async (text: string) => {
+      const templates = commands
+        .filter((command) => command.source === "prompt")
+        .map((command) => command.name);
+      const input = classifyInput(text, templates);
+      switch (input.kind) {
+        case "prompt":
+          await prompt(input.text);
+          return;
+        case "shell": {
+          if (!input.command) {
+            setNotice({ kind: "error", message: `!${input.intoContext ? "" : "!"} needs a command` });
+            return;
+          }
+          setBusy(true);
+          setNotice(null);
+          try {
+            const id = await ensureSession();
+            // A shell command is shown as it is emitted: the events carry the
+            // output, so nothing is added to the transcript optimistically.
+            setWaiting(true);
+            await runShell(id, input.command, !input.intoContext);
+          } catch (error) {
+            setWaiting(false);
+            setNotice({ kind: "error", message: describe(error) });
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+        case "compact": {
+          const id = sessionIdRef.current;
+          if (!id) {
+            setNotice({ kind: "error", message: "Send a message first; there is nothing to compact." });
+            return;
+          }
+          setBusy(true);
+          setNotice(null);
+          try {
+            await compactSession(id, input.instructions);
+          } catch (error) {
+            setNotice({ kind: "error", message: describe(error) });
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+        case "name": {
+          const id = sessionIdRef.current;
+          if (!id) {
+            setNotice({ kind: "error", message: "Send a message first; the session gets its name when it exists." });
+            return;
+          }
+          if (!input.name) {
+            setNotice({ kind: "error", message: "Usage: /name <name>" });
+            return;
+          }
+          setBusy(true);
+          setNotice(null);
+          try {
+            await nameSession(id, input.name);
+            // The header reads the name from the server; re-reading the state
+            // shows the new one without waiting for the next poll.
+            const answer = await readState(id);
+            if (answer.state) {
+              setState(answer.state);
+            }
+          } catch (error) {
+            setNotice({ kind: "error", message: describe(error) });
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+        case "session": {
+          setNotice({
+            kind: "info",
+            message: sessionIdRef.current
+              ? `Session ${sessionIdRef.current} in ${cwd}`
+              : `No session yet; new messages start one in ${cwd}`,
+          });
+          return;
+        }
+        case "skill": {
+          // A skill is a prompt: the server expands `/skill:<name>` from the
+          // message itself, so the message is sent as typed and the transcript
+          // shows what the user wrote.
+          await prompt(`/skill:${input.name}${input.args ? ` ${input.args}` : ""}`);
+          return;
+        }
+        case "unsupported":
+          setNotice({
+            kind: "error",
+            message: `/${input.name} is not available in the Web UI; use the picro terminal for it.`,
+          });
+          return;
+        case "unknown":
+          setNotice({
+            kind: "error",
+            message: `Unknown command /${input.name}. ${slashHint(commands)}`,
+          });
+          return;
+      }
+    },
+    [commands, cwd, ensureSession, prompt],
+  );
+
   const abort = useCallback(async () => {
     const id = sessionIdRef.current;
     if (!id) {
@@ -433,7 +607,8 @@ export function useAgentSession(options: SessionOptions): SessionController {
       hasOlder: olderState.hasOlder,
       loadingHistory,
       dismissNotice,
-      prompt,
+      send,
+      commands,
       abort,
       loadOlder,
     }),
@@ -450,11 +625,21 @@ export function useAgentSession(options: SessionOptions): SessionController {
       olderState,
       loadingHistory,
       dismissNotice,
-      prompt,
+      send,
+      commands,
       abort,
       loadOlder,
     ],
   );
+}
+
+/** The hint an unknown slash command ends with. */
+function slashHint(commands: readonly ServerCommand[]): string {
+  const names = [
+    ...BUILTIN_COMMANDS.map((command) => `/${command.name}`),
+    ...commands.map((command) => `/${command.name}`),
+  ];
+  return `Try ${names.join(", ")}.`;
 }
 
 /** The message to show for a failed call. */

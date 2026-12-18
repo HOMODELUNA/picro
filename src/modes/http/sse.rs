@@ -32,15 +32,9 @@ pub fn heartbeat_interval() -> Duration {
 
 /// Record types pi-web never reads.
 ///
-/// They carry data the browser rebuilds from other events (`turn_*`), a whole
-/// appended entry (`entry_appended`), or a `!` command's output per chunk where
-/// pi-web expects `bash_output` snapshots.
-const OMITTED: &[&str] = &[
-    "turn_start",
-    "turn_end",
-    "entry_appended",
-    "bash_execution_update",
-];
+/// They carry data the browser rebuilds from other events (`turn_*`) or a whole
+/// appended entry (`entry_appended`).
+const OMITTED: &[&str] = &["turn_start", "turn_end", "entry_appended"];
 
 /// Translate one control-layer record into the event pi-web's page expects.
 ///
@@ -61,6 +55,17 @@ pub fn wire_event(record: Value) -> Option<Value> {
         // repeats whole tool results — a single `read` of a large file would
         // cross the wire twice.
         "agent_end" => Some(json!({ "type": "agent_end" })),
+        // A `!command` run reports pi's `bash_execution_update`, which pi-web's
+        // page does not read; its `bash_output` shape is what the page renders a
+        // shell result from. The record already carries the whole output, so the
+        // translation is a rename and a field pick.
+        "bash_execution_update" => Some(json!({
+            "type": "bash_output",
+            "command": record.get("command").cloned().unwrap_or(Value::Null),
+            "output": record.get("delta").cloned().unwrap_or(Value::Null),
+            "exitCode": record.get("exitCode").cloned().unwrap_or(Value::Null),
+            "cancelled": record.get("cancelled").cloned().unwrap_or(json!(false)),
+        })),
         // Everything else is an event pi-web's reducer already understands.
         _ => Some(record),
     }
@@ -143,15 +148,26 @@ mod tests {
 
     #[test]
     fn pi_web_never_sees_the_records_it_ignores() {
-        for kind in [
-            "turn_start",
-            "turn_end",
-            "entry_appended",
-            "bash_execution_update",
-            "session",
-        ] {
+        for kind in ["turn_start", "turn_end", "entry_appended", "session"] {
             assert_eq!(wire_event(json!({ "type": kind })), None, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_shell_result_becomes_the_bash_output_event_the_page_reads() {
+        let record = json!({
+            "type": "bash_execution_update",
+            "id": "b1",
+            "delta": "hello\n",
+            "command": "echo hello",
+            "exitCode": 0,
+            "cancelled": false,
+        });
+        let event = wire_event(record).expect("kept");
+        assert_eq!(event["type"], json!("bash_output"));
+        assert_eq!(event["command"], json!("echo hello"));
+        assert_eq!(event["output"], json!("hello\n"));
+        assert_eq!(event["exitCode"], json!(0));
     }
 
     #[test]

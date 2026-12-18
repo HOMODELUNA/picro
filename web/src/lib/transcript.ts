@@ -123,6 +123,24 @@ export function reduce(state: Transcript, event: AgentWireEvent): Transcript {
     case "tool_execution_end":
       return endTool(state, event);
 
+    case "bash_output":
+      // A `!command` the page ran: the record carries the whole output, so it
+      // becomes one entry in the transcript rather than a stream of chunks.
+      return {
+        ...state,
+        messages: [
+          ...state.messages,
+          {
+            role: "bashExecution",
+            command: event.command,
+            output: event.output,
+            exitCode: event.exitCode ?? null,
+            cancelled: event.cancelled ?? false,
+            timestamp: Date.now(),
+          },
+        ],
+      };
+
     case "agent_settled":
       // A settled run leaves no half-streamed message behind, even when the
       // terminal `message_end` never arrived (abort mid-stream).

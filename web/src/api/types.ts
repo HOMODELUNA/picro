@@ -312,3 +312,49 @@ export type TerminalWireEvent =
   | { type: "output"; data: string; offset: number }
   | { type: "exit"; exitCode: number }
   | { type: "closed" };
+
+/** One changed file of a project's Git status. */
+export type GitFile = {
+  /** The absolute path the page asks `/api/git/diff` about. */
+  filePath: string;
+  /** `modified`, `added`, `deleted`, `renamed`, `untracked`, `conflict`. */
+  status: string;
+  indexStatus?: string;
+  worktreeStatus?: string;
+  /** The old path of a rename or copy. */
+  originalPath?: string;
+};
+
+/** `GET /api/git/status`: the project's branch and changed files. */
+export type GitStatus = {
+  isGitRepository: boolean;
+  repositoryRoot: string | null;
+  branch?: string | null;
+  files: GitFile[];
+  additions: number;
+  deletions: number;
+};
+
+/** `GET /api/git/diff`: one file's patch, when there is one to show. */
+export type GitDiff = {
+  supported: boolean;
+  status?: string;
+  patch?: string;
+};
+
+/** One worktree of the project's repository. */
+export type WorktreeInfo = {
+  path: string;
+  branch: string | null;
+  isMain: boolean;
+};
+
+/** `GET /api/worktrees`: the project's worktrees, for the sidebar. */
+export type WorktreeList = {
+  projectRoot: string | null;
+  projectKey: string | null;
+  isGit: boolean;
+  isTopLevel: boolean;
+  currentWorktreePath: string | null;
+  worktrees: WorktreeInfo[];
+};

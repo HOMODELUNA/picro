@@ -219,6 +219,21 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 每个终端使用独立的有界广播通道与独立 SSE 任务，输出不会阻塞聊天事件流；读得慢的客户端只丢自己的帧。
 - 没有任何页面订阅的终端在 `PICRO_WEB_TERMINAL_GRACE_MS`（默认 120 秒）后回收；前台仍有程序在跑的 shell 保留。服务器退出时关闭全部终端并结束其进程组，页面卸载时服务端以流断开为信号开始计时。
 
+#### Git 状态、Diff 与 Worktree（只读）
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `GET` | `/api/git/status?cwd=` | 项目所在仓库的分支、变更文件与增删行数 |
+| `GET` | `/api/git/diff?cwd=&path=` | 指定文件的补丁；没有可显示的差异时 `supported:false` |
+| `GET` | `/api/worktrees?cwd=` | 仓库的 worktree 列表；不是仓库时 `isGit:false` |
+
+- 查询由用户自己的 `git` 完成（`rev-parse`、`status --porcelain=v1 -z`、`diff`、`worktree list --porcelain`），带 `core.fsmonitor=false`、`core.quotepath=false` 与 `GIT_OPTIONAL_LOCKS=0`，单次超时 10 秒，输出上限 8 MiB；失败或超时按「没有可报告的内容」处理，不返回错误。
+- **可访问范围**与文件 API 相同：`cwd` 必须落在服务器允许的目录根内，否则返回 `403` 与 `"code":"outside_roots"`；缺少 `cwd` 返回 `400` 与 `"code":"cwd_missing"`。
+- `status` 的 `files[]` 只列项目目录下的变更：`filePath` 是绝对路径，`status` 为 `modified`、`added`、`deleted`、`renamed`、`untracked`、`conflict`，重命名与复制带 `originalPath`。`additions`/`deletions` 是项目范围内对 `HEAD` 的差异统计，未跟踪文件按行数计入 `additions`（超过 1 MiB、含 NUL 或非 UTF-8 的按 0 计）。
+- `diff` 的 `path` 同样必须在允许根内；删除的文件按旧路径比较，未跟踪文件与尚无 `HEAD` 的新文件会合成 `new file mode` 补丁，二进制或超过 1 MiB 的文件返回 `supported:false`。
+- `worktrees` 的 `isTopLevel` 表示 `cwd` 就是工作树顶层：页面只在顶层显示工作树列表，子目录不重复父目录的答案。`prunable` 或目录已不存在的 worktree 不出现在列表里，`isMain` 标出主检出。
+- 本切片**只读**：暂存、提交、切换分支、创建与删除 worktree 都不在其中。
+
 #### 项目目录与信任
 
 | 方法 | 路径 | 行为 |

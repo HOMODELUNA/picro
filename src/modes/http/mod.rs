@@ -13,6 +13,7 @@ mod capabilities;
 mod catalog;
 mod cli;
 mod files;
+mod git;
 mod models;
 mod preferences;
 mod project;
@@ -173,6 +174,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/files", get(api::read_file_root))
         .route("/api/files/{*path}", get(api::read_file))
         .route("/api/file-index", get(api::file_index))
+        .route("/api/git/status", get(git::status_route))
+        .route("/api/git/diff", get(git::diff_route))
+        .route("/api/worktrees", get(git::worktrees_route))
         .route("/api/cwd/validate", post(api::validate_cwd))
         .route(
             "/api/project-trust",
@@ -539,7 +543,7 @@ mod tests {
         let router = app(Some(web));
 
         // A path belonging to a feature this build lacks says so.
-        for path in ["/api/mcp/status", "/api/git/status"] {
+        for path in ["/api/mcp/status", "/api/plugins"] {
             let response = request(router.clone(), Method::GET, path, Some("text/html")).await;
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
             assert_eq!(

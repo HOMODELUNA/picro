@@ -143,6 +143,15 @@ function install() {
       if (url.startsWith("/api/agent/session-1")) {
         return response({ running: false, state: {} });
       }
+      if (url.startsWith("/api/git/status")) {
+        return response({ isGitRepository: false, repositoryRoot: null, files: [], additions: 0, deletions: 0 });
+      }
+      if (url.startsWith("/api/git/diff")) {
+        return response({ supported: false });
+      }
+      if (url.startsWith("/api/worktrees")) {
+        return response({ projectRoot: null, projectKey: null, isGit: false, isTopLevel: false, currentWorktreePath: null, worktrees: [] });
+      }
       return response({ error: "unexpected" }, 500);
     }),
   );

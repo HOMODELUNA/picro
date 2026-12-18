@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { ChatWindow } from "@/components/ChatWindow";
 import { FilePanel } from "@/components/FilePanel";
+import { GitPanel } from "@/components/GitPanel";
 import { RightPanel } from "@/components/RightPanel";
 import { Splitter } from "@/components/Splitter";
 import { UnknownPage, UnsupportedPage } from "@/components/UnsupportedPage";
@@ -18,6 +19,7 @@ import { useAgentSession } from "@/hooks/useAgentSession";
 import { useAppearance } from "@/hooks/useAppearance";
 import { useCapabilities } from "@/hooks/useCapabilities";
 import { useFileTree } from "@/hooks/useFileTree";
+import { useGit } from "@/hooks/useGit";
 import {
   clampRightWidth,
   clampSessionsHeight,
@@ -190,6 +192,10 @@ function Shell({
   const capabilities = useCapabilities();
   // The tree follows the folder; a build without the file explorer never mounts it.
   const files = useFileTree(project.cwd, capabilities.supports("files"));
+  // Git is read-only here: the branch, the changes, and the worktrees of the
+  // folder the page is showing, re-read when the folder changes.
+  const gitEnabled = capabilities.supports("git");
+  const git = useGit(project.cwd, gitEnabled);
   // The dragged pane sizes live in the browser, like the appearance: which pane
   // deserves the room depends on the window, not on the project.
   const layout = useLayoutSizes();
@@ -257,6 +263,7 @@ function Shell({
   const filesEnabled = capabilities.supports("files");
   const rightOpen =
     Boolean(files.preview || files.previewError || files.loadingPreview) ||
+    Boolean(gitEnabled && git.selected) ||
     (terminalOpen && terminalEnabled);
   const sessionsHeight =
     layout.sessionsHeight === null
@@ -303,6 +310,7 @@ function Shell({
           />
         ) : null}
         {filesEnabled ? <FilePanel tree={files} /> : null}
+        {gitEnabled ? <GitPanel git={git} /> : null}
       </aside>
       <div className="app">
         <ChatWindow
@@ -346,6 +354,7 @@ function Shell({
       ) : null}
       <RightPanel
         tree={files}
+        git={gitEnabled ? git : undefined}
         terminalCwd={project.cwd}
         terminalOpen={terminalOpen && terminalEnabled}
         onCloseTerminal={() => setTerminalOpen(false)}

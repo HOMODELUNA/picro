@@ -20,11 +20,14 @@ import type {
   FileContents,
   FileIndex,
   FileListing,
+  GitDiff,
+  GitStatus,
   ServerCommand,
   SessionInfo,
   TerminalSession,
   TerminalWireEvent,
   TrustStatus,
+  WorktreeList,
 } from "./types";
 
 /** A failed request, with the server's own message and optional code. */
@@ -210,6 +213,22 @@ export async function readFile(path: string, cwd: string): Promise<FileContents>
 function cwdQuery(cwd: string, extra?: string): string {
   const parts = [extra, cwd ? `cwd=${encodeURIComponent(cwd)}` : ""].filter(Boolean);
   return parts.length === 0 ? "" : `?${parts.join("&")}`;
+}
+
+/** The Git status of a project folder: branch, changes, line totals. */
+export async function readGitStatus(cwd: string): Promise<GitStatus> {
+  return request<GitStatus>(`/api/git/status?cwd=${encodeURIComponent(cwd)}`);
+}
+
+/** One file's patch; `supported: false` means there is no diff to show. */
+export async function readGitDiff(cwd: string, path: string): Promise<GitDiff> {
+  const query = new URLSearchParams({ cwd, path }).toString();
+  return request<GitDiff>(`/api/git/diff?${query}`);
+}
+
+/** The project's worktrees. */
+export async function readWorktrees(cwd: string): Promise<WorktreeList> {
+  return request<WorktreeList>(`/api/worktrees?cwd=${encodeURIComponent(cwd)}`);
 }
 
 /** The file tree of the open folder. */

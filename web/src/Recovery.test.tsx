@@ -142,6 +142,15 @@ function install() {
           state: { isStreaming: CONTROL.serverRunning, sessionId: "session-1" },
         });
       }
+      if (url.startsWith("/api/git/status")) {
+        return response({ isGitRepository: false, repositoryRoot: null, files: [], additions: 0, deletions: 0 });
+      }
+      if (url.startsWith("/api/git/diff")) {
+        return response({ supported: false });
+      }
+      if (url.startsWith("/api/worktrees")) {
+        return response({ projectRoot: null, projectKey: null, isGit: false, isTopLevel: false, currentWorktreePath: null, worktrees: [] });
+      }
       return response({ error: "unexpected" }, 500);
     }),
   );

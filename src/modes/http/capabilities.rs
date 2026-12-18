@@ -32,12 +32,6 @@ pub struct Missing {
 /// picro does not, in the order a user is likely to look for them.
 pub const MISSING: &[Missing] = &[
     Missing {
-        key: "git",
-        name: "Git integration",
-        prefixes: &["git", "worktrees"],
-        plural: false,
-    },
-    Missing {
         key: "mcp",
         name: "MCP",
         prefixes: &["mcp"],
@@ -101,6 +95,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("appearance", "Theme, font size, and chat width"),
     ("files", "Browse the project's files and preview them"),
     ("terminal", "Run a shell in the project's folder"),
+    ("git", "Read the project's Git status, diffs, and worktrees"),
 ];
 
 /// The capability a path below `/api` belongs to, when it is missing.
@@ -154,14 +149,16 @@ mod tests {
 
     #[test]
     fn a_known_missing_feature_is_named() {
-        let capability = missing_for("git/status").expect("git is missing");
-        assert_eq!(capability.key, "git");
+        let capability = missing_for("mcp/status").expect("mcp is missing");
+        assert_eq!(capability.key, "mcp");
     }
 
     #[test]
     fn a_missing_feature_matches_only_on_whole_segments() {
-        // `files` is implemented, so it is no longer gated off.
+        // `files` and `git` are implemented, so they are no longer gated off.
         assert!(missing_for("files/a/b").is_none());
+        assert!(missing_for("git/status").is_none());
+        assert!(missing_for("worktrees").is_none());
         assert!(missing_for("filesystem").is_none());
         assert!(missing_for("gitz").is_none());
         assert!(missing_for("mcp-config").is_none());
@@ -195,6 +192,9 @@ mod tests {
             "terminal",
             "terminal/0123456789abcdef0123456789abcdef",
             "terminal/0123456789abcdef0123456789abcdef/events",
+            "git/status",
+            "git/diff",
+            "worktrees",
         ] {
             assert!(missing_for(path).is_none(), "{path} was gated off");
         }

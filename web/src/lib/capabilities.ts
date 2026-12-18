@@ -33,6 +33,11 @@ export type CapabilitiesResponse = {
  * Written out rather than derived from routes, because the page has to render
  * before any request completes: an entry that appears and then disappears is
  * worse than one that arrives a moment late.
+ *
+ * `files` and `git` are deliberately absent: their panels fetch on mount, so
+ * listing them here would make a build without them send requests for a feature
+ * it does not have. The page mounts either panel only once the server has
+ * confirmed it, which the missing list below allows for an older server.
  */
 export const SUPPORTED: readonly string[] = [
   "chat",

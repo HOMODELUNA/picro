@@ -208,6 +208,48 @@ describe("the sidebar", () => {
     await waitFor(() => expect(window.location.pathname).toBe("/sessions/s1"));
   });
 
+  it("switches to another session without bouncing back to the first", async () => {
+    // The bounce: clicking s2 sets the active session, but the hook still
+    // reports s1 for a render, and adopting that stale id sent the page back to
+    // s1 — a loop of subscribe/re-read that froze the browser.
+    CATALOG.sessions = [
+      session({ id: "s1", firstMessage: "first session" }),
+      session({ id: "s2", firstMessage: "second session" }),
+    ];
+    // The page starts on one session, so switching to the other is the case
+    // where the hook still reports the first id while the switch is in flight.
+    window.history.replaceState(null, "", "/sessions/s1");
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText("second session");
+    await waitFor(() =>
+      expect(document.querySelector(".session.active")?.textContent).toContain("first session"),
+    );
+
+    const sessionReads = () =>
+      (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
+        .map((call) => String(call[0]))
+        .filter((url) => url.startsWith("/api/sessions/"));
+    const readsOfS1Before = sessionReads().filter((url) => url.includes("/api/sessions/s1")).length;
+
+    await user.click(screen.getByText("second session"));
+    await waitFor(() => expect(window.location.pathname).toBe("/sessions/s2"));
+
+    // Give the page several renders and a catalog poll: the address must stay
+    // put, and the first session must not be read again.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    });
+    expect(window.location.pathname).toBe("/sessions/s2");
+    // The sidebar marks the session the page settled on.
+    expect(document.querySelector(".session.active")?.textContent).toContain("second session");
+    expect(sessionReads().some((url) => url.includes("/api/sessions/s2"))).toBe(true);
+    expect(sessionReads().filter((url) => url.includes("/api/sessions/s1")).length).toBe(
+      readsOfS1Before,
+    );
+  });
+
   it("starts a new session from the New button", async () => {
     CATALOG.sessions = [session({ id: "s1", firstMessage: "old" })];
     // The page is opened on the existing session, so "New" is a real change.

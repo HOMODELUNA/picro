@@ -7,7 +7,7 @@
  * on the server and no re-render here when nothing changed.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { readCatalog } from "@/api/client";
 import type { BrokenSession, ProjectGroup, SessionInfo } from "@/api/types";
@@ -90,5 +90,12 @@ export function useSessionCatalog(): Catalog {
     };
   }, [load]);
 
-  return { projects, broken, error, loading, refresh: () => void load() };
+  // The identity of this object matters: it is a dependency of effects that
+  // refresh the catalog, and a fresh object every render would re-run them —
+  // and with them a fetch — on every render of the page.
+  const refresh = useCallback(() => void load(), [load]);
+  return useMemo(
+    () => ({ projects, broken, error, loading, refresh }),
+    [projects, broken, error, loading, refresh],
+  );
 }

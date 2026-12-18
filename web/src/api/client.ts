@@ -466,8 +466,8 @@ export function streamTerminal(
 
 /** The slash commands the server discovered: templates and skills. */
 export async function readCommands(sessionId: string): Promise<ServerCommand[]> {
-  // `get_commands` is an idle command; a session that is running answers with a
-  // refusal, and the menu simply has no server commands to add.
+  // Answered whether or not a turn is running: the list is a property of the
+  // session's folder and settings, not of the turn.
   const answer = await sendCommand<{ commands?: ServerCommand[] }>(sessionId, {
     type: "get_commands",
   });

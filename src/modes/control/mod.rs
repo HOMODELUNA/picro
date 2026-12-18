@@ -267,6 +267,41 @@ struct State {
     retry_cancel: Option<CancellationToken>,
     /// Set while a `bash` command runs.
     bash_cancel: Option<CancellationToken>,
+    /// The prompt templates and skills as `get_commands` reports them.
+    ///
+    /// Captured once when the session is prepared: they are a property of the
+    /// folder and settings, not of a turn, and a page asks for them while a turn
+    /// is running too (the composer's `/` menu). Without this the running turn
+    /// had only `state` to answer from and refused the request, which the
+    /// browser reports as a failed HTTP call even though the page recovered.
+    commands: Vec<Value>,
+}
+
+/// Prompt templates and skills of one prepared session, in pi's `get_commands`
+/// shape.
+///
+/// A free function so the list can be captured when the session is prepared: it
+/// does not change during a turn, and a running session answers `get_commands`
+/// from that capture (see [`State::commands`]).
+fn commands_of(base: &PreparedBase) -> Vec<Value> {
+    let mut commands = Vec::new();
+    for template in &base.prompt_templates {
+        commands.push(json!({
+            "name": template.name,
+            "description": template.description,
+            "source": "prompt",
+            "path": template.path.display().to_string(),
+        }));
+    }
+    for skill in &base.skills {
+        commands.push(json!({
+            "name": format!("skill:{}", skill.name),
+            "description": skill.description,
+            "source": "skill",
+            "path": skill.location.display().to_string(),
+        }));
+    }
+    commands
 }
 
 /// The transport-neutral command loop.
@@ -286,6 +321,7 @@ impl<'a> Control<'a> {
         interrupts: Option<&'a dyn Interrupts>,
     ) -> Self {
         let auto_compaction = base.settings.compaction.enabled;
+        let commands = commands_of(&base);
         Self {
             base,
             provider,
@@ -300,6 +336,7 @@ impl<'a> Control<'a> {
                 snapshot: None,
                 retry_cancel: None,
                 bash_cancel: None,
+                commands,
             },
         }
     }
@@ -605,7 +642,7 @@ impl<'a> Control<'a> {
                 item = input.next(), if !closed => {
                     match item {
                         Input::Command(command) => {
-                            if handle_during_bash(command, self.out)? {
+                            if handle_during_bash(command, &self.state, self.out)? {
                                 cancel.cancel();
                             }
                         }
@@ -695,7 +732,7 @@ impl<'a> Control<'a> {
                 self.out,
                 command.id(),
                 "get_commands",
-                json!({ "commands": self.commands() }),
+                json!({ "commands": self.state.commands }),
             ),
             "set_session_name" => match command.string("name") {
                 Ok(name) => self.set_session_name(name, command.id()),
@@ -1200,28 +1237,6 @@ impl<'a> Control<'a> {
             })
     }
 
-    /// Prompt templates and skills, in pi's `get_commands` shape.
-    fn commands(&self) -> Vec<Value> {
-        let mut commands = Vec::new();
-        for template in &self.base.prompt_templates {
-            commands.push(json!({
-                "name": template.name,
-                "description": template.description,
-                "source": "prompt",
-                "path": template.path.display().to_string(),
-            }));
-        }
-        for skill in &self.base.skills {
-            commands.push(json!({
-                "name": format!("skill:{}", skill.name),
-                "description": skill.description,
-                "source": "skill",
-                "path": skill.location.display().to_string(),
-            }));
-        }
-        commands
-    }
-
     fn set_session_name(&mut self, name: &str, id: Option<&Value>) -> Result<(), AppError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -1245,13 +1260,23 @@ impl<'a> Control<'a> {
 
 /// Answer a command that arrives while `bash` runs.
 ///
-/// Only `abort_bash` does anything; the token it carries stops the process
-/// group. Every other command is refused so the client knows the layer is busy.
-fn handle_during_bash(command: Command, out: &dyn Output) -> Result<bool, AppError> {
+/// `abort_bash` stops the process group, and `get_commands` is answered because
+/// the list does not depend on the shell at all. Every other command is refused
+/// so the client knows the layer is busy.
+fn handle_during_bash(command: Command, state: &State, out: &dyn Output) -> Result<bool, AppError> {
     match command.name() {
         "abort_bash" => {
             success(out, command.id(), "abort_bash", Value::Null)?;
             Ok(true)
+        }
+        "get_commands" => {
+            success(
+                out,
+                command.id(),
+                "get_commands",
+                json!({ "commands": state.commands }),
+            )?;
+            Ok(false)
         }
         other if UNSUPPORTED.iter().any(|(name, _)| *name == other) => {
             let (_, reason) = UNSUPPORTED
@@ -1339,6 +1364,17 @@ fn streaming_command(
                 "the agent is running; retry get_state after agent_settled",
             ),
         },
+        // The composer's `/` menu asks for these on mount and whenever the shape
+        // of the page changes, including while a turn runs. Refusing the request
+        // made the browser log a failed HTTP call for an answer the page already
+        // knew how to live without; the list is static for the session, so it is
+        // answered from the capture instead.
+        "get_commands" => success(
+            out,
+            command.id(),
+            "get_commands",
+            json!({ "commands": state.commands }),
+        ),
         "abort_bash" => match &state.bash_cancel {
             Some(token) => {
                 token.cancel();

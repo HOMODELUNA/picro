@@ -314,6 +314,28 @@ describe("the chat page", () => {
     expect(SERVER.calls.some((call) => call.url === "/api/agent/new")).toBe(false);
   });
 
+  it("asks for the server's commands once, not again when a turn starts", async () => {
+    // The `/` menu's list is a property of the session, and the server answers
+    // it mid-turn too. Re-asking when a turn starts was a request whose refusal
+    // the browser logged as a failed HTTP call.
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await waitFor(() =>
+      expect(sentCommands().some((body) => body.type === "get_commands")).toBe(true),
+    );
+    const before = sentCommands().filter((body) => body.type === "get_commands").length;
+
+    await user.type(composer, "hello{Enter}");
+    SERVER.emit({ type: "agent_start" });
+    await waitFor(() => expect(sentCommands().some((body) => body.type === "prompt")).toBe(true));
+
+    // Still one request: a running turn does not re-ask for the same list.
+    expect(sentCommands().filter((body) => body.type === "get_commands").length).toBe(before);
+  });
+
   it("sends /compact as a compact command, not as a message to the model", async () => {
     const user = userEvent.setup();
     // A session already exists, so the command has something to compact.

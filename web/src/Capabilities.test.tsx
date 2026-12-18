@@ -48,7 +48,7 @@ function install() {
       const url = String(input);
       CONTROL.calls.push(url);
       if (url === "/healthz") {
-        return response({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
+        return response({ status: "ok", version: "0.2.0", webui: true, cwd: "/work" });
       }
       if (url === "/api/capabilities") {
         if (CONTROL.capabilities === null) {

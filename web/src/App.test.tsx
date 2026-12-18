@@ -229,6 +229,23 @@ describe("the chat page", () => {
     expect(screen.getByText("idle")).toBeTruthy();
   });
 
+  it("shows the user's own message once, even after the server echoes it", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "only once{Enter}");
+
+    // The page appends the message as it is sent, so the composer responds at
+    // once; the server then announces the same message on the stream.
+    expect(screen.getAllByText("only once").length).toBe(1);
+    SERVER.emit({ type: "message_start", message: { role: "user", content: "only once" } });
+    SERVER.emit({ type: "message_end", message: { role: "user", content: "only once" } });
+
+    await waitFor(() => expect(screen.getAllByText("only once").length).toBe(1));
+    expect(document.querySelectorAll(".message-user").length).toBe(1);
+  });
+
   it("puts the session id in the URL so a refresh reopens it", async () => {
     const user = userEvent.setup();
     render(<App />);

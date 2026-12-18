@@ -201,7 +201,7 @@ describe("path helpers", () => {
 describe("the file panel", () => {
   it("lists the open folder, directories first", async () => {
     render(<App />);
-    expect(await screen.findByRole("complementary", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("region", { name: "Files" })).toBeTruthy();
 
     const dir = await screen.findByRole("button", { name: /src/ });
     expect(dir.className).toContain("file-dir");
@@ -291,6 +291,30 @@ describe("the file panel", () => {
 
     await user.click(screen.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Hello" })).toBeNull());
+    // The right panel goes with its last tab: an empty pane is not a pane.
+    expect(screen.queryByRole("complementary", { name: "Panel" })).toBeNull();
+  });
+
+  it("opens the preview in the right panel, not under the tree", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await screen.findByRole("heading", { name: "Hello" });
+
+    // The preview is a pane of the right-hand panel, and the tree is not its
+    // container: a sidebar has no room for a source file.
+    const panel = screen.getByRole("complementary", { name: "Panel" });
+    expect(panel.textContent).toContain("README.md");
+    expect(panel.querySelector(".file-preview")).toBeTruthy();
+    const tree = screen.getByRole("region", { name: "Files" });
+    expect(tree.querySelector(".file-preview")).toBeNull();
+
+    // The sessions and the files share the left column, sessions above.
+    const column = screen.getByRole("complementary", { name: "Sessions and files" });
+    expect(column.contains(tree)).toBe(true);
+    expect(column.contains(screen.getByRole("region", { name: "Sessions" }))).toBe(true);
+    expect(column.contains(panel)).toBe(false);
   });
 
   it("does not exist when the build lacks the file explorer", async () => {
@@ -300,7 +324,7 @@ describe("the file panel", () => {
     // The chat is there, the panel is not, and no file request was made.
     expect(await screen.findByLabelText("Message")).toBeTruthy();
     await waitFor(() =>
-      expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull(),
+      expect(screen.queryByRole("region", { name: "Files" })).toBeNull(),
     );
     expect(CONTROL.requests.some((url) => url.startsWith("/api/files"))).toBe(false);
   });

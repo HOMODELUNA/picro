@@ -1,10 +1,13 @@
 /**
- * The session sidebar.
+ * The sessions half of the left column.
  *
  * Sessions are grouped by project because that is how a user thinks about them:
  * "the work I did in this repo", not "the files in a directory". A running
  * session is marked, since a session can be streaming while the page shows a
  * different one.
+ *
+ * The column holds two halves — sessions above, the project's files below — so
+ * this is a section rather than an `<aside>` of its own: the aside is the column.
  */
 
 import type { BrokenSession, ProjectGroup, SessionInfo } from "@/api/types";
@@ -73,7 +76,7 @@ export function SessionSidebar({
   const empty = projects.length === 0;
 
   return (
-    <aside className="sidebar">
+    <section className="sidebar-sessions" aria-label="Sessions">
       <div className="sidebar-head">
         <h2>Sessions</h2>
         <button type="button" className="new-session" onClick={onNew}>
@@ -139,6 +142,6 @@ export function SessionSidebar({
           </ul>
         </details>
       ) : null}
-    </aside>
+    </section>
   );
 }

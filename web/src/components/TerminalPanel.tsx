@@ -1,10 +1,13 @@
 /**
- * The terminal dock: a real shell in the open project, drawn by xterm.js.
+ * A real shell in the open project, drawn by xterm.js, as a tab of the right
+ * panel.
  *
  * The panel owns one shell from mount to unmount. Mounting creates it in the
  * project's folder, unmounting closes it, and changing the project replaces it:
  * that is what keeps a shell from outliving the pane that asked for it and from
- * pointing at the previous project after a switch.
+ * pointing at the previous project after a switch. The right panel hides this
+ * pane instead of unmounting it when another tab is in front, so looking at a
+ * file does not kill the shell.
  *
  * Output arrives on the terminal's own SSE stream, separate from the chat's, so
  * a script printing megabytes cannot stall a reply.

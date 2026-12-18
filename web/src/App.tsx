@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { ChatWindow } from "@/components/ChatWindow";
+import { ContextGauge } from "@/components/ContextGauge";
 import { FilePanel } from "@/components/FilePanel";
 import { GitPanel } from "@/components/GitPanel";
 import { RightPanel } from "@/components/RightPanel";
@@ -343,6 +344,9 @@ function Shell({
             {version ? `picro ${version}` : "picro"}
             {cwd ? ` · ${cwd}` : ""}
           </span>
+          {/* The context gauge sits beside the working path: both answer "where
+              am I and how much room is left". */}
+          <ContextGauge usage={session.state?.contextUsage} />
           {terminalEnabled ? (
             <button
               type="button"

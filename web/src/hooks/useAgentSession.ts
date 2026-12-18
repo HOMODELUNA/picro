@@ -220,6 +220,21 @@ export function useAgentSession(options: SessionOptions): SessionController {
         if (event.type === "agent_settled") {
           setRunning(false);
           setWaiting(false);
+          // The state carries the context gauge, which the turn has just
+          // changed; without a fresh read the footer would show the number from
+          // before the reply.
+          const id = sessionIdRef.current;
+          if (id) {
+            readState(id)
+              .then((answer) => {
+                if (sessionIdRef.current === id && answer.state) {
+                  setState(answer.state);
+                }
+              })
+              .catch(() => {
+                // The next turn refreshes it; a stale gauge is not an error.
+              });
+          }
         }
         if (event.type === "compaction_start") {
           // A compaction is a request to the provider too: the page says it is
@@ -237,6 +252,17 @@ export function useAgentSession(options: SessionOptions): SessionController {
             const id = sessionIdRef.current;
             if (id) {
               void reloadTranscript(id);
+              // Compaction is what the gauge is for: after it the context is
+              // much smaller, and the footer has to say so.
+              readState(id)
+                .then((answer) => {
+                  if (sessionIdRef.current === id && answer.state) {
+                    setState(answer.state);
+                  }
+                })
+                .catch(() => {
+                  // The next settle refreshes it.
+                });
             }
           }
         }

@@ -41,6 +41,7 @@ ticket's verification: no Node built-in, no `next/`, no pi SDK.
 | `src/components/RightPanel.tsx` | `right-panel-container` plus pi-web's file panel | New: the right half of the layout, a tab strip over the file preview and the terminal |
 | `src/components/Splitter.tsx`, `src/hooks/useLayout.ts` | `right-panel-resize-handle`, `panel-resize-handle` | New: draggable dividers with keyboard access; sizes kept in `localStorage` |
 | `src/components/GitPanel.tsx`, `src/hooks/useGit.ts` | Git panel and worktree list | Rewritten as read-only views over picro's `git`, `git/diff`, and `worktrees` routes; the diff opens as a right-panel tab instead of an inline viewer |
+| `src/components/ContextGauge.tsx` | session-stats button in `components/AppShell.tsx` | New: a footer bar plus `% / window` label fed by the server's `contextUsage`; the thresholds (70% / 90%) and the compact count formatting follow pi-web |
 | `src/lib/mention.ts`, `src/hooks/useDraft.ts` | `lib/file-fuzzy.ts` (`buildAtMentionText`), composer state in `ChatWindow.tsx` | New: the `@mention` text shape and the draft shared by the composer and the file panel, so a hover action can insert a path |
 | `src/lib/composer.ts` | slash-command menu and `!` handling in `ChatInput.tsx` | New: the composer's input classification (`/command`, `/skill:`, `!command`) and the command menu's candidates |
 | `src/components/TerminalPanel.tsx` | `components/TerminalPanel.tsx` | Rewritten against picro's terminal API with `@xterm/xterm` and `@xterm/addon-fit`; no pi SDK or Node built-ins |

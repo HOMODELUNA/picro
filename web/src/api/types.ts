@@ -164,6 +164,15 @@ export type AgentState = {
   pendingMessageCount?: number;
   autoCompactionEnabled?: boolean;
   followUpMode?: string;
+  /**
+   * How full the model's context window is, estimated the way the server's
+   * compaction threshold is. Absent when the model has no window to fill.
+   */
+  contextUsage?: {
+    tokens: number | null;
+    contextWindow: number;
+    percent: number | null;
+  } | null;
 };
 
 /** One command the server discovered: a prompt template or a skill. */

@@ -29,6 +29,14 @@ type FakeServer = {
   closedStreams: number;
   /** Messages a stored session answers with, which is what a reload renders. */
   sessionMessages: unknown[];
+  /** What `GET /api/agent/:id` answers with as the state. */
+  state: Record<string, unknown>;
+};
+
+const DEFAULT_STATE: Record<string, unknown> = {
+  model: { provider: "faux", id: "faux-1" },
+  thinkingLevel: "off",
+  sessionId: "session-1",
 };
 
 const SERVER: FakeServer = {
@@ -39,6 +47,7 @@ const SERVER: FakeServer = {
   streams: 0,
   closedStreams: 0,
   sessionMessages: [],
+  state: DEFAULT_STATE,
 };
 
 function installServer() {
@@ -46,6 +55,7 @@ function installServer() {
   SERVER.streams = 0;
   SERVER.closedStreams = 0;
   SERVER.sessionMessages = [];
+  SERVER.state = DEFAULT_STATE;
 
   let listener: ((event: MessageEvent<string>) => void) | null = null;
   let reportError: ((event: Event) => void) | null = null;
@@ -122,10 +132,7 @@ function installServer() {
         return json({ success: true, sessionId: "session-1", model: { provider: "faux", id: "faux-1" }, thinkingLevel: "off", data: null });
       }
       if (url === "/api/agent/session-1" && !init?.method) {
-        return json({
-          running: true,
-          state: { model: { provider: "faux", id: "faux-1" }, thinkingLevel: "off", sessionId: "session-1" },
-        });
+        return json({ running: true, state: SERVER.state });
       }
       if (url === "/api/agent/session-1" && init?.method === "POST") {
         if (failure) {
@@ -411,6 +418,22 @@ describe("the chat page", () => {
       expect(sentCommands().some((body) => body.type === "set_session_name")).toBe(true),
     );
     expect(sentCommands().find((body) => body.type === "set_session_name")?.name).toBe("Docs pass");
+  });
+
+  it("shows the context gauge beside the working path", async () => {
+    // The session's usage is the server's answer to `get_state`.
+    window.history.replaceState(null, "", "/sessions/session-1");
+    SERVER.state = {
+      model: { provider: "faux", id: "faux-1", contextWindow: 128000 },
+      thinkingLevel: "off",
+      sessionId: "session-1",
+      contextUsage: { tokens: 32000, contextWindow: 128000, percent: 25 },
+    };
+    render(<App />);
+
+    const gauge = await screen.findByLabelText("Context usage");
+    expect(gauge.textContent).toContain("25% / 128k");
+    expect(gauge.getAttribute("title")).toBe("32k / 128k tokens (25.0%)");
   });
 
   it("shows the reason a rejected prompt was refused", async () => {

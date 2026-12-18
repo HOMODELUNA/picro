@@ -384,6 +384,24 @@ describe("the file panel", () => {
     expect(await screen.findByRole("heading", { name: "Hello" })).toBeTruthy();
   });
 
+  it("reuses a document's tab when a link points at it again", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("link", { name: "the guide" }));
+    await screen.findByRole("heading", { name: "The guide" });
+
+    // Back to the readme, and through the link again: one tab for the guide,
+    // not a second copy of the same document.
+    await user.click(screen.getByRole("tab", { name: "README.md" }));
+    await user.click(await screen.findByRole("link", { name: "the guide" }));
+    await screen.findByRole("heading", { name: "The guide" });
+
+    const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
+    expect(tabs.filter((label) => label === "docs/guide.md").length).toBe(1);
+  });
+
   it("does not exist when the build lacks the file explorer", async () => {
     CONTROL.supportsFiles = false;
     render(<App />);

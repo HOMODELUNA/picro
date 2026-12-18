@@ -1,7 +1,8 @@
 import { fileURLToPath, URL } from "node:url";
 
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+// `vitest/config` re-exports Vite's `defineConfig` with the `test` section typed.
+import { defineConfig } from "vitest/config";
 
 import pkg from "./package.json";
 
@@ -25,5 +26,12 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
+  },
+  test: {
+    // The component tests drive the real page through React Testing Library, so
+    // they need a DOM; the reducer tests do not care either way.
+    environment: "jsdom",
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
+    setupFiles: ["src/test-setup.ts"],
   },
 });

@@ -221,8 +221,23 @@ function Shell({
 
   // A session created by the first prompt also becomes the active one, and the
   // sidebar has to show it without waiting for its next poll.
+  //
+  // Only a session the hook opened *itself* is adopted here. While a switch to
+  // another session is in flight, `active` already names the session the user
+  // chose and `session.sessionId` still names the previous one; adopting that
+  // stale id would send `active` back where it came from, which is what made a
+  // click on one session bounce between two of them forever — re-subscribing to
+  // the event stream and re-reading history on every bounce.
   useEffect(() => {
     if (!session.sessionId || session.sessionId === active) {
+      return;
+    }
+    // A concrete id in `active` is the session the user chose, and a differing
+    // `session.sessionId` only means the hook is still switching to it: there is
+    // nothing to adopt. `undefined` ("follow the hook") and `null` (a new
+    // session that has just been created) are the cases where the hook's own id
+    // is the answer.
+    if (typeof active === "string") {
       return;
     }
     // A session the first prompt created becomes the open one, unless the user

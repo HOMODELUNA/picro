@@ -9,6 +9,10 @@
 
 ### Added
 
+- 会话列表的行在悬浮（或键盘聚焦）时出现删除按钮 `×`：点击后该行就地变成确认（“Delete this session?”，Cancel 自动获焦，Enter 取消而非删除），确认后才请求服务器。正在运行的会话不提供删除按钮；删除当前打开的会话会切到一个新会话，不把已删除的 id 留在 URL 里；服务器拒绝时显示它给出的原因（`session_running` / `session_busy`）。
+- `DELETE /api/sessions/:id`：删除会话文件。服务器持有的会话先关闭 actor 并等其释放文件锁再删除；跑着 turn 的会话返回 `409 session_running`；被其他进程持锁返回 `409 session_busy`。
+- `sessionListVersion` 改为包含会话数与 id 摘要：删除非最新的会话也会让它变化，轮询的页面能立即刷新。
+
 - Web UI 底部（显示工作路径的那一行）新增上下文仪表：进度条 + `百分比 / 窗口` 文本（如 `25% / 128k`），悬停提示给出精确的 `tokens / contextWindow tokens (x.x%)`；超过 70% 变琥珀色、超过 90% 变红色，与 pi-web 的阈值一致；模型没有上下文窗口时不渲染，压缩后尚未有新的用量时显示 `? / 窗口`。
 - `get_state` 返回 `contextUsage: {tokens, contextWindow, percent}`：`tokens` 与 TUI 状态行、自动压缩阈值共用 `estimate_context_tokens`，页面在 `agent_settled` 与 `compaction_end` 后重新读取状态刷新仪表。
 

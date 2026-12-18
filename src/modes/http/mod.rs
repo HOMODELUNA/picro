@@ -189,7 +189,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/models/enabled", get(api::enabled_models))
         .route("/api/tools/settings", get(api::tool_settings))
         .route("/api/sessions", get(api::sessions))
-        .route("/api/sessions/{id}", get(api::session_detail))
+        .route(
+            "/api/sessions/{id}",
+            get(api::session_detail).delete(api::delete_session),
+        )
         .route("/api/sessions/{id}/context", get(api::session_context))
         .route("/api/terminal", post(terminal_api::create))
         .route(

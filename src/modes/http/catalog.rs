@@ -77,12 +77,25 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The most recent modification across every session, for change polling.
+    /// A value that changes whenever the list does, for change polling.
+    ///
+    /// The newest timestamp alone is not enough: deleting a session that is not
+    /// the newest would leave the version untouched and the page would keep
+    /// showing the row the user just removed. The count and the ids are part of
+    /// it for that reason — a session removed anywhere in the list changes it.
     pub fn version(&self) -> String {
-        self.sessions
+        let newest = self
+            .sessions
             .first()
-            .map(|session| session.modified.clone())
-            .unwrap_or_default()
+            .map(|session| session.modified.as_str())
+            .unwrap_or_default();
+        let ids = self
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{newest}:{}:{ids}", self.sessions.len())
     }
 }
 
@@ -396,5 +409,28 @@ mod tests {
         let after = scan(store.path(), None).version();
 
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn the_version_changes_when_a_session_is_deleted() {
+        let store = agent();
+        let cwd = tempfile::tempdir().unwrap();
+        write_session(store.path(), cwd.path(), "one");
+        write_session(store.path(), cwd.path(), "two");
+        let catalog = scan(store.path(), None);
+        let before = catalog.version();
+
+        // An older session: its timestamp is not the newest one, so only the
+        // count and the ids can tell the page that the list moved.
+        let oldest = catalog
+            .sessions
+            .last()
+            .expect("the older session")
+            .path
+            .clone();
+        std::fs::remove_file(&oldest).unwrap();
+        let after = scan(store.path(), None);
+        assert_eq!(after.sessions.len(), 1);
+        assert_ne!(before, after.version());
     }
 }

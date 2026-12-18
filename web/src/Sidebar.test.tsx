@@ -72,20 +72,38 @@ type Stub = {
   broken: Array<{ path: string; error: string }>;
   fail?: string;
   calls: number;
+  /** Ids the delete route removed, in order. */
+  deleted: string[];
+  /** Refuse the next delete with this message and status. */
+  failDelete?: { message: string; status: number; code?: string };
 };
 
-const CATALOG: Stub = { sessions: [], broken: [], calls: 0 };
+const CATALOG: Stub = { sessions: [], broken: [], calls: 0, deleted: [] };
 
 function installCatalog() {
   CATALOG.sessions = [];
   CATALOG.broken = [];
   CATALOG.fail = undefined;
   CATALOG.calls = 0;
+  CATALOG.deleted = [];
+  CATALOG.failDelete = undefined;
 
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.startsWith("/api/sessions/") && init?.method === "DELETE") {
+        const id = decodeURIComponent(url.slice("/api/sessions/".length));
+        if (CATALOG.failDelete) {
+          const { message, status, code } = CATALOG.failDelete;
+          CATALOG.failDelete = undefined;
+          return response({ error: message, code }, status);
+        }
+        CATALOG.deleted.push(id);
+        // The server removes the file, so the next catalog read no longer lists it.
+        CATALOG.sessions = CATALOG.sessions.filter((item) => item.id !== id);
+        return response({ ok: true });
+      }
       if (url === "/healthz") {
         return response({ status: "ok", version: "0.1.1", webui: true, cwd: "/work" });
       }
@@ -257,6 +275,87 @@ describe("the sidebar", () => {
     expect(sessionReads().filter((url) => url.includes("/api/sessions/s1")).length).toBe(
       readsOfS1Before,
     );
+  });
+
+  it("asks before deleting a session, and cancels on request", async () => {
+    CATALOG.sessions = [session({ id: "s1", firstMessage: "keep me" })];
+    const user = userEvent.setup();
+    render(<App />);
+
+    const row = await screen.findByText("keep me");
+    await user.click(screen.getByRole("button", { name: "Delete keep me" }));
+
+    // The question replaces the button and nothing has been deleted yet.
+    expect(screen.getByRole("group", { name: "Delete keep me?" })).toBeTruthy();
+    expect(CATALOG.deleted).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group", { name: "Delete keep me?" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Delete keep me" })).toBeTruthy();
+    expect(CATALOG.deleted).toEqual([]);
+    expect(row).toBeTruthy();
+  });
+
+  it("deletes a session once the confirmation is accepted", async () => {
+    CATALOG.sessions = [
+      session({ id: "s1", firstMessage: "first session" }),
+      session({ id: "s2", firstMessage: "drop me" }),
+    ];
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText("drop me");
+    await user.click(screen.getByRole("button", { name: "Delete drop me" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+
+    await waitFor(() => expect(CATALOG.deleted).toEqual(["s2"]));
+    // The row goes without waiting for the next poll, and the other stays.
+    await waitFor(() => expect(screen.queryByText("drop me")).toBeNull());
+    expect(screen.getByText("first session")).toBeTruthy();
+  });
+
+  it("deleting the open session starts a new one instead of leaving a dead id", async () => {
+    CATALOG.sessions = [session({ id: "s1", firstMessage: "open and delete" })];
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByText("open and delete"));
+    await waitFor(() => expect(window.location.pathname).toBe("/sessions/s1"));
+
+    await user.click(screen.getByRole("button", { name: "Delete open and delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+
+    await waitFor(() => expect(CATALOG.deleted).toEqual(["s1"]));
+    // A new session is the honest next view: the deleted id must not stay.
+    await waitFor(() => expect(window.location.pathname).not.toBe("/sessions/s1"));
+  });
+
+  it("does not offer a delete button for a running session", async () => {
+    CATALOG.sessions = [session({ id: "s1", firstMessage: "busy", running: true })];
+    render(<App />);
+
+    await screen.findByText("busy");
+    expect(screen.queryByRole("button", { name: "Delete busy" })).toBeNull();
+  });
+
+  it("repeats the server's reason when a delete is refused", async () => {
+    CATALOG.sessions = [session({ id: "s1", firstMessage: "held elsewhere" })];
+    CATALOG.failDelete = {
+      message: "session file is in use by another process",
+      status: 409,
+      code: "session_busy",
+    };
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText("held elsewhere");
+    await user.click(screen.getByRole("button", { name: "Delete held elsewhere" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+
+    // The row stays and the reason is shown, rather than the row vanishing.
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("in use by another process");
+    expect(screen.getByText("held elsewhere")).toBeTruthy();
   });
 
   it("starts a new session from the New button", async () => {

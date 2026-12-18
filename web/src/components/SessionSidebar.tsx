@@ -8,7 +8,15 @@
  *
  * The column holds two halves — sessions above, the project's files below — so
  * this is a section rather than an `<aside>` of its own: the aside is the column.
+ *
+ * Hovering a row offers a delete button. Deleting is deliberate: the button
+ * turns the row into a confirmation — the question and two buttons, with Cancel
+ * focused so a stray Enter cancels rather than deletes — and only the confirm
+ * asks the server. A session running a turn is not offered the button at all,
+ * because the server would refuse it and the row would look broken.
  */
+
+import { useEffect, useRef, useState } from "react";
 
 import type { BrokenSession, ProjectGroup, SessionInfo } from "@/api/types";
 
@@ -56,6 +64,78 @@ export function relativeTime(modified: string, now = Date.now()): string {
   return new Date(at).toLocaleDateString();
 }
 
+/** The row's own delete button, or the question it turns into. */
+function DeleteControl({
+  session,
+  confirming,
+  deleting,
+  onAsk,
+  onConfirm,
+  onCancel,
+}: {
+  session: SessionInfo;
+  confirming: boolean;
+  /** This row's delete request is in flight. */
+  deleting: boolean;
+  onAsk: () => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const cancel = useRef<HTMLButtonElement | null>(null);
+
+  // Cancel takes the keyboard when the question appears, so Enter cancels
+  // instead of deleting: a confirmation that defaults to "yes" is not one.
+  useEffect(() => {
+    if (confirming) {
+      cancel.current?.focus();
+    }
+  }, [confirming]);
+
+  if (!confirming) {
+    return (
+      <button
+        type="button"
+        className="session-delete"
+        aria-label={`Delete ${sessionLabel(session)}`}
+        title="Delete this session"
+        onClick={(event) => {
+          event.stopPropagation();
+          onAsk();
+        }}
+      >
+        ×
+      </button>
+    );
+  }
+
+  return (
+    <div
+      className="session-confirm"
+      role="group"
+      aria-label={`Delete ${sessionLabel(session)}?`}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <span className="session-confirm-text">Delete this session?</span>
+      <button
+        type="button"
+        className="session-confirm-cancel"
+        ref={cancel}
+        onClick={onCancel}
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
+        className="session-confirm-delete"
+        disabled={deleting}
+        onClick={onConfirm}
+      >
+        {deleting ? "Deleting…" : "Delete"}
+      </button>
+    </div>
+  );
+}
+
 export function SessionSidebar({
   projects,
   broken,
@@ -64,6 +144,10 @@ export function SessionSidebar({
   activeId,
   onNew,
   onOpen,
+  onDelete,
+  deleting = null,
+  deleteError = null,
+  onDismissDeleteError,
   height,
 }: {
   projects: ProjectGroup[];
@@ -73,10 +157,19 @@ export function SessionSidebar({
   activeId: string | null;
   onNew: () => void;
   onOpen: (id: string) => void;
+  onDelete?: (id: string) => Promise<boolean> | void;
+  /** The session whose delete request is in flight. */
+  deleting?: string | null;
+  /** The server refused a delete; the reason is shown, not invented. */
+  deleteError?: string | null;
+  onDismissDeleteError?: () => void;
   /** The height the user dragged this half to, or `null` for the CSS default. */
   height?: number | null;
 }) {
   const empty = projects.length === 0;
+  // The session whose confirmation is open. One at a time: two questions on
+  // screen would make Enter's meaning depend on which row was clicked last.
+  const [confirming, setConfirming] = useState<string | null>(null);
 
   return (
     <section
@@ -97,6 +190,17 @@ export function SessionSidebar({
         </p>
       ) : null}
 
+      {deleteError ? (
+        <div className="banner banner-error" role="alert">
+          <span>{deleteError}</span>
+          {onDismissDeleteError ? (
+            <button type="button" onClick={onDismissDeleteError}>
+              Dismiss
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {loading && empty ? <p className="sidebar-note">Loading sessions…</p> : null}
       {!loading && empty && !error ? (
         <p className="sidebar-note">
@@ -112,24 +216,45 @@ export function SessionSidebar({
               {projectLabel(project.cwd)}
             </h3>
             <ul>
-              {project.sessions.map((session) => (
-                <li key={session.id}>
-                  <button
-                    type="button"
-                    className={session.id === activeId ? "session active" : "session"}
-                    onClick={() => onOpen(session.id)}
-                    title={sessionLabel(session)}
+              {project.sessions.map((session) => {
+                const asking = confirming === session.id;
+                return (
+                  <li
+                    key={session.id}
+                    className={asking ? "session-row confirming" : "session-row"}
                   >
-                    <span className="session-label">{sessionLabel(session)}</span>
-                    <span className="session-meta">
-                      {session.running ? (
-                        <span className="session-running" aria-label="running" />
-                      ) : null}
-                      {relativeTime(session.modified)}
-                    </span>
-                  </button>
-                </li>
-              ))}
+                    <button
+                      type="button"
+                      className={session.id === activeId ? "session active" : "session"}
+                      onClick={() => onOpen(session.id)}
+                      title={sessionLabel(session)}
+                    >
+                      <span className="session-label">{sessionLabel(session)}</span>
+                      <span className="session-meta">
+                        {session.running ? (
+                          <span className="session-running" aria-label="running" />
+                        ) : null}
+                        {relativeTime(session.modified)}
+                      </span>
+                    </button>
+                    {/* A running session cannot be deleted (the server would
+                        refuse it), so the button is not offered at all. */}
+                    {onDelete && !session.running ? (
+                      <DeleteControl
+                        session={session}
+                        confirming={asking}
+                        deleting={deleting === session.id}
+                        onAsk={() => setConfirming(session.id)}
+                        onCancel={() => setConfirming(null)}
+                        onConfirm={() => {
+                          setConfirming(null);
+                          void onDelete(session.id);
+                        }}
+                      />
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         ))}

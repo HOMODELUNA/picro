@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::cli::Cli;
 use crate::config::Diagnostics;
@@ -106,11 +107,18 @@ struct Requests {
     rx: mpsc::UnboundedReceiver<Request>,
     pending: Pending,
     last_used: Arc<Mutex<std::time::Instant>>,
+    /// Cancelled when the server closes the session, so a parked loop ends at
+    /// once instead of waiting for the next idle tick to notice the flag.
+    cancel: CancellationToken,
 }
 
 impl CommandSource for Requests {
     async fn next(&mut self) -> Input {
-        match self.rx.recv().await {
+        let received = tokio::select! {
+            request = self.rx.recv() => Some(request),
+            () = self.cancel.cancelled() => None,
+        };
+        match received.flatten() {
             Some(request) => {
                 // Serving anything is activity, so an actor a page is driving
                 // never counts as idle.
@@ -147,6 +155,8 @@ pub struct SessionHandle {
     evicted: Arc<AtomicBool>,
     /// The replay state a reconnecting stream starts from.
     replay: Arc<Mutex<Replay>>,
+    /// Cancelled by [`SessionHandle::close`], which ends the actor's loop.
+    cancel: CancellationToken,
 }
 
 impl SessionHandle {
@@ -193,9 +203,15 @@ impl SessionHandle {
         self.closed.load(Ordering::Relaxed)
     }
 
-    /// Ask the actor to stop.
+    /// Ask the actor to stop, and end its loop.
+    ///
+    /// Cancelling the token is what wakes a loop parked on the next request:
+    /// setting the flag alone leaves the actor holding the session file's lock
+    /// until the idle watchdog's next tick, which for the default ten-minute
+    /// timeout is a long time to hold a file the server was asked to delete.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 
     /// Whether a watchdog stopped this actor for sitting idle.
@@ -326,6 +342,19 @@ impl Registry {
         ids
     }
 
+    /// Drop a session from the registry.
+    ///
+    /// Used after closing an actor whose file is being deleted: the handle's id
+    /// would otherwise still be listed by [`Self::ids`] until the actor's thread
+    /// notices the close, and a file request in that window would read the file
+    /// that is being removed.
+    pub fn forget(&self, id: &str) {
+        self.sessions
+            .lock()
+            .expect("registry is not poisoned")
+            .remove(id);
+    }
+
     /// The server's model and tool resolution, built on first use.
     ///
     /// The first caller pays for reading the configuration; every later settings
@@ -392,6 +421,8 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
     let running = Arc::new(AtomicBool::new(false));
     let closed = Arc::new(AtomicBool::new(false));
     let evicted = Arc::new(AtomicBool::new(false));
+    let cancel = CancellationToken::new();
+    let actor_cancel = cancel.clone();
     let last_used = Arc::new(Mutex::new(std::time::Instant::now()));
     let replay: Arc<Mutex<Replay>> = Arc::new(Mutex::new(Replay::default()));
 
@@ -447,6 +478,7 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
                     rx,
                     pending: actor_pending,
                     last_used: actor_last_used.clone(),
+                    cancel: actor_cancel,
                 };
                 let mut control = Control::new(base, &*provider, &out, None);
 
@@ -498,6 +530,7 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
         last_used,
         evicted,
         replay,
+        cancel,
     };
     registry.insert(handle.clone());
     Ok(handle)
@@ -702,6 +735,7 @@ mod tests {
             last_used: Arc::new(Mutex::new(std::time::Instant::now())),
             evicted: Arc::new(AtomicBool::new(false)),
             replay: Arc::new(Mutex::new(Replay::default())),
+            cancel: CancellationToken::new(),
         }
     }
 

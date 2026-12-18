@@ -365,6 +365,19 @@ export async function readSession(
   );
 }
 
+/**
+ * Delete a session by id.
+ *
+ * The server removes the file and shuts down its own actor first; a session
+ * running a turn, or one held by another process, is refused with a `409` that
+ * the caller reports rather than silently pretending the row is gone.
+ */
+export async function deleteSession(sessionId: string): Promise<void> {
+  await request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+}
+
 /** An older window of a session's messages. */
 export async function readContext(
   sessionId: string,

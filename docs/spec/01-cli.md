@@ -184,6 +184,8 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 写入前用 picro 自己的解析器验证；解析不过的值被拒绝，文件不被改动。
 - 外观偏好（主题、字号、聊天宽度）属于浏览器，存在 `localStorage`，不经过 API——否则一台设备会覆盖另一台的显示。
 
+- `DELETE /api/sessions/:id` 删除会话文件，成功返回 `{"ok":true}`；未知 id 或文件已不存在返回 `404`。服务器自己持有的会话先关闭其 actor（取消命令循环并等它释放文件锁）再删除；正在跑一轮的会话返回 `409` 与 `"code":"session_running"`；文件被另一个进程（TUI、`pi`、第二个 picro）持锁时返回 `409` 与 `"code":"session_busy"`，不删除。`sessionListVersion` 含会话数与 id 摘要，因此删除任何一条（即使不是最新）都会让它变化，轮询的页面能立即刷新。
+
 #### 文件浏览与预览
 
 | 方法 | 路径 | 行为 |
@@ -275,6 +277,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 |---|---|---|
 | `GET` | `/api/sessions` | 跨项目列出全部会话，合并运行状态 |
 | `GET` | `/api/sessions?summary=1` | 同一列表的短形状，供侧边栏首次绘制 |
+| `DELETE` | `/api/sessions/:id` | 删除会话文件 |
 | `GET` | `/api/sessions/:id` | 会话信息、线性树、leaf、最新消息窗口与统计 |
 | `GET` | `/api/sessions/:id/context?before=&limit=` | 按 `before` 向上分页的历史窗口 |
 

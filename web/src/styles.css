@@ -731,10 +731,65 @@ code {
 .sidebar-sessions {
   display: flex;
   flex-direction: column;
-  flex: 1 1 50%;
+  /* Half the column until the divider is dragged; the dragged height arrives
+     as an inline `height`, which this does not fight. */
+  flex: none;
+  height: 50%;
   min-height: 0;
   overflow: hidden;
-  border-bottom: 1px solid var(--border);
+}
+
+/*
+ * The two dividers the user drags. Each is a hit area wider than the line the
+ * eye sees: a one-pixel target is not something a hand can find.
+ */
+.splitter {
+  flex: none;
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  touch-action: none;
+}
+
+.splitter::before {
+  content: "";
+  position: absolute;
+  background: var(--border);
+  transition: background 0.12s;
+}
+
+.splitter:hover::before,
+.splitter:focus-visible::before,
+.splitter.dragging::before {
+  background: var(--accent);
+}
+
+.splitter:focus-visible {
+  outline: none;
+}
+
+.splitter-horizontal {
+  height: 0.5rem;
+  margin: -0.25rem 0;
+  cursor: row-resize;
+}
+
+.splitter-horizontal::before {
+  inset: 50% 0 auto;
+  height: 1px;
+  transform: translateY(-50%);
+}
+
+.splitter-vertical {
+  width: 0.5rem;
+  margin: 0 -0.25rem;
+  cursor: col-resize;
+}
+
+.splitter-vertical::before {
+  inset: 0 auto 0 50%;
+  width: 1px;
+  transform: translateX(-50%);
 }
 
 .sidebar-head {
@@ -894,6 +949,11 @@ code {
     flex: 1;
     border-left: 0;
     border-top: 1px solid var(--border);
+  }
+
+  /* Stacked, the panes are rows: a dragged height or width would be a guess. */
+  .splitter {
+    display: none;
   }
 }
 
@@ -1308,7 +1368,7 @@ code {
 .file-panel {
   display: flex;
   flex-direction: column;
-  flex: 1 1 50%;
+  flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -1432,9 +1492,8 @@ code {
   flex-direction: column;
   flex: none;
   width: clamp(24rem, 42vw, 46rem);
-  min-width: 20rem;
+  min-width: 0;
   min-height: 0;
-  border-left: 1px solid var(--border);
   background: var(--surface);
 }
 

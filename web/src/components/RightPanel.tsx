@@ -40,12 +40,15 @@ export function RightPanel({
   terminalCwd,
   terminalOpen,
   onCloseTerminal,
+  width,
 }: {
   tree: FileTree;
   /** The folder the terminal runs in. */
   terminalCwd: string;
   terminalOpen: boolean;
   onCloseTerminal: () => void;
+  /** The width the user dragged the panel to, or `null` for the CSS default. */
+  width?: number | null;
 }) {
   const previewOpen = hasPreview(tree);
   const [active, setActive] = useState<string | null>(null);
@@ -94,7 +97,11 @@ export function RightPanel({
   }
 
   return (
-    <aside className="right-panel" aria-label="Panel">
+    <aside
+      className="right-panel"
+      aria-label="Panel"
+      style={width ? { width: `${width}px` } : undefined}
+    >
       <div className="right-panel-tabs" role="tablist">
         {tabs.map((tab) => (
           <div

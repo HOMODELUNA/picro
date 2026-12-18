@@ -64,6 +64,7 @@ export function SessionSidebar({
   activeId,
   onNew,
   onOpen,
+  height,
 }: {
   projects: ProjectGroup[];
   broken: BrokenSession[];
@@ -72,11 +73,17 @@ export function SessionSidebar({
   activeId: string | null;
   onNew: () => void;
   onOpen: (id: string) => void;
+  /** The height the user dragged this half to, or `null` for the CSS default. */
+  height?: number | null;
 }) {
   const empty = projects.length === 0;
 
   return (
-    <section className="sidebar-sessions" aria-label="Sessions">
+    <section
+      className="sidebar-sessions"
+      aria-label="Sessions"
+      style={height ? { height: `${height}px` } : undefined}
+    >
       <div className="sidebar-head">
         <h2>Sessions</h2>
         <button type="button" className="new-session" onClick={onNew}>

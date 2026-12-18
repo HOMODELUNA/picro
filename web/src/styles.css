@@ -149,6 +149,55 @@ code {
   white-space: nowrap;
 }
 
+/* The context gauge: a small bar plus its numbers, beside the working path. The
+   track is fixed-width so the footer does not reflow as the percentage changes,
+   and the fill's colour is the whole state — a number is already in the label. */
+
+.context-gauge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: none;
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
+.context-track {
+  display: inline-block;
+  width: 4.5rem;
+  height: 0.35rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.context-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.context-warn .context-fill {
+  background: var(--warn);
+}
+
+.context-danger .context-fill {
+  background: var(--error);
+}
+
+.context-warn .context-text {
+  color: var(--warn);
+}
+
+.context-danger .context-text {
+  color: var(--error);
+}
+
 .terminal-toggle {
   flex: none;
   padding: 0.15rem 0.55rem;

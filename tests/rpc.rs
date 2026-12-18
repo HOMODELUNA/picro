@@ -1349,3 +1349,78 @@ fn the_follow_up_mode_is_validated() {
         responses[2]["error"]
     );
 }
+
+#[test]
+fn the_state_reports_how_full_the_context_window_is() {
+    let agent = agent_dir();
+    let cli = cli(agent.path(), &[]);
+    let (_result, records) = serve(&cli, r#"{"id":"req-1","type":"get_state"}"#);
+    let responses = responses(&records);
+    let usage = &responses[0]["data"]["contextUsage"];
+    assert!(usage.is_object(), "contextUsage is reported: {usage:?}");
+
+    // The estimate the compaction threshold uses, in pi-web's shape.
+    let window = usage["contextWindow"].as_u64().expect("a window");
+    assert!(window > 0);
+    let tokens = usage["tokens"].as_u64().expect("a token count");
+    let percent = usage["percent"].as_f64().expect("a percentage");
+    assert!((percent - (tokens as f64 / window as f64) * 100.0).abs() < 0.0001);
+    // A session with no messages has a small system prompt and nothing else.
+    assert!(tokens < window, "the prompt fits: {tokens} of {window}");
+}
+
+#[test]
+fn the_context_gauge_grows_with_the_conversation() {
+    run_local(async {
+        let agent = agent_dir();
+        // Without `--no-session` the turn is recorded, so the state read after
+        // it counts the message and the reply the next request would send.
+        let cli = Cli::try_parse_normalized_from(vec![
+            "picro".to_string(),
+            "--mode".to_string(),
+            "rpc".to_string(),
+            "--agent-dir".to_string(),
+            agent.path().display().to_string(),
+            "--model".to_string(),
+            "faux-1".to_string(),
+            "--no-context-files".to_string(),
+        ])
+        .expect("arguments should parse");
+        let provider = GatedProvider::new();
+        let mut harness = Harness::start(cli, provider.clone());
+
+        // Before any turn: the system prompt alone.
+        harness.send(r#"{"id":"before","type":"get_state"}"#).await;
+        harness.wait_for("\"before\"").await;
+
+        harness
+            .send(r#"{"type":"prompt","message":"a question with words in it"}"#)
+            .await;
+        provider.wait_for_request(0).await;
+        for event in text_events("a reply long enough to be counted") {
+            provider.channel(0).send(event).unwrap();
+        }
+        harness.wait_for("\"agent_settled\"").await;
+
+        // After the turn: the same estimate now counts the conversation.
+        harness.send(r#"{"id":"after","type":"get_state"}"#).await;
+        harness.wait_for("\"after\"").await;
+
+        let (result, records) = harness.finish().await;
+        assert_eq!(result.expect("clean exit"), 0);
+        let all = responses(&records);
+        let tokens = |id: &str| -> u64 {
+            all.iter()
+                .find(|response| response["id"] == json!(id))
+                .expect("a state answer")["data"]["contextUsage"]["tokens"]
+                .as_u64()
+                .expect("tokens")
+        };
+        let before = tokens("before");
+        let after = tokens("after");
+        assert!(
+            after > before,
+            "the gauge counted the turn: {after} <= {before}"
+        );
+    });
+}

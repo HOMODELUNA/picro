@@ -9,6 +9,9 @@
 
 ### Added
 
+- Web UI 底部（显示工作路径的那一行）新增上下文仪表：进度条 + `百分比 / 窗口` 文本（如 `25% / 128k`），悬停提示给出精确的 `tokens / contextWindow tokens (x.x%)`；超过 70% 变琥珀色、超过 90% 变红色，与 pi-web 的阈值一致；模型没有上下文窗口时不渲染，压缩后尚未有新的用量时显示 `? / 窗口`。
+- `get_state` 返回 `contextUsage: {tokens, contextWindow, percent}`：`tokens` 与 TUI 状态行、自动压缩阈值共用 `estimate_context_tokens`，页面在 `agent_settled` 与 `compaction_end` 后重新读取状态刷新仪表。
+
 - 文件树的行在悬浮（或键盘聚焦）时提供两个动作：`@` 把相对路径写入输入框（文件为 `@Cargo.toml`，目录为 `@src/`，含空格时加引号 `@"my notes.md"`，追加而不是替换已输入的内容，并把焦点交给输入框）；文件另有下载按钮，链到 `/api/files/<path>?kind=download`，浏览器直接保存原始字节。
 - `GET /api/files/{path}?kind=download`：流式返回文件字节，`Content-Disposition: attachment` 带原始文件名（RFC 5987），不受 1 MiB 预览上限限制；目录返回 `400 not_a_file`。
 

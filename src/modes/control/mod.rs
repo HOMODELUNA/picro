@@ -1136,7 +1136,31 @@ impl<'a> Control<'a> {
         if let Some(name) = session::latest_name(self.base.session.entries()) {
             state.insert("sessionName".to_string(), json!(name));
         }
+        if let Some(usage) = self.context_usage() {
+            state.insert("contextUsage".to_string(), usage);
+        }
         Value::Object(state)
+    }
+
+    /// How full the model's context window is, in pi's `contextUsage` shape.
+    ///
+    /// The token count is the same estimate the status line and the compaction
+    /// threshold use, so the gauge a page draws and the point at which picro
+    /// compacts cannot disagree. A model without a window has no percentage to
+    /// show and answers `None`, which leaves the field out rather than sending
+    /// a `null` the page would have to distinguish from "unknown".
+    fn context_usage(&self) -> Option<Value> {
+        let window = self.base.request.model.context_window;
+        if window == 0 {
+            return None;
+        }
+        let tokens = session::compaction::estimate_context_tokens(&self.base.request.messages);
+        let percent = (tokens as f64 / window as f64) * 100.0;
+        Some(json!({
+            "tokens": tokens,
+            "contextWindow": window,
+            "percent": percent,
+        }))
     }
 
     /// Conversation messages in pi's `AgentMessage` shape.

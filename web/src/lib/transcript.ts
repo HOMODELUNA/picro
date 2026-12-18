@@ -45,7 +45,16 @@ export function emptyTranscript(): Transcript {
   return { messages: [], streaming: null, tools: {}, toolOrder: [] };
 }
 
-/** Whether a message is one the transcript renders. */
+/**
+ * Whether a message is one the transcript renders.
+ *
+ * The check has to survive a message from another writer: a session file pi
+ * wrote may carry a role picro does not model (`custom`, `hookMessage`, ...),
+ * which the server serializes as `{ role: "Unknown" }`. Asking `role` is not
+ * enough on its own — the renderer would treat an unknown role as an assistant
+ * message and read a `content` that is not there — so the four roles this page
+ * knows are named here, and nothing else is rendered.
+ */
 export function isRenderable(message: AgentMessage): boolean {
   return (
     message.role === "user" ||
@@ -53,6 +62,84 @@ export function isRenderable(message: AgentMessage): boolean {
     message.role === "toolResult" ||
     message.role === "bashExecution"
   );
+}
+
+/**
+ * A message as the page can render it, or `null` when it cannot.
+ *
+ * Two shapes a session file may hold differ from what the page types: a role
+ * picro does not model, and a `user` message whose content is an array of
+ * blocks (pi stores text parts that way, and a session written by pi or by a
+ * future picro version reads back like that). Both are normalized here rather
+ * than in the component, so every path into the transcript — a stored history,
+ * an older page, an event — gets the same shape.
+ */
+export function normaliseMessage(raw: unknown): AgentMessage | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const message = raw as Record<string, unknown>;
+  const role = message.role;
+  if (role === "user") {
+    return { ...message, role: "user", content: textOf(message.content) } as AgentMessage;
+  }
+  if (role === "bashExecution") {
+    return message as unknown as AgentMessage;
+  }
+  if (role === "toolResult") {
+    return {
+      ...message,
+      role: "toolResult",
+      content: Array.isArray(message.content) ? message.content : [],
+    } as unknown as AgentMessage;
+  }
+  if (role === "assistant") {
+    return {
+      ...message,
+      role: "assistant",
+      content: Array.isArray(message.content) ? message.content : [],
+    } as unknown as AgentMessage;
+  }
+  // A role the page does not know: dropped rather than rendered as an empty
+  // assistant bubble.
+  return null;
+}
+
+/**
+ * The text of a message's `content`, which may be a string or blocks.
+ *
+ * Only text blocks become text: an image or a provider-specific block is not
+ * something the transcript can show, and keeping its JSON would be worse than
+ * leaving it out.
+ */
+function textOf(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .flatMap((block) => {
+      if (!block || typeof block !== "object") {
+        return [];
+      }
+      const value = block as { type?: unknown; text?: unknown };
+      return value.type === "text" && typeof value.text === "string" ? [value.text] : [];
+    })
+    .join("");
+}
+
+/** Every renderable message of a window, normalized, in order. */
+export function normaliseMessages(raw: readonly unknown[]): AgentMessage[] {
+  const messages: AgentMessage[] = [];
+  for (const entry of raw) {
+    const message = normaliseMessage(entry);
+    if (message !== null) {
+      messages.push(message);
+    }
+  }
+  return messages;
 }
 
 /**
@@ -67,8 +154,8 @@ export function reduce(state: Transcript, event: AgentWireEvent): Transcript {
       return { ...state, streaming: null, tools: {}, toolOrder: [] };
 
     case "message_start": {
-      const message = event.message;
-      if (!isRenderable(message)) {
+      const message = normaliseMessage(event.message);
+      if (!message || !isRenderable(message)) {
         return state;
       }
       if (message.role === "assistant") {
@@ -85,8 +172,8 @@ export function reduce(state: Transcript, event: AgentWireEvent): Transcript {
       return applyUpdate(state, event.assistantMessageEvent);
 
     case "message_end": {
-      const message = event.message;
-      if (!isRenderable(message)) {
+      const message = normaliseMessage(event.message);
+      if (!message || !isRenderable(message)) {
         return state;
       }
       if (message.role === "user") {

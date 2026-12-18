@@ -49,7 +49,11 @@ function replyState(message: AssistantMessage): "ok" | "aborted" | "error" | "em
   if (message.stopReason === "error" || message.errorMessage) {
     return "error";
   }
-  const hasText = message.content.some(
+  // A reply from a session file may carry no `content` at all (a role picro does
+  // not model, or a truncated record). Reaching for `.some` on it would take the
+  // whole page down, so the missing case reads as an empty reply.
+  const content = Array.isArray(message.content) ? message.content : [];
+  const hasText = content.some(
     (block) => (block.type === "text" && block.text.trim()) || block.type === "toolCall",
   );
   return hasText ? "ok" : "empty";
@@ -57,6 +61,9 @@ function replyState(message: AssistantMessage): "ok" | "aborted" | "error" | "em
 
 /** The blocks of a reply, in order, with empty ones dropped. */
 function blocks(message: AssistantMessage): ContentBlock[] {
+  if (!Array.isArray(message.content)) {
+    return [];
+  }
   return message.content.filter(
     (block) =>
       (block.type === "text" && block.text) ||

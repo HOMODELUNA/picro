@@ -151,6 +151,31 @@ fn replay_message(
             };
             replay_tool_call(transcript, &call, Some(&result));
         }
+        SessionMessage::BashExecution {
+            command,
+            exit_code,
+            cancelled,
+            ..
+        } => {
+            // A `!command` run: replayed the way the live shell loop shows it —
+            // the command line, then its recorded output.
+            if cancelled {
+                return;
+            }
+            transcript.push(LineKind::Tool, format!("$ {command}"));
+            let kind = if exit_code.unwrap_or(0) == 0 {
+                LineKind::ToolResult
+            } else {
+                LineKind::ToolError
+            };
+            if text.is_empty() {
+                transcript.push(kind, "  (no output)");
+            } else {
+                for line in text.split('\n') {
+                    transcript.push(kind, format!("  {line}"));
+                }
+            }
+        }
         SessionMessage::System { .. } | SessionMessage::Unknown => {}
     }
 }

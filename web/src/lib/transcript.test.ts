@@ -4,6 +4,9 @@ import type { AgentWireEvent, AssistantMessage } from "../api/types";
 import {
   calledToolIds,
   emptyTranscript,
+  isRenderable,
+  normaliseMessage,
+  normaliseMessages,
   reduce,
   toolCards,
   toolOutputText,
@@ -290,5 +293,63 @@ describe("toolOutputText", () => {
     expect(toolOutputText({ content: "inline" })).toBe("inline");
     expect(toolOutputText(null)).toBe("");
     expect(toolOutputText(42)).toBe("");
+  });
+});
+
+describe("normaliseMessage", () => {
+  it("drops a role the page does not render", () => {
+    // A session file pi wrote can hold a role picro does not model; the server
+    // serializes it as `{role:"Unknown"}` with no `content`, and rendering it as
+    // an assistant message is what took the page down.
+    expect(normaliseMessage({ role: "Unknown" })).toBeNull();
+    expect(normaliseMessage({ role: "custom", content: "x" })).toBeNull();
+    expect(normaliseMessage(null)).toBeNull();
+    expect(normaliseMessage("text")).toBeNull();
+  });
+
+  it("flattens a user message whose content is blocks", () => {
+    const message = normaliseMessage({
+      role: "user",
+      content: [
+        { type: "text", text: "hello " },
+        { type: "image", data: "..." },
+        { type: "text", text: "world" },
+      ],
+    });
+    expect(message).toEqual({ role: "user", content: "hello world" });
+  });
+
+  it("keeps a plain user message as it is", () => {
+    expect(normaliseMessage({ role: "user", content: "hi" })).toEqual({
+      role: "user",
+      content: "hi",
+    });
+  });
+
+  it("gives a contentless assistant message an empty block list", () => {
+    const message = normaliseMessage({ role: "assistant", stopReason: "stop" });
+    expect(message).toEqual({ role: "assistant", stopReason: "stop", content: [] });
+    expect(isRenderable(message!)).toBe(true);
+  });
+
+  it("normalises a whole window and keeps the order", () => {
+    const messages = normaliseMessages([
+      { role: "Unknown" },
+      { role: "user", content: [{ type: "text", text: "one" }] },
+      { role: "assistant", content: [{ type: "text", text: "two" }] },
+    ]);
+    expect(messages).toEqual([
+      { role: "user", content: "one" },
+      { role: "assistant", content: [{ type: "text", text: "two" }] },
+    ]);
+  });
+
+  it("does not crash the reducer on an unknown role in an event", () => {
+    // The same shape a session file's unknown role takes, arriving as an event.
+    const event = {
+      type: "message_end",
+      message: { role: "Unknown" },
+    } as unknown as AgentWireEvent;
+    expect(reduce(emptyTranscript(), event).messages).toEqual([]);
   });
 });

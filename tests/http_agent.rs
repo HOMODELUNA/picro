@@ -3167,3 +3167,126 @@ async fn a_non_ascii_name_is_encoded_in_the_disposition_header() {
     assert!(header.contains("filename*=UTF-8''"), "{header}");
     assert_eq!(&response.bytes().await.expect("body")[..], b"hello\n");
 }
+
+// --- A session file written by pi (bashExecution and unknown roles) ---
+
+/// Write a session file by hand, as pi records one: a header, a `!command`
+/// run, and a role picro does not model.
+fn pi_written_session(server: &Server, cwd: &std::path::Path) -> (String, std::path::PathBuf) {
+    let agent = server._agent.path();
+    let id = "0197c0de-0000-7000-8000-000000000001";
+    let folder = agent.join("sessions").join("--test--");
+    std::fs::create_dir_all(&folder).expect("sessions dir");
+    let file = folder.join(format!("2026-11-24T03-13-53-802Z_{id}.jsonl"));
+    let lines = [
+        json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": "2026-11-24T03:13:53.802Z",
+            "cwd": cwd.display().to_string(),
+        }),
+        json!({
+            "type": "message",
+            "id": "e1",
+            "parentId": null,
+            "timestamp": "2026-11-24T03:14:10.000Z",
+            "message": {
+                "role": "bashExecution",
+                "command": "systemctl --failed",
+                "output": "1 loaded units listed.\n",
+                "exitCode": 0,
+                "cancelled": false,
+                "truncated": false,
+                "timestamp": 1795490051837i64,
+                "excludeFromContext": false,
+            },
+        }),
+        json!({
+            "type": "message",
+            "id": "e2",
+            "parentId": "e1",
+            "timestamp": "2026-11-24T03:14:20.000Z",
+            "message": { "role": "hookMessage", "content": "from a hook" },
+        }),
+        json!({
+            "type": "message",
+            "id": "e3",
+            "parentId": "e2",
+            "timestamp": "2026-11-24T03:14:30.000Z",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "text", "text": "hello" }],
+                "timestamp": 1795490090308i64,
+            },
+        }),
+    ];
+    let text = lines
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&file, format!("{text}\n")).expect("write session");
+    (id.to_string(), file)
+}
+
+#[tokio::test]
+async fn a_bash_execution_row_survives_the_history_read() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let (id, _file) = pi_written_session(&server, project.path());
+
+    let (status, body) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    let messages = body["context"]["messages"].as_array().expect("messages");
+
+    // The `!command` run is a row the page can render, not a dropped role.
+    let bash = messages
+        .iter()
+        .find(|message| message["role"] == json!("bashExecution"))
+        .expect("the shell run is listed");
+    assert_eq!(bash["command"], json!("systemctl --failed"));
+    assert_eq!(bash["output"], json!("1 loaded units listed.\n"));
+    assert_eq!(bash["exitCode"], json!(0));
+
+    // A role picro cannot project is dropped rather than sent as an unrenderable
+    // shape: sending `{role:"Unknown"}` with no `content` is what crashed the
+    // page on a role the transcript does not model.
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message["role"] == json!("Unknown")),
+        "{messages:?}"
+    );
+
+    // A user message written as blocks is passed through as blocks, which is
+    // what pi-web's own type allows (`content: string | blocks[]`); the page
+    // flattens them into text before rendering.
+    let user = messages
+        .iter()
+        .find(|message| message["role"] == json!("user"))
+        .expect("the user message");
+    assert_eq!(
+        user["content"],
+        json!([{ "type": "text", "text": "hello" }])
+    );
+}
+
+#[tokio::test]
+async fn a_role_the_page_cannot_render_does_not_count_as_a_message() {
+    let server = Server::start().await;
+    let project = server.project_with_files();
+    let (id, _file) = pi_written_session(&server, project.path());
+
+    let (status, body) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200, "{body}");
+    // Three entries are in the file; the unknown role is not one of them, so the
+    // count and the paging window agree with what the page can render.
+    assert_eq!(body["info"]["messageCount"], json!(2));
+    assert_eq!(
+        body["context"]["messages"].as_array().unwrap().len(),
+        2,
+        "{body}"
+    );
+    assert_eq!(body["context"]["hasMore"], json!(false));
+}

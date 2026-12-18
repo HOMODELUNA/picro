@@ -201,7 +201,13 @@ fn window(entries: &[Entry], before: Option<&str>, limit: usize) -> Window {
         .filter(|entry| {
             matches!(
                 entry.message(),
-                Some(message) if !matches!(message, SessionMessage::System { .. })
+                // A role the page cannot render is not addressable either: paging
+                // past it would make a window that renders nothing for one entry.
+                Some(message)
+                    if !matches!(
+                        message,
+                        SessionMessage::System { .. } | SessionMessage::Unknown
+                    )
             )
         })
         .collect::<Vec<_>>();

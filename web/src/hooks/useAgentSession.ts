@@ -25,7 +25,7 @@ import {
 } from "@/api/client";
 import type { AgentState, AgentWireEvent, ServerCommand } from "@/api/types";
 import { BUILTIN_COMMANDS, classifyInput } from "@/lib/composer";
-import { emptyTranscript, reduce, type Transcript } from "@/lib/transcript";
+import { emptyTranscript, normaliseMessages, reduce, type Transcript } from "@/lib/transcript";
 
 /** A problem the page shows above the transcript. */
 export type Notice = { kind: "error" | "info"; message: string };
@@ -143,7 +143,7 @@ export function useAgentSession(options: SessionOptions): SessionController {
         // the server, and a shorter file window must not erase older history.
         messages:
           detail.context.messages.length >= previous.messages.length
-            ? detail.context.messages
+            ? normaliseMessages(detail.context.messages)
             : previous.messages,
       }));
       if (detail.context.hasMore) {
@@ -269,7 +269,10 @@ export function useAgentSession(options: SessionOptions): SessionController {
         hasOlder.current = detail.context.hasMore;
         setOlderState({ hasOlder: detail.context.hasMore });
         setTranscript({
-          messages: detail.context.messages,
+          // A session file may hold a role this page does not render, or a user
+          // message whose content is blocks: the normaliser drops the first and
+          // flattens the second, so the renderer only sees shapes it knows.
+          messages: normaliseMessages(detail.context.messages),
           streaming: null,
           tools: {},
           toolOrder: [],
@@ -310,7 +313,7 @@ export function useAgentSession(options: SessionOptions): SessionController {
       setOlderState({ hasOlder: window.hasMore });
       setTranscript((previous) => ({
         ...previous,
-        messages: [...window.messages, ...previous.messages],
+        messages: [...normaliseMessages(window.messages), ...previous.messages],
       }));
     } catch (cause) {
       setNotice({ kind: "error", message: describe(cause) });

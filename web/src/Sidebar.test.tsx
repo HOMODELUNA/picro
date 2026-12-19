@@ -76,9 +76,20 @@ type Stub = {
   deleted: string[];
   /** Refuse the next delete with this message and status. */
   failDelete?: { message: string; status: number; code?: string };
+  /** How many sessions `POST /api/agent/new` created, and the last id. */
+  created: number;
+  /** Messages a stored session answers with, which is what an opened history renders. */
+  messages: unknown[];
 };
 
-const CATALOG: Stub = { sessions: [], broken: [], calls: 0, deleted: [] };
+const CATALOG: Stub = {
+  sessions: [],
+  broken: [],
+  calls: 0,
+  deleted: [],
+  created: 0,
+  messages: [],
+};
 
 function installCatalog() {
   CATALOG.sessions = [];
@@ -87,6 +98,8 @@ function installCatalog() {
   CATALOG.calls = 0;
   CATALOG.deleted = [];
   CATALOG.failDelete = undefined;
+  CATALOG.created = 0;
+  CATALOG.messages = [];
 
   vi.stubGlobal(
     "fetch",
@@ -137,10 +150,35 @@ function installCatalog() {
           sessionListVersion: JSON.stringify(CATALOG.sessions.map((item) => item.id)),
         });
       }
+      if (url === "/api/agent/new") {
+        CATALOG.created += 1;
+        const sessionId = `new-${CATALOG.created}`;
+        return response({
+          success: true,
+          sessionId,
+          model: { provider: "faux", id: "faux-1" },
+          thinkingLevel: "off",
+          data: null,
+        });
+      }
+      if (url.startsWith("/api/agent/")) {
+        if (init?.method === "POST") {
+          return response({ success: true, data: null });
+        }
+        return response({
+          running: false,
+          state: { sessionId: "x", model: { provider: "faux", id: "faux-1" }, thinkingLevel: "off" },
+        });
+      }
       if (url.startsWith("/api/sessions/")) {
         return response({
           info: {},
-          context: { messages: [], entryIds: [], oldestEntryId: null, hasMore: false },
+          context: {
+            messages: CATALOG.messages,
+            entryIds: [],
+            oldestEntryId: null,
+            hasMore: false,
+          },
           leafId: null,
         });
       }
@@ -370,6 +408,54 @@ describe("the sidebar", () => {
 
     await waitFor(() => expect(window.location.pathname).toBe("/"));
     expect(screen.getByRole("heading", { name: "New session" })).toBeTruthy();
+  });
+
+  it("does not switch back to the old session when New is clicked on a session with history", async () => {
+    // The old session has messages, so the hook keeps reporting it for a render
+    // or two after `active` is cleared. Adopting that id would undo the click:
+    // the page would look like New did nothing at all.
+    CATALOG.sessions = [session({ id: "s1", firstMessage: "old" })];
+    CATALOG.messages = [
+      { role: "user", content: "an old question" },
+      { role: "assistant", content: [{ type: "text", text: "an old answer" }], stopReason: "stop" },
+    ];
+    window.history.replaceState(null, "", "/sessions/s1");
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText("an old answer")).toBeTruthy();
+    await user.click(await screen.findByRole("button", { name: "New" }));
+
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+    // Settle: the old id must not come back after a render.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(window.location.pathname).toBe("/");
+    expect(document.querySelector(".chat-meta")?.textContent).toBe("not started");
+    expect(screen.queryByText("an old answer")).toBeNull();
+    // The composer takes the keyboard, so the user can type straight away.
+    expect(document.activeElement).toBe(screen.getByLabelText("Message"));
+  });
+
+  it("adopts the new session's id once the first prompt creates it", async () => {
+    CATALOG.sessions = [session({ id: "s1", firstMessage: "old" })];
+    CATALOG.messages = [
+      { role: "user", content: "an old question" },
+      { role: "assistant", content: [{ type: "text", text: "an old answer" }], stopReason: "stop" },
+    ];
+    window.history.replaceState(null, "", "/sessions/s1");
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText("an old answer");
+    await user.click(await screen.findByRole("button", { name: "New" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+
+    await user.type(screen.getByLabelText("Message"), "hello{Enter}");
+
+    // The first prompt creates the session, and the URL follows it.
+    await waitFor(() => expect(window.location.pathname).toBe("/sessions/new-1"));
+    expect(CATALOG.created).toBe(1);
+    expect(document.querySelector(".chat-meta")?.textContent).toBe("new-1");
   });
 });
 

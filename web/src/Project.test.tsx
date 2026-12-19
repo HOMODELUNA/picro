@@ -63,7 +63,7 @@ function install() {
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/healthz") {
-        return response({ status: "ok", version: "0.2.0", webui: true, cwd: "/work/project" });
+        return response({ status: "ok", version: "0.2.1", webui: true, cwd: "/work/project" });
       }
       if (url.startsWith("/api/project-trust")) {
         if (init?.method === "POST") {

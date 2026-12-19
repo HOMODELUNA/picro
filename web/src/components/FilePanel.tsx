@@ -179,41 +179,45 @@ function Directory({
         const isOpen = tree.expanded.has(child);
         return (
           <li key={child} className="file-item">
-            <button
-              type="button"
-              className={
-                entry.isDir
-                  ? `file-row file-dir${isOpen ? " open" : ""}`
-                  : "file-row file-file"
-              }
-              style={{ paddingLeft: `${depth * 0.75 + 0.4}rem` }}
-              title={entry.escaping ? "This link points outside the project" : child}
-              disabled={entry.escaping}
-              onClick={() => {
-                if (entry.isDir) {
-                  if (isOpen) {
-                    tree.collapse(child);
-                  } else {
-                    void tree.open(child);
-                  }
-                } else {
-                  void tree.previewFile(child);
+            {/* The row and its hover actions share one box; an expanded folder's
+                children are listed below that box, never beside it. */}
+            <div className="file-line">
+              <button
+                type="button"
+                className={
+                  entry.isDir
+                    ? `file-row file-dir${isOpen ? " open" : ""}`
+                    : "file-row file-file"
                 }
-              }}
-            >
-              <span className="file-name">{entry.name}</span>
-              {entry.escaping ? <span className="file-badge">outside</span> : null}
-            </button>
-            {/* An escaping link is not a file of the project: mentioning or
-                downloading it would name something the server will refuse. */}
-            {entry.escaping ? null : (
-              <RowActions
-                path={child}
-                isDir={entry.isDir}
-                cwd={cwd}
-                onMention={onMention}
-              />
-            )}
+                style={{ paddingLeft: `${depth * 0.75 + 0.4}rem` }}
+                title={entry.escaping ? "This link points outside the project" : child}
+                disabled={entry.escaping}
+                onClick={() => {
+                  if (entry.isDir) {
+                    if (isOpen) {
+                      tree.collapse(child);
+                    } else {
+                      void tree.open(child);
+                    }
+                  } else {
+                    void tree.previewFile(child);
+                  }
+                }}
+              >
+                <span className="file-name">{entry.name}</span>
+                {entry.escaping ? <span className="file-badge">outside</span> : null}
+              </button>
+              {/* An escaping link is not a file of the project: mentioning or
+                  downloading it would name something the server will refuse. */}
+              {entry.escaping ? null : (
+                <RowActions
+                  path={child}
+                  isDir={entry.isDir}
+                  cwd={cwd}
+                  onMention={onMention}
+                />
+              )}
+            </div>
             {entry.isDir && isOpen ? (
               <Directory
                 tree={tree}
@@ -275,20 +279,22 @@ export function FilePanel({
             ) : null}
             {tree.results.map((entry) => (
               <li key={entry.path} className="file-item">
-                <button
-                  type="button"
-                  className="file-row file-file"
-                  title={entry.path}
-                  onClick={() => void tree.previewFile(entry.path)}
-                >
-                  <span className="file-name">{entry.path}</span>
-                </button>
-                <RowActions
-                  path={entry.path}
-                  isDir={entry.isDir}
-                  cwd={cwd}
-                  onMention={onMention}
-                />
+                <div className="file-line">
+                  <button
+                    type="button"
+                    className="file-row file-file"
+                    title={entry.path}
+                    onClick={() => void tree.previewFile(entry.path)}
+                  >
+                    <span className="file-name">{entry.path}</span>
+                  </button>
+                  <RowActions
+                    path={entry.path}
+                    isDir={entry.isDir}
+                    cwd={cwd}
+                    onMention={onMention}
+                  />
+                </div>
               </li>
             ))}
           </ul>

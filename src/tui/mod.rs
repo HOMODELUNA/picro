@@ -27,6 +27,7 @@ pub mod mouse;
 pub mod pending;
 pub mod render;
 pub mod replay;
+pub mod selector;
 pub mod startup;
 pub mod status;
 pub mod terminal;
@@ -43,7 +44,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -55,10 +57,9 @@ use crate::agent::{self, AssistantResult, Observer, ToolReport};
 use crate::config::settings::QuietStartup;
 use crate::error::AppError;
 use crate::exit;
-use crate::model::Model;
 use crate::modes::setup::PreparedBase;
 use crate::provider::{ChatRequest, Message, Provider, StopReason, StreamEvent, ToolCall};
-use crate::session::{self, Session, SessionSummary};
+use crate::session::{self, Session};
 use crate::shell;
 use crate::tools::{ToolContext, ToolSet};
 
@@ -127,6 +128,11 @@ pub struct UiState {
     /// `quietStartup` for the current run, so a replayed Inline transcript can
     /// restore the same startup lines `/resume` and `/new` clear.
     pub startup_quiet: QuietStartup,
+    /// The picker `/model` and `/resume` open, if one is up.
+    ///
+    /// It takes the keys while it is open: the editor is not being typed into,
+    /// the picker is being navigated. `None` is the normal state.
+    pub selector: Option<selector::Selector>,
 }
 
 impl UiState {
@@ -151,6 +157,7 @@ impl UiState {
             activity: Rc::new(Cell::new(activity::Activity::Idle)),
             spinner_frame: 0,
             startup_quiet: QuietStartup::default(),
+            selector: None,
         }
     }
 
@@ -452,19 +459,33 @@ pub async fn run(
     let mut events = EventStream::new();
     let mut ticker = ticker();
     let mut sigint = Sigint::new()?;
-    let mut pending = Pending::None;
 
     loop {
         redraw(&mut terminal, &mut ui)?;
 
+        // A picker takes every key while it is open: the editor is not being
+        // typed into, the menu is being navigated.
+        let mut chosen: Option<(selector::Kind, String)> = None;
         let action = tokio::select! {
-            maybe = events.next() => idle_event(maybe, &mut ui, &base.context.cwd)?,
+            maybe = events.next() => {
+                if ui.selector.is_some() {
+                    chosen = selector_event(maybe, &mut ui)?;
+                    KeyAction::Ignore
+                } else {
+                    idle_event(maybe, &mut ui, &base.context.cwd)?
+                }
+            },
             _ = ticker.tick() => {
                 ui.tick();
                 KeyAction::Ignore
             },
             _ = sigint.recv() => return Err(AppError::interrupted("SIGINT")),
         };
+
+        if let Some((kind, value)) = chosen {
+            apply_choice(&mut base, &mut ui, kind, &value);
+            continue;
+        }
 
         match action {
             KeyAction::Exit => break,
@@ -476,17 +497,6 @@ pub async fn run(
                 }
                 ui.editor.push_history(&text);
                 ui.completion.clear();
-
-                // A pending numbered selection consumes numeric input; any
-                // other input cancels it and is processed normally.
-                let pending_state = std::mem::take(&mut pending);
-                match apply_pending(pending_state, &text, &mut base, &mut ui) {
-                    PendingResult::Handled => {
-                        ui.refresh_completion(&base.context.cwd);
-                        continue;
-                    }
-                    PendingResult::Cancelled | PendingResult::None => {}
-                }
 
                 let input = commands::classify(&text);
                 match input {
@@ -543,7 +553,6 @@ pub async fn run(
                             provider,
                             &mut base,
                             &mut ui,
-                            &mut pending,
                             &mut terminal,
                             &mut events,
                             &mut ticker,
@@ -585,9 +594,8 @@ pub async fn run(
             KeyAction::ToggleToolExpand => ui.expand_last_tool(),
             KeyAction::ToggleThinking => ui.toggle_thinking(),
             KeyAction::ListModels => {
-                let models = actions::list_models(&base, &ui);
-                if !models.is_empty() {
-                    pending = Pending::Model(models);
+                if let Some(open) = model_selector(&base, &mut ui) {
+                    ui.selector = Some(open);
                 }
             }
             KeyAction::CycleThinking => {
@@ -619,6 +627,67 @@ pub(crate) fn replay_startup_history(ui: &mut UiState, session: &Session) {
     ui.replay_session(session);
 }
 
+/// The picker `/model` and `Ctrl+L` open, or `None` when there is no model.
+///
+/// The rows are the configured models with their display names, and the row of
+/// the model in use is marked so the menu shows where the session already is.
+fn model_selector(base: &PreparedBase, ui: &mut UiState) -> Option<selector::Selector> {
+    let models = actions::available_models(base);
+    if models.is_empty() {
+        ui.push(LineKind::Error, "error: no models available");
+        return None;
+    }
+    let current = base.request.model.qualified_id();
+    let entries = models
+        .iter()
+        .map(|model| {
+            let id = model.qualified_id();
+            selector::Entry {
+                current: id == current,
+                label: id.clone(),
+                description: model.display_name().unwrap_or_default().to_string(),
+                value: id,
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(selector::Selector::new(selector::Kind::Model, entries))
+}
+
+/// The picker `/resume` opens, or `None` when the directory has no sessions.
+///
+/// Each row shows the session's name (or first message), its id, and how big
+/// and how recent it is: the same three facts the numbered list used to print,
+/// now as columns the menu can be read across.
+fn session_selector(base: &PreparedBase, ui: &mut UiState) -> Option<selector::Selector> {
+    let sessions = actions::available_sessions(base);
+    if sessions.is_empty() {
+        ui.push(
+            LineKind::Error,
+            format!("error: no sessions in {}", base.session_dir.display()),
+        );
+        return None;
+    }
+    let current = base.session.file().map(|path| path.display().to_string());
+    let entries = sessions
+        .iter()
+        .map(|session| {
+            let path = session.path.display().to_string();
+            selector::Entry {
+                current: current.as_deref() == Some(path.as_str()),
+                label: session.label().to_string(),
+                description: format!(
+                    "{}  {}  {} msgs",
+                    session.id,
+                    session.modified_label(),
+                    session.message_count
+                ),
+                value: path,
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(selector::Selector::new(selector::Kind::Session, entries))
+}
+
 /// Resolve `--tui-mode` over `tuiMode`, defaulting to Fullscreen.
 fn resolved_viewport_mode(base: &PreparedBase) -> ViewportMode {
     resolve_viewport_mode(base.cli.tui_mode.as_deref(), base.settings.tui_mode)
@@ -626,73 +695,6 @@ fn resolved_viewport_mode(base: &PreparedBase) -> ViewportMode {
 
 fn resolve_viewport_mode(cli: Option<&str>, setting: ViewportMode) -> ViewportMode {
     cli.and_then(ViewportMode::parse).unwrap_or(setting)
-}
-
-/// A numbered selection awaiting the next input.
-#[derive(Default)]
-enum Pending {
-    #[default]
-    None,
-    Model(Vec<Model>),
-    Resume(Vec<SessionSummary>),
-}
-
-enum PendingResult {
-    /// The input was consumed by the pending selection (or rejected as a
-    /// numeric choice) and must not reach the model.
-    Handled,
-    /// The pending selection was cancelled; process the input normally.
-    Cancelled,
-    /// No selection was pending.
-    None,
-}
-
-/// Apply a pending `/model` or `/resume` numeric choice.
-fn apply_pending(
-    pending: Pending,
-    text: &str,
-    base: &mut PreparedBase,
-    ui: &mut UiState,
-) -> PendingResult {
-    let trimmed = text.trim();
-    match pending {
-        Pending::None => PendingResult::None,
-        Pending::Model(models) => {
-            let Ok(number) = trimmed.parse::<usize>() else {
-                ui.push(LineKind::Info, "selection cancelled");
-                return PendingResult::Cancelled;
-            };
-            if number == 0 || number > models.len() {
-                ui.push(
-                    LineKind::Error,
-                    format!("error: no model number {number}; selection cancelled"),
-                );
-                return PendingResult::Handled;
-            }
-            let pattern = models[number - 1].qualified_id();
-            if let Err(err) = actions::switch_model(base, ui, &pattern) {
-                ui.push(LineKind::Error, format!("error: {err}"));
-            }
-            PendingResult::Handled
-        }
-        Pending::Resume(sessions) => {
-            let Ok(number) = trimmed.parse::<usize>() else {
-                ui.push(LineKind::Info, "selection cancelled");
-                return PendingResult::Cancelled;
-            };
-            if number == 0 || number > sessions.len() {
-                ui.push(
-                    LineKind::Error,
-                    format!("error: no session number {number}; selection cancelled"),
-                );
-                return PendingResult::Handled;
-            }
-            if let Err(err) = actions::resume_session(base, ui, &sessions[number - 1]) {
-                ui.push(LineKind::Error, format!("error: {err}"));
-            }
-            PendingResult::Handled
-        }
-    }
 }
 
 /// Append one user message to the transcript, session, and provider request,
@@ -774,7 +776,6 @@ async fn dispatch_command(
     provider: &dyn Provider,
     base: &mut PreparedBase,
     ui: &mut UiState,
-    pending: &mut Pending,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     events: &mut EventStream,
     ticker: &mut Interval,
@@ -788,9 +789,8 @@ async fn dispatch_command(
             }
         }
         Command::Model(None) => {
-            let models = actions::list_models(base, ui);
-            if !models.is_empty() {
-                *pending = Pending::Model(models);
+            if let Some(open) = model_selector(base, ui) {
+                ui.selector = Some(open);
             }
         }
         Command::Model(Some(pattern)) => {
@@ -816,9 +816,8 @@ async fn dispatch_command(
             }
         }
         Command::Resume => {
-            let sessions = actions::list_sessions(base, ui);
-            if !sessions.is_empty() {
-                *pending = Pending::Resume(sessions);
+            if let Some(open) = session_selector(base, ui) {
+                ui.selector = Some(open);
             }
         }
         Command::Name(None) => ui.push(LineKind::Error, "error: usage: /name <name>"),
@@ -1442,6 +1441,83 @@ impl Observer for UiObserver {
                     final_error.unwrap_or("Unknown error")
                 ),
             );
+        }
+    }
+}
+
+/// One keyboard event while a picker is open.
+///
+/// Returns the chosen value when Enter picked a row. The picker is dismissed by
+/// then: a choice closes the menu, as Esc does.
+fn selector_event(
+    event: Option<io::Result<Event>>,
+    ui: &mut UiState,
+) -> Result<Option<(selector::Kind, String)>, AppError> {
+    match event {
+        Some(Ok(Event::Key(key))) => {
+            if key.kind == KeyEventKind::Release {
+                return Ok(None);
+            }
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            let Some(open) = ui.selector.as_mut() else {
+                return Ok(None);
+            };
+            match key.code {
+                KeyCode::Esc => {
+                    ui.selector = None;
+                }
+                KeyCode::Enter => {
+                    let picked = open
+                        .selected_entry()
+                        .map(|entry| (open.kind(), entry.value.clone()));
+                    ui.selector = None;
+                    return Ok(picked);
+                }
+                KeyCode::Up => open.previous(),
+                KeyCode::Down => open.next(),
+                KeyCode::Char('p') | KeyCode::Char('P') if ctrl => open.previous(),
+                KeyCode::Char('n') | KeyCode::Char('N') if ctrl => open.next(),
+                KeyCode::Backspace => open.pop_filter(),
+                KeyCode::Char('u') | KeyCode::Char('U') if ctrl => open.clear_filter(),
+                KeyCode::Char(character) if !ctrl && !alt => {
+                    open.push_filter(&character.to_string());
+                }
+                _ => {}
+            }
+            Ok(None)
+        }
+        // A click lands on the transcript, never on a menu row: the dock is not
+        // a click target in this build, so a picker is keyboard-driven.
+        Some(Ok(Event::Mouse(_))) => Ok(None),
+        Some(Ok(_)) => Ok(None),
+        Some(Err(err)) => Err(AppError::runtime(format!(
+            "cannot read terminal input: {err}"
+        ))),
+        None => Err(AppError::runtime("terminal input stream ended")),
+    }
+}
+
+/// Apply the row a picker chose.
+fn apply_choice(base: &mut PreparedBase, ui: &mut UiState, kind: selector::Kind, value: &str) {
+    match kind {
+        selector::Kind::Model => {
+            if let Err(err) = actions::switch_model(base, ui, value) {
+                ui.push(LineKind::Error, format!("error: {err}"));
+            }
+        }
+        selector::Kind::Session => {
+            let session = actions::available_sessions(base)
+                .into_iter()
+                .find(|session| session.path.display().to_string() == value);
+            match session {
+                Some(session) => {
+                    if let Err(err) = actions::resume_session(base, ui, &session) {
+                        ui.push(LineKind::Error, format!("error: {err}"));
+                    }
+                }
+                None => ui.push(LineKind::Error, "error: that session is gone"),
+            }
         }
     }
 }

@@ -617,18 +617,41 @@ fn pty_lists_sessions_and_starts_a_new_one() {
 
     pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
     pty.write("/resume\r");
-    let listed = pty.wait_for_any(
-        &["select a session by number", "no sessions in"],
-        STEP_TIMEOUT,
-    );
+    // The picker is a menu: with no sessions in the directory there is nothing
+    // to list, and the error names the folder instead of a numbered prompt.
+    let listed = pty.wait_for_any(&["no sessions in", "Resume a session"], STEP_TIMEOUT);
     assert!(
-        listed == "select a session by number" || listed == "no sessions in",
+        listed == "no sessions in" || listed == "Resume a session",
         "unexpected /resume output:\n{}",
         tail(&pty.output)
     );
+    // Esc dismisses the menu, so the next command reaches the editor.
+    pty.write("\u{1b}");
+    pty.pump(Duration::from_millis(200));
 
     pty.write("/new\r");
     pty.wait_for("new session:", STEP_TIMEOUT);
+
+    pty.write("/quit\r");
+    let status = pty.wait_exit(STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
+}
+
+#[test]
+fn pty_opens_a_model_menu_that_selects_with_enter() {
+    let fixture = Fixture::offline();
+    let mut pty = Pty::spawn(&fixture, 80, 24);
+
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
+    pty.write("/model\r");
+    let menu = pty.wait_for_any(&["Select a model", "no models available"], STEP_TIMEOUT);
+    assert_eq!(menu, "Select a model", "output:\n{}", tail(&pty.output));
+    // The hint names the keys, so the menu explains itself.
+    pty.wait_for("Enter select", STEP_TIMEOUT);
+
+    // Enter takes the highlighted row and closes the menu.
+    pty.write("\r");
+    pty.wait_for("model:", STEP_TIMEOUT);
 
     pty.write("/quit\r");
     let status = pty.wait_exit(STEP_TIMEOUT);

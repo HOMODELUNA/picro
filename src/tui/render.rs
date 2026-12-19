@@ -24,6 +24,7 @@ use super::editor::{Editor, MAX_EDITOR_LINES};
 use super::footer;
 use super::markdown::{self, StyledLine, StyledSpan};
 use super::mouse::{HitRegion, HitTarget};
+use super::selector;
 use super::status::Status;
 use super::theme::Theme;
 use super::tool_render;
@@ -97,6 +98,17 @@ pub fn layout_with_completion(
 
 /// Draw the whole inline viewport.
 pub fn draw(frame: &mut Frame, ui: &UiState) {
+    if let Some(selector) = ui.selector.as_ref() {
+        draw_parts_with_selector(
+            frame,
+            &ui.transcript.borrow(),
+            &ui.editor,
+            selector,
+            &ui.status,
+            ui.no_color,
+        );
+        return;
+    }
     draw_parts_with_completion(
         frame,
         &ui.transcript.borrow(),
@@ -105,6 +117,119 @@ pub fn draw(frame: &mut Frame, ui: &UiState) {
         &ui.status,
         ui.no_color,
     );
+}
+
+/// Rows the overlay above the editor wants, whichever kind is open.
+///
+/// A picker panel is taller than the completion list: it carries a title, its
+/// rows, and a hint line. The dock's overlay rows are shared with the
+/// completion list, so the two never argue for space at once.
+pub fn overlay_rows(ui: &UiState) -> usize {
+    match ui.selector.as_ref() {
+        Some(selector) => selector_window_rows(selector) + SELECTOR_CHROME_ROWS,
+        None => ui.completion.len(),
+    }
+}
+
+/// The rows a picker shows, capped by the selector's own window.
+fn selector_window_rows(selector: &selector::Selector) -> usize {
+    selector.window().2.len().max(1)
+}
+
+/// Title and hint rows around a picker's own rows.
+const SELECTOR_CHROME_ROWS: usize = 2;
+
+/// Inline viewport with a picker open: same layout, the panel in place of the
+/// completion list.
+fn draw_parts_with_selector(
+    frame: &mut Frame,
+    transcript: &Transcript,
+    editor: &Editor,
+    selector: &selector::Selector,
+    status: &Status,
+    no_color: bool,
+) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let width = area.width as usize;
+    let layout = layout_with_completion(
+        area.height,
+        editor.line_count(),
+        selector_window_rows(selector) + SELECTOR_CHROME_ROWS,
+    );
+
+    let tail = transcript.tail(width, layout.tail as usize);
+    draw_tail(frame.buffer_mut(), area, &layout, &tail, no_color);
+
+    let panel_area = Rect {
+        x: area.x,
+        y: area.y + layout.spacer + layout.tail - layout.completion,
+        width: area.width,
+        height: layout.completion,
+    };
+    draw_selector(frame, panel_area, selector, no_color);
+
+    let editor_area = Rect {
+        x: area.x,
+        y: area.y + layout.spacer + layout.tail,
+        width: area.width,
+        height: layout.editor,
+    };
+    draw_editor(frame, editor_area, editor);
+
+    let status_area = Rect {
+        x: area.x,
+        y: area.y + layout.spacer + layout.tail + layout.editor,
+        width: area.width,
+        height: 1,
+    };
+    draw_status(frame, status_area, status, no_color);
+}
+
+/// Draw one picker: a title, its rows with the selected one marked, and a hint.
+///
+/// The panel covers the rows the completion list would use, so opening a picker
+/// never moves the editor or the transcript below it.
+fn draw_selector(frame: &mut Frame, area: Rect, selector: &selector::Selector, no_color: bool) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    Clear.render(area, buf);
+    let theme = Theme::new(no_color);
+    let selected_style = theme.completion_selected();
+    let description_style = theme.completion_description();
+
+    let (start, selected, rows) = selector.window();
+    let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
+    lines.push(Line::from(Span::styled(selector.title(), theme.title())));
+
+    // The hint takes the last row, leaving the rows between for the entries.
+    let entry_rows = (area.height as usize).saturating_sub(SELECTOR_CHROME_ROWS);
+    for (offset, entry) in rows.iter().take(entry_rows).enumerate() {
+        let index = start + offset;
+        let marker = if index == selected { "> " } else { "  " };
+        let current = if entry.current { " (current)" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{marker}{}", entry.label),
+                if index == selected {
+                    selected_style
+                } else {
+                    Style::default()
+                },
+            ),
+            Span::styled(format!("{current} "), description_style),
+            Span::styled(entry.description.clone(), description_style),
+        ]));
+    }
+    if selector.is_empty() {
+        lines.push(Line::from(Span::styled("  no match", description_style)));
+    }
+    if area.height as usize > SELECTOR_CHROME_ROWS {
+        lines.push(Line::from(Span::styled(selector::hint(), theme.muted())));
+    }
+    Paragraph::new(Text::from(lines)).render(area, buf);
 }
 
 /// Draw the fullscreen viewport: a transcript that fills the area above the
@@ -125,7 +250,9 @@ pub fn draw_fullscreen(frame: &mut Frame, ui: &mut UiState) {
     let pending_rows = ui.pending.lines(area.width as usize).len();
     let layout = dock::dock_layout(
         area.height,
-        dock::DockRequest::new(content_rows, ui.completion.len()).with_pending(pending_rows),
+        dock::DockRequest::new(content_rows, overlay_rows(ui))
+            .with_pending(pending_rows)
+            .with_selector(ui.selector.is_some()),
     );
 
     let transcript_area = Rect {
@@ -164,17 +291,22 @@ pub fn draw_fullscreen(frame: &mut Frame, ui: &mut UiState) {
     );
     y += layout.editor;
 
-    draw_completion(
-        frame.buffer_mut(),
-        Rect {
-            x: area.x,
-            y,
-            width: area.width,
-            height: layout.completion,
-        },
-        &ui.completion,
-        ui.no_color,
-    );
+    let overlay_area = Rect {
+        x: area.x,
+        y,
+        width: area.width,
+        height: layout.completion,
+    };
+    if let Some(selector) = ui.selector.as_ref() {
+        draw_selector(frame, overlay_area, selector, ui.no_color);
+    } else {
+        draw_completion(
+            frame.buffer_mut(),
+            overlay_area,
+            &ui.completion,
+            ui.no_color,
+        );
+    }
     y += layout.completion + layout.widgets_below;
 
     footer::draw(

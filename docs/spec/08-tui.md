@@ -127,10 +127,10 @@ resources: AGENTS.md, 2 skills, 3 prompts
 | 命令 | 行为 |
 |---|---|
 | `/help` | 列出命令和快捷键 |
-| `/model [pattern]` | 无参数时列表选择；有参数时直接解析 |
+| `/model [pattern]` | 无参数时打开模型菜单（方向键移动、输入即过滤、Enter 选中、Esc 取消）；有参数时直接解析 |
 | `/thinking <level>` | 设置并持久化到会话 |
 | `/new` | 新建会话 |
-| `/resume` | 选择当前目录的会话 |
+| `/resume` | 打开当前目录的会话菜单（同 `/model` 的菜单交互） |
 | `/name <name>` | 设置会话名 |
 | `/session` | 显示会话信息 |
 | `/compact [instructions]` | 手动压缩 |
@@ -140,6 +140,8 @@ resources: AGENTS.md, 2 skills, 3 prompts
 | `/quit`, `/exit` | 退出 |
 
 `/tree`、`/fork`、`/clone`、`/share`、`/export`、`/copy`、`/debug` 在 v1 必须提示 “not supported”。
+
+`/model` 与 `/resume` 打开的是菜单而不是编号列表：菜单画在编辑器上方（占用补全列表的位置），依次是标题、条目行（当前项标 `(current)`）和按键提示行；`↑`/`↓` 或 `Ctrl+P`/`Ctrl+N` 移动，`Ctrl+U` 清空过滤词，Enter 选中并关闭，Esc 只关闭菜单而不清空编辑器。过滤沿用补全的排序：前缀命中在前，模糊命中在后。最多显示 8 行，选中行始终在窗口内。
 
 命令补全候选显示在编辑器上方，最多 5 行。候选包含命令名和一行描述。命令名做大小写不敏感的前缀匹配，前缀命中按声明顺序优先。其余按模糊（子序列）分数回退，两类合并后最多 5 行。`@` 路径补全不参与模糊匹配，仍按前缀匹配与文件名排序（见 11.3）。
 

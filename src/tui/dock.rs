@@ -52,6 +52,11 @@ pub const EDITOR_HEIGHT_PERCENT: u16 = 30;
 /// Completion rows the editor shows under its bottom border.
 pub const MAX_COMPLETION_ROWS: u16 = 5;
 
+/// Rows a picker may take: its title, up to [`super::selector::MAX_ROWS`] rows,
+/// and the key hint. A picker is the screen's whole focus while it is open, so
+/// it is allowed more than the inline completion list.
+pub const MAX_SELECTOR_ROWS: u16 = super::selector::MAX_ROWS as u16 + 2;
+
 /// Pending rows the dock gives the queued-message block.
 pub const MAX_PENDING_ROWS: u16 = super::pending::MAX_PENDING_ROWS;
 
@@ -130,10 +135,13 @@ impl DockLayout {
 pub struct DockRequest {
     /// Wrapped editor rows needed by the current buffer.
     pub content_rows: usize,
-    /// Completion candidates to show.
+    /// Overlay rows to show: completion candidates, or a picker's panel.
     pub completion_rows: usize,
     /// Rendered pending-message rows; zero collapses the section.
     pub pending_rows: usize,
+    /// The overlay is a picker panel rather than the completion list, so it may
+    /// take [`MAX_SELECTOR_ROWS`] rows instead of [`MAX_COMPLETION_ROWS`].
+    pub selector: bool,
 }
 
 impl DockRequest {
@@ -142,7 +150,14 @@ impl DockRequest {
             content_rows,
             completion_rows,
             pending_rows: 0,
+            selector: false,
         }
+    }
+
+    /// The overlay is a picker panel, which may take more rows.
+    pub fn with_selector(mut self, selector: bool) -> Self {
+        self.selector = selector;
+        self
     }
 
     /// Request rows for the pending-message block.
@@ -211,9 +226,14 @@ pub fn dock_layout(height: u16, request: DockRequest) -> DockLayout {
         .unwrap_or(u16::MAX)
         .min(MAX_PENDING_ROWS)
         .min(remaining);
+    let overlay_cap = if request.selector {
+        MAX_SELECTOR_ROWS
+    } else {
+        MAX_COMPLETION_ROWS
+    };
     let completion = u16::try_from(request.completion_rows)
         .unwrap_or(u16::MAX)
-        .min(MAX_COMPLETION_ROWS)
+        .min(overlay_cap)
         .min(remaining - pending);
 
     DockLayout {

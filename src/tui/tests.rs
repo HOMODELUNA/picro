@@ -105,7 +105,7 @@ fn initial_view_has_startup_summary_empty_editor_and_status() {
     let (text, cursor) = snapshot(&ui, 80, 10);
     let rows = rows(&text);
 
-    assert!(text.contains("picro v0.2.0  openai/gpt-5.1  thinking=medium"));
+    assert!(text.contains("picro v0.2.1  openai/gpt-5.1  thinking=medium"));
     assert!(text.contains("cwd: /work"));
     assert!(text.contains("session: s1  in-memory"));
     assert!(text.contains("resources: AGENTS.md, 0 skills, 0 prompts"));
@@ -140,7 +140,7 @@ fn quiet_startup_true_keeps_only_the_header() {
         ui.push(LineKind::Startup, line);
     }
     let (text, _) = snapshot(&ui, 80, 10);
-    assert!(text.contains("picro v0.2.0  openai/gpt-5.1  thinking=medium"));
+    assert!(text.contains("picro v0.2.1  openai/gpt-5.1  thinking=medium"));
     assert!(!text.contains("cwd: /work"));
     assert!(!text.contains(SHORTCUT_HINT));
 }
@@ -163,7 +163,7 @@ fn quiet_startup_header_keeps_the_header_and_the_hint() {
         ui.push(LineKind::Startup, line);
     }
     let (text, _) = snapshot(&ui, 80, 10);
-    assert!(text.contains("picro v0.2.0  openai/gpt-5.1  thinking=medium"));
+    assert!(text.contains("picro v0.2.1  openai/gpt-5.1  thinking=medium"));
     assert!(!text.contains("cwd: /work"));
     assert!(text.contains("Ctrl+O"));
     assert!(text.contains("Ctrl+T"));
@@ -2034,7 +2034,7 @@ fn fullscreen_narrow_layout_keeps_the_header_footer_and_editor_apart() {
 
     let header = frame
         .iter()
-        .position(|row| row.starts_with("picro v0.2.0"))
+        .position(|row| row.starts_with("picro v0.2.1"))
         .expect("header is rendered");
     let editor_top = frame
         .iter()
@@ -2189,7 +2189,7 @@ fn fullscreen_header_and_resources_are_rendered_from_the_startup_info() {
     let mut ui = FullscreenScenario::Startup.state();
     let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
     let rows = rows(&text);
-    assert_eq!(rows[0], "picro v0.2.0  openai/gpt-5.1  thinking=medium");
+    assert_eq!(rows[0], "picro v0.2.1  openai/gpt-5.1  thinking=medium");
     assert_eq!(rows[1], startup::HEADER_HINT);
     assert_eq!(rows[2], "▸ resources: AGENTS.md, 2 skills, 3 prompts");
     // The header is part of the document and is separated from the dock.
@@ -2309,7 +2309,7 @@ fn startup_replay_shows_the_restored_history_of_an_existing_session() {
     replay_startup_history(&mut ui, &session);
 
     let text = fullscreen_text(&ui, 80);
-    assert!(text.contains("picro v0.2.0"), "the header is kept\n{text}");
+    assert!(text.contains("picro v0.2.1"), "the header is kept\n{text}");
     assert!(text.contains("List the files."), "{text}");
     assert!(text.contains("Running ls."), "{text}");
     assert!(
@@ -2353,7 +2353,7 @@ fn inline_replay_keeps_the_startup_lines_and_shows_the_tail_of_history() {
     assert_eq!(
         lines
             .iter()
-            .filter(|line| line.contains("picro v0.2.0"))
+            .filter(|line| line.contains("picro v0.2.1"))
             .count(),
         1,
         "the startup header is emitted once"
@@ -3464,4 +3464,177 @@ fn fullscreen_g_home_end_and_page_keys_scroll_with_an_empty_editor() {
     assert_eq!(ui.scroll.top(), max_top);
     assert!(ui.scroll.follow_end());
     assert!(ui.editor.is_empty());
+}
+
+// --- The `/model` and `/resume` pickers (menu instead of a number) ---
+
+/// A picker with four rows, one of them current.
+fn sample_selector() -> selector::Selector {
+    let entries = vec![
+        selector::Entry {
+            label: "alpha/one".to_string(),
+            description: "First model".to_string(),
+            value: "alpha/one".to_string(),
+            current: false,
+        },
+        selector::Entry {
+            label: "alpha/two".to_string(),
+            description: "Second model".to_string(),
+            value: "alpha/two".to_string(),
+            current: true,
+        },
+        selector::Entry {
+            label: "beta/three".to_string(),
+            description: "Third model".to_string(),
+            value: "beta/three".to_string(),
+            current: false,
+        },
+    ];
+    selector::Selector::new(selector::Kind::Model, entries)
+}
+
+#[test]
+fn the_picker_draws_its_title_rows_and_hint_above_the_editor() {
+    let mut state = ui(false, true);
+    state.mode = ViewportMode::Fullscreen;
+    state.footer = golden_footer();
+    state.selector = Some(sample_selector());
+    let (text, _) = fullscreen_snapshot(&mut state, 80, 24);
+    let rows = rows(&text);
+
+    let title = rows
+        .iter()
+        .position(|row| row.contains("Select a model"))
+        .expect("the picker's title is drawn");
+    assert!(rows[title + 1].contains("alpha/one"), "{text}");
+    // The selected row is marked, and the current session model is noted.
+    assert!(rows[title + 1].starts_with("> "), "{text}");
+    assert!(rows[title + 2].contains("alpha/two"), "{text}");
+    assert!(rows[title + 2].contains("(current)"), "{text}");
+    assert!(rows[title + 3].contains("beta/three"), "{text}");
+    // The hint names the keys. The dock's order is editor above the overlay,
+    // so the panel sits between the editor and the footer.
+    let hint = rows
+        .iter()
+        .position(|row| row.contains("Enter select"))
+        .expect("the hint is drawn");
+    assert!(hint > title);
+    let editor = rows
+        .iter()
+        .position(|row| row.starts_with('─'))
+        .expect("the editor border is drawn");
+    assert!(editor < title, "the editor stays above the panel:\n{text}");
+    let footer = rows
+        .iter()
+        .position(|row| row.contains("~/src/picro"))
+        .expect("the footer is drawn");
+    assert!(footer > hint, "the footer stays below the panel:\n{text}");
+}
+
+#[test]
+fn a_picker_with_a_filter_shows_only_the_matching_rows() {
+    let mut state = ui(false, true);
+    state.mode = ViewportMode::Fullscreen;
+    state.footer = golden_footer();
+    let mut picker = sample_selector();
+    picker.push_filter("beta");
+    state.selector = Some(picker);
+    let (text, _) = fullscreen_snapshot(&mut state, 80, 24);
+
+    assert!(text.contains("Select a model: beta"), "{text}");
+    assert!(text.contains("beta/three"), "{text}");
+    assert!(!text.contains("alpha/one"), "{text}");
+}
+
+#[test]
+fn a_picker_with_no_match_says_so_instead_of_drawing_nothing() {
+    let mut state = ui(false, true);
+    state.mode = ViewportMode::Fullscreen;
+    state.footer = golden_footer();
+    let mut picker = sample_selector();
+    picker.push_filter("zzz");
+    state.selector = Some(picker);
+    let (text, _) = fullscreen_snapshot(&mut state, 80, 24);
+
+    assert!(text.contains("no match"), "{text}");
+}
+
+#[test]
+fn an_arrow_key_moves_the_picker_and_enter_returns_the_row() {
+    let mut state = ui(false, true);
+    state.mode = ViewportMode::Fullscreen;
+    state.selector = Some(sample_selector());
+
+    let key = |code| {
+        Some(Ok(Event::Key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::NONE,
+        ))))
+    };
+    assert!(
+        selector_event(key(KeyCode::Down), &mut state)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        state
+            .selector
+            .as_ref()
+            .unwrap()
+            .selected_entry()
+            .unwrap()
+            .value,
+        "alpha/two"
+    );
+    let picked = selector_event(key(KeyCode::Enter), &mut state).unwrap();
+    assert_eq!(
+        picked,
+        Some((selector::Kind::Model, "alpha/two".to_string()))
+    );
+    // Choosing a row closes the menu.
+    assert!(state.selector.is_none());
+}
+
+#[test]
+fn typing_filters_the_picker_and_escape_dismisses_it() {
+    let mut state = ui(false, true);
+    state.mode = ViewportMode::Fullscreen;
+    state.selector = Some(sample_selector());
+
+    let key = |code| {
+        Some(Ok(Event::Key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::NONE,
+        ))))
+    };
+    for character in "beta".chars() {
+        selector_event(key(KeyCode::Char(character)), &mut state).unwrap();
+    }
+    assert_eq!(state.selector.as_ref().unwrap().filter(), "beta");
+    assert_eq!(state.selector.as_ref().unwrap().len(), 1);
+
+    let picked = selector_event(key(KeyCode::Esc), &mut state).unwrap();
+    assert!(picked.is_none());
+    assert!(state.selector.is_none());
+}
+
+#[test]
+fn escape_on_a_picker_cancels_instead_of_clearing_the_editor() {
+    // The picker owns the keys: Esc dismisses the menu and leaves a draft
+    // alone, because the user was choosing, not editing.
+    let mut state = ui(false, true);
+    state.mode = ViewportMode::Fullscreen;
+    state.editor.set_text("draft text");
+    state.selector = Some(sample_selector());
+
+    selector_event(
+        Some(Ok(Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        )))),
+        &mut state,
+    )
+    .unwrap();
+    assert!(state.selector.is_none());
+    assert_eq!(state.editor.text(), "draft text");
 }

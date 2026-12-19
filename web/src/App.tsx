@@ -181,7 +181,17 @@ function Shell({
   const [active, setActive] = useState<string | null | undefined>(
     sessionIdFromPath(path) ?? initialSession,
   );
-  const fresh = useRef(false);
+  /**
+   * The session id the user clicked *away* from by pressing New.
+   *
+   * The hook keeps reporting the old id for a render or two after `active` is
+   * cleared, because clearing it is a state update of its own. Adopting that id
+   * would undo the click, so it is remembered here and ignored until a prompt
+   * creates a genuinely new session — the same rule pi-web applies with its
+   * draft key (`activeNewSessionDraftKeyRef`): a new session is adopted only
+   * once it exists.
+   */
+  const leftBehind = useRef<string | null>(null);
   const catalog = useSessionCatalog();
   // The folder a new session starts in; the trust decision belongs to it.
   const project = useProject(cwd);
@@ -225,10 +235,18 @@ function Shell({
 
   // Opening a session from the sidebar switches the hook to it; starting a new
   // one clears the id, which makes the next prompt create a session.
-  const open = (id: string) => setActive(id);
+  const open = (id: string) => {
+    leftBehind.current = null;
+    setActive(id);
+  };
   const startNew = () => {
-    fresh.current = true;
+    // Remember what the hook still reports, so the adopt effect below does not
+    // read the previous session back in as if a prompt had created it.
+    leftBehind.current = session.sessionId;
     setActive(null);
+    // A fresh session is a fresh composer: the caret goes there, as it does in
+    // pi-web after its New button.
+    box.focus();
   };
 
   // A session created by the first prompt also becomes the active one, and the
@@ -252,15 +270,16 @@ function Shell({
     if (typeof active === "string") {
       return;
     }
-    // A session the first prompt created becomes the open one, unless the user
-    // just asked for a new session and it has not been created yet.
-    if (fresh.current && !session.transcript.messages.length && !session.running) {
+    // After "New", the hook keeps reporting the session the user left until the
+    // first prompt creates a new one; adopting it would put the old session
+    // back and the click would look like it did nothing.
+    if (leftBehind.current && session.sessionId === leftBehind.current) {
       return;
     }
-    fresh.current = false;
+    leftBehind.current = null;
     setActive(session.sessionId);
     catalog.refresh();
-  }, [session.sessionId, active, catalog, session.transcript.messages.length, session.running]);
+  }, [session.sessionId, active, catalog]);
 
   // The two dividers. Each drag is a delta from where the handle was, clamped
   // so neither pane can be dragged to nothing or push the chat off screen; the

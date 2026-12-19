@@ -1846,15 +1846,24 @@ code {
 
 /* A tree row plus the actions that appear over it on hover. The actions are laid
    over the row's right edge rather than in the flow, so hovering cannot change a
-   row's width and shift the tree under the pointer. */
+   row's width and shift the tree under the pointer.
+
+   The item stacks its own row and, when a folder is open, its children: laying
+   the item out as a row would put the children beside the parent and center the
+   parent on the block they form. */
 
 .file-item {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-line {
   position: relative;
   display: flex;
   align-items: center;
 }
 
-.file-item > .file-row {
+.file-line > .file-row {
   flex: 1;
   min-width: 0;
 }
@@ -1873,8 +1882,8 @@ code {
   visibility: hidden;
 }
 
-.file-item:hover .file-actions,
-.file-item:focus-within .file-actions {
+.file-line:hover .file-actions,
+.file-line:focus-within .file-actions {
   visibility: visible;
 }
 

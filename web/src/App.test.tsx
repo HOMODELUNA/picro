@@ -84,7 +84,7 @@ function installServer() {
       SERVER.calls.push({ url, init });
 
       if (url === "/healthz") {
-        return json({ status: "ok", version: "0.2.0", webui: true, cwd: "/work" });
+        return json({ status: "ok", version: "0.2.1", webui: true, cwd: "/work" });
       }
       if (url.startsWith("/api/project-trust")) {
         return json({ requiresTrust: false, trusted: true, decision: null, inherited: false });

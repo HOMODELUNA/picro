@@ -93,7 +93,7 @@ function install() {
       CONTROL.requests.push(url);
 
       if (url === "/healthz") {
-        return response({ status: "ok", version: "0.2.0", webui: true, cwd: "/work/project" });
+        return response({ status: "ok", version: "0.2.1", webui: true, cwd: "/work/project" });
       }
       if (url === "/api/capabilities") {
         const missing = CONTROL.supportsFiles
@@ -246,6 +246,32 @@ describe("the file panel", () => {
     // The wildcard route names a nested directory with a leading slash.
     expect(await screen.findByRole("button", { name: "main.rs" })).toBeTruthy();
     expect(CONTROL.requests.some((url) => url.startsWith("/api/files/src"))).toBe(true);
+  });
+
+  it("keeps an opened folder's row above its children instead of centering it", async () => {
+    // The tree is a stack: a folder row, then its children below. Laying the
+    // item out as a row put the children beside the parent and centered the
+    // parent on the block they formed.
+    const user = userEvent.setup();
+    render(<App />);
+
+    const dir = await screen.findByRole("button", { name: "src" });
+    await user.click(dir);
+    const child = await screen.findByRole("button", { name: "main.rs" });
+
+    const item = dir.closest("li") as HTMLElement;
+    expect(item).toBeTruthy();
+    // The item stacks its own line above the nested list.
+    const line = item.firstElementChild as HTMLElement;
+    expect(line.className).toBe("file-line");
+    expect(line.contains(dir)).toBe(true);
+    // The children are the item's second child, a list of their own.
+    const children = item.children[1] as HTMLElement;
+    expect(children.tagName).toBe("UL");
+    expect(children.contains(child)).toBe(true);
+    // The row and its hover actions stay in one line box of their own, so
+    // revealing the actions cannot change the row's height.
+    expect(line.className).toBe("file-line");
   });
 
   it("previews a source file with its language", async () => {

@@ -26,33 +26,12 @@ use super::status::{format_cost, format_tokens};
 use super::transcript::LineKind;
 use crate::shell;
 
-/// List available models as a numbered selection and return them.
-pub fn list_models(base: &PreparedBase, ui: &UiState) -> Vec<Model> {
-    if base.models.is_empty() {
-        ui.push(LineKind::Error, "error: no models available");
-        return Vec::new();
-    }
-
-    let current = base.request.model.qualified_id();
-    for (index, model) in base.models.iter().enumerate() {
-        let marker = if model.qualified_id() == current {
-            " (current)"
-        } else {
-            ""
-        };
-        let name = model
-            .display_name()
-            .map(|name| format!(" — {name}"))
-            .unwrap_or_default();
-        ui.push(
-            LineKind::Info,
-            format!("  {}. {}{name}{marker}", index + 1, model.qualified_id()),
-        );
-    }
-    ui.push(
-        LineKind::Info,
-        "select a model by number or use /model <pattern>",
-    );
+/// The models a `/model` picker offers, in configured order.
+///
+/// An empty list means there is nothing to choose; the caller reports that. The
+/// picker itself is the menu, so nothing is printed here: a numbered list above
+/// a menu would be the same information twice.
+pub fn available_models(base: &PreparedBase) -> Vec<Model> {
     base.models.clone()
 }
 
@@ -463,35 +442,11 @@ pub fn new_session(base: &mut PreparedBase, ui: &mut UiState) -> Result<(), Stri
     Ok(())
 }
 
-/// List sessions for the current cwd as a numbered selection.
-pub fn list_sessions(base: &PreparedBase, ui: &UiState) -> Vec<SessionSummary> {
-    let sessions = session::list_sessions(&base.session_dir, &base.context.cwd);
-    if sessions.is_empty() {
-        ui.push(
-            LineKind::Error,
-            format!("error: no sessions in {}", base.session_dir.display()),
-        );
-        return Vec::new();
-    }
-
-    for (index, session) in sessions.iter().enumerate() {
-        ui.push(
-            LineKind::Info,
-            format!("  {}. {}", index + 1, session.label()),
-        );
-        ui.push(
-            LineKind::Info,
-            format!(
-                "     {}  {}  {} msgs  {}",
-                session.id,
-                session.modified_label(),
-                session.message_count,
-                session.path.display()
-            ),
-        );
-    }
-    ui.push(LineKind::Info, "select a session by number");
-    sessions
+/// The sessions a `/resume` picker offers: this directory's, newest first.
+///
+/// An empty list means there is nothing to resume; the caller reports that.
+pub fn available_sessions(base: &PreparedBase) -> Vec<SessionSummary> {
+    session::list_sessions(&base.session_dir, &base.context.cwd)
 }
 
 /// Open a selected session and rebuild the provider request from its history.
@@ -860,14 +815,13 @@ mod tests {
         let mut ui = ui(&models[0]);
         ui.footer = footer::FooterState::new("/work", "off");
 
-        let listed = list_models(&base, &ui);
+        // The picker's rows are the configured models; nothing is printed into
+        // the transcript, because the menu is the list.
+        let listed = available_models(&base);
         assert_eq!(listed, models);
-        let text = texts(&ui).join("\n");
-        assert!(text.contains("1. alpha/one (current)"), "{text}");
-        assert!(text.contains("2. alpha/two"), "{text}");
-        assert!(text.contains("select a model by number"), "{text}");
+        assert!(texts(&ui).is_empty(), "the menu replaces the printed list");
 
-        // The numbered selection calls the same switch path as `/model`.
+        // The picked row calls the same switch path as `/model <pattern>`.
         switch_model(&mut base, &mut ui, &listed[1].qualified_id()).unwrap();
         assert_eq!(ui.footer.thinking, "medium");
         assert_eq!(
@@ -1036,13 +990,16 @@ mod tests {
         let selected_file = selected.file().unwrap().to_path_buf();
         drop(selected);
 
-        let sessions = list_sessions(&base, &ui);
+        let sessions = available_sessions(&base);
         let summary = sessions
             .iter()
             .find(|session| session.id == "resume-me")
             .expect("the created session is listed");
         assert_eq!(summary.first_user_message.as_deref(), Some("hello history"));
-        assert!(texts(&ui).join("\n").contains("select a session by number"));
+        assert!(
+            texts(&ui).is_empty(),
+            "the picker lists the sessions, not the transcript"
+        );
 
         resume_session(&mut base, &mut ui, summary).unwrap();
         assert_eq!(base.session.id(), "resume-me");
@@ -1105,7 +1062,7 @@ mod tests {
             .push_user("stale previous conversation");
         ui.push(LineKind::Info, "stale status line");
 
-        let sessions = list_sessions(&base, &ui);
+        let sessions = available_sessions(&base);
         let summary = sessions
             .iter()
             .find(|session| session.id == "history-demo")

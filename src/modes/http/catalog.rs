@@ -8,15 +8,17 @@
 //! or in the TUI, still has to appear. A file that cannot be parsed is counted,
 //! not silently dropped, so the page can say why a session is missing.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use crate::session::Entry;
-use crate::session::entry::SessionMessage;
-use crate::session::store;
+use crate::session::{Entry, SessionHeader, store};
+
+/// How wide a sidebar label is: one line, cut to this many characters.
+pub const LABEL_WIDTH: usize = 80;
 
 /// One session, in the shape pi-web's sidebar reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,11 +121,51 @@ impl Catalog {
     }
 }
 
-/// Read every session under `agent_dir`, for every project.
+/// The contents of every session file a scan has read, keyed by what the
+/// directory listing can tell about a file without opening it.
 ///
-/// `sessions_root` is where picro writes sessions by default; `extra` holds an
-/// explicit `--session-dir`, which may be outside the agent directory.
-pub fn scan(agent_dir: &Path, extra: Option<&Path>) -> Catalog {
+/// The Web UI polls `GET /api/sessions` every five seconds while a session file
+/// changes only when somebody talks to it: 19 files, 17 MB, once per poll, for
+/// an answer that is the same as the last one. A file whose path, mtime and
+/// size are unchanged has not changed, so it is not read again.
+#[derive(Debug, Default)]
+pub struct CatalogCache {
+    entries: HashMap<FileKey, SessionInfo>,
+}
+
+/// What a file looked like when it was read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileKey {
+    path: PathBuf,
+    /// Nanoseconds since the epoch; zero when the file system gave no mtime.
+    mtime: u128,
+    size: u64,
+}
+
+impl FileKey {
+    /// The identity of a file from `metadata`, which the scan already has.
+    fn of(path: &Path, metadata: &std::fs::Metadata) -> Self {
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        Self {
+            path: path.to_path_buf(),
+            mtime,
+            size: metadata.len(),
+        }
+    }
+}
+
+/// Read the catalog, reusing every file `cache` already read and that has not
+/// changed since.
+///
+/// `cache` is what makes the page's five-second poll cheap: an unchanged file is
+/// one `stat`, not a full read of the session's message bodies. Pass a fresh
+/// cache for a one-off scan.
+pub fn scan_cached(agent_dir: &Path, extra: Option<&Path>, cache: &mut CatalogCache) -> Catalog {
     let mut roots = vec![agent_dir.join("sessions")];
     if let Some(extra) = extra {
         if !roots.contains(&extra.to_path_buf()) {
@@ -132,9 +174,13 @@ pub fn scan(agent_dir: &Path, extra: Option<&Path>) -> Catalog {
     }
 
     let mut catalog = Catalog::default();
+    let mut seen = Vec::new();
     for root in roots {
-        scan_root(&root, &mut catalog);
+        scan_root(&root, cache, &mut seen, &mut catalog);
     }
+    // A file that is gone is dropped from the cache with it: a session deleted
+    // and another created at its path must not answer with the deleted one.
+    cache.entries.retain(|key, _| seen.contains(&key.path));
     catalog.sessions.sort_by(|left, right| {
         right
             .modified
@@ -145,7 +191,12 @@ pub fn scan(agent_dir: &Path, extra: Option<&Path>) -> Catalog {
 }
 
 /// Scan one directory tree of session files.
-fn scan_root(root: &Path, catalog: &mut Catalog) {
+fn scan_root(
+    root: &Path,
+    cache: &mut CatalogCache,
+    seen: &mut Vec<PathBuf>,
+    catalog: &mut Catalog,
+) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -153,85 +204,76 @@ fn scan_root(root: &Path, catalog: &mut Catalog) {
         let path = item.path();
         if path.is_dir() {
             // picro writes `<agent>/sessions/<encoded-cwd>/<file>.jsonl`.
-            scan_root(&path, catalog);
+            scan_root(&path, cache, seen, catalog);
             continue;
         }
         if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
             continue;
         }
-        match read_one(&path) {
-            Ok(session) => catalog.sessions.push(session),
+        seen.push(path.clone());
+        let Ok(metadata) = item.metadata() else {
+            catalog.broken.push(Broken {
+                path,
+                error: "the session file cannot be inspected".to_string(),
+            });
+            continue;
+        };
+        let key = FileKey::of(&path, &metadata);
+        if let Some(cached) = cache.entries.get(&key) {
+            catalog.sessions.push(cached.clone());
+            continue;
+        }
+        match read_one(&path, &metadata) {
+            Ok(session) => {
+                cache.entries.insert(key, session.clone());
+                catalog.sessions.push(session);
+            }
             Err(error) => catalog.broken.push(Broken { path, error }),
         }
     }
 }
 
 /// Read one session file into a [`SessionInfo`].
-fn read_one(path: &Path) -> Result<SessionInfo, String> {
-    let header =
-        store::read_header(path).ok_or_else(|| "the file has no session header".to_string())?;
-    if !header.is_valid() {
-        return Err("the session header is not valid".to_string());
-    }
-    let entries = store::read_entries(path).map_err(|err| err.to_string())?;
-    Ok(info_from(path, &header, &entries))
+///
+/// The file is read once and streamed: the sidebar needs a name, a first line
+/// and a count, which is three facts out of a session that can be tens of
+/// megabytes of message bodies.
+fn read_one(path: &Path, metadata: &std::fs::Metadata) -> Result<SessionInfo, String> {
+    let overview =
+        store::SessionOverview::read(path, LABEL_WIDTH).map_err(|err| err.to_string())?;
+    Ok(SessionInfo {
+        id: overview.id,
+        path: path.to_path_buf(),
+        cwd: overview.cwd,
+        name: overview.name,
+        // The header timestamp is when the session started, which is what a
+        // sidebar shows as its creation time; the file's mtime is its last
+        // activity.
+        created: overview.created,
+        modified: rfc3339(metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
+        message_count: overview.message_count,
+        first_message: overview.first_user_message,
+    })
 }
 
 /// Build a [`SessionInfo`] from a parsed file.
-pub fn info_from(
-    path: &Path,
-    header: &crate::session::SessionHeader,
-    entries: &[Entry],
-) -> SessionInfo {
+///
+/// The detail page has already read the file whole to cut a message window out
+/// of it; the listing facts come from that parse rather than a second read.
+pub fn info_from(path: &Path, header: &SessionHeader, entries: &[Entry]) -> SessionInfo {
     let modified = std::fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    // The header timestamp is when the session started, which is what a sidebar
-    // shows as its creation time; the file's mtime is its last activity.
-    let created = header.timestamp.clone();
-
-    let name = entries
-        .iter()
-        .rev()
-        .find(|entry| entry.entry_type == "session_info")
-        .and_then(|entry| entry.data.get("name"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let first_message = entries.iter().find_map(|entry| match entry.message() {
-        Some(SessionMessage::User { content, .. }) => {
-            let text = flatten(&content.text());
-            (!text.is_empty()).then_some(text)
-        }
-        _ => None,
-    });
-
-    let message_count = entries
-        .iter()
-        .filter(|entry| {
-            // A role the transcript cannot render is not a message the count
-            // promises: the sidebar's number and the history that opens must
-            // agree.
-            matches!(
-                entry.message(),
-                Some(message)
-                    if !matches!(
-                        message,
-                        SessionMessage::System { .. } | SessionMessage::Unknown
-                    )
-            )
-        })
-        .count();
-
+    let overview = store::SessionOverview::from_entries(header, entries, LABEL_WIDTH);
     SessionInfo {
-        id: header.id.clone(),
+        id: overview.id,
         path: path.to_path_buf(),
-        cwd: header.cwd.clone(),
-        name,
-        created,
+        cwd: overview.cwd,
+        name: overview.name,
+        created: overview.created,
         modified: rfc3339(modified),
-        message_count,
-        first_message,
+        message_count: overview.message_count,
+        first_message: overview.first_user_message,
     }
 }
 
@@ -240,23 +282,16 @@ fn rfc3339(time: SystemTime) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// One line, trimmed, truncated to 80 characters.
-fn flatten(text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= 80 {
-        text
-    } else {
-        let mut truncated = text.chars().take(79).collect::<String>();
-        truncated.push('…');
-        truncated
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Diagnostics;
     use crate::session::Session;
+
+    /// A one-off scan: nothing is reused from an earlier one.
+    fn scan(agent_dir: &Path, extra: Option<&Path>) -> Catalog {
+        scan_cached(agent_dir, extra, &mut CatalogCache::default())
+    }
 
     fn agent() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -452,5 +487,107 @@ mod tests {
         let after = scan(store.path(), None);
         assert_eq!(after.sessions.len(), 1);
         assert_ne!(before, after.version());
+    }
+
+    #[test]
+    fn an_unchanged_file_is_answered_from_the_cache() {
+        let store = agent();
+        let cwd = tempfile::tempdir().unwrap();
+        let (file, id) = write_session(store.path(), cwd.path(), "hello");
+
+        let mut cache = CatalogCache::default();
+        let first = scan_cached(store.path(), None, &mut cache);
+        assert_eq!(first.sessions.len(), 1);
+
+        // The second scan answers from the cache. Touching nothing, the answer
+        // is the same session with the same facts.
+        let second = scan_cached(store.path(), None, &mut cache);
+        assert_eq!(second.sessions, first.sessions);
+
+        // A file whose content changed is read again: the count follows it.
+        let mut diagnostics = Diagnostics::new();
+        let mut session = Session::open_file(&file, cwd.path(), None, &mut diagnostics).unwrap();
+        session.append_user("another").unwrap();
+        drop(session);
+
+        let third = scan_cached(store.path(), None, &mut cache);
+        assert_eq!(third.sessions.len(), 1);
+        assert_eq!(third.sessions[0].id, id);
+        assert_eq!(
+            third.sessions[0].message_count, 2,
+            "the appended message is counted"
+        );
+    }
+
+    #[test]
+    fn a_removed_file_leaves_the_cache_and_its_id_is_gone() {
+        let store = agent();
+        let cwd = tempfile::tempdir().unwrap();
+        write_session(store.path(), cwd.path(), "one");
+        let (file, id) = write_session(store.path(), cwd.path(), "two");
+
+        let mut cache = CatalogCache::default();
+        assert_eq!(
+            scan_cached(store.path(), None, &mut cache).sessions.len(),
+            2
+        );
+        std::fs::remove_file(&file).unwrap();
+
+        let after = scan_cached(store.path(), None, &mut cache);
+        assert_eq!(after.sessions.len(), 1);
+        assert!(after.sessions.iter().all(|session| session.id != id));
+        assert!(
+            cache.entries.keys().all(|key| key.path != file),
+            "the removed file is not kept in the cache"
+        );
+    }
+
+    #[test]
+    fn a_file_replaced_at_the_same_path_is_read_again() {
+        let store = agent();
+        let cwd = tempfile::tempdir().unwrap();
+        let (file, first_id) = write_session(store.path(), cwd.path(), "one");
+
+        let mut cache = CatalogCache::default();
+        scan_cached(store.path(), None, &mut cache);
+
+        // Rewrite the same path with a different session. The mtime and size
+        // may land on the same second, so the test sets a later mtime itself:
+        // what matters is that a changed file is never answered from the cache.
+        std::fs::write(
+            &file,
+            concat!(
+                r#"{"type":"session","version":3,"id":"other","timestamp":"t","cwd":"/w"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","parentId":null,"timestamp":"t","message":{"role":"user","content":"hi","timestamp":1}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        let touched = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        touched.set_modified(later).unwrap();
+        drop(touched);
+
+        let after = scan_cached(store.path(), None, &mut cache);
+        assert_eq!(after.sessions.len(), 1);
+        assert_ne!(after.sessions[0].id, first_id);
+        assert_eq!(after.sessions[0].id, "other");
+    }
+
+    #[test]
+    fn a_broken_file_is_reported_every_time_and_kept_out_of_the_cache() {
+        let store = agent();
+        let dir = store.path().join("sessions").join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.jsonl"), "not json\n").unwrap();
+
+        let mut cache = CatalogCache::default();
+        for _ in 0..2 {
+            let catalog = scan_cached(store.path(), None, &mut cache);
+            assert!(catalog.sessions.is_empty());
+            assert_eq!(catalog.broken.len(), 1);
+        }
+        assert!(cache.entries.is_empty());
     }
 }

@@ -9,8 +9,10 @@ use std::time::SystemTime;
 
 use chrono::{SecondsFormat, Utc};
 
-use super::entry::SessionMessage;
 use super::store;
+
+/// How wide a `/resume` label is: one line, cut to this many characters.
+pub const LABEL_WIDTH: usize = 60;
 
 /// One session file shown by `/resume`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,40 +63,11 @@ pub fn list_sessions(dir: &Path, cwd: &Path) -> Vec<SessionSummary> {
         if !header.cwd.is_empty() && header.cwd != cwd_text {
             continue;
         }
-        let Ok(entries) = store::read_entries(&path) else {
+        // The file is streamed once: a long session is megabytes of message
+        // bodies and a listing shows three lines of it.
+        let Ok(overview) = store::SessionOverview::read(&path, LABEL_WIDTH) else {
             continue;
         };
-
-        let name = entries
-            .iter()
-            .rev()
-            .find(|entry| entry.entry_type == "session_info")
-            .and_then(|entry| entry.data.get("name"))
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
-        let first_user_message = entries.iter().find_map(|entry| match entry.message() {
-            Some(SessionMessage::User { content, .. }) => {
-                let text = flatten(&content.text());
-                (!text.is_empty()).then_some(text)
-            }
-            _ => None,
-        });
-        let message_count = entries
-            .iter()
-            .filter(|entry| {
-                // A role the transcript cannot render is not a message the
-                // count promises: the sidebar's number and the history that
-                // opens must agree.
-                matches!(
-                    entry.message(),
-                    Some(message)
-                        if !matches!(
-                            message,
-                            SessionMessage::System { .. } | SessionMessage::Unknown
-                        )
-                )
-            })
-            .count();
         let modified = item
             .metadata()
             .and_then(|metadata| metadata.modified())
@@ -102,11 +75,11 @@ pub fn list_sessions(dir: &Path, cwd: &Path) -> Vec<SessionSummary> {
 
         sessions.push(SessionSummary {
             path,
-            id: header.id,
+            id: overview.id,
             modified,
-            name,
-            first_user_message,
-            message_count,
+            name: overview.name,
+            first_user_message: overview.first_user_message,
+            message_count: overview.message_count,
         });
     }
 
@@ -117,18 +90,6 @@ pub fn list_sessions(dir: &Path, cwd: &Path) -> Vec<SessionSummary> {
             .then_with(|| right.path.cmp(&left.path))
     });
     sessions
-}
-
-/// One line, trimmed, truncated to 60 characters.
-fn flatten(text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= 60 {
-        text
-    } else {
-        let mut truncated = text.chars().take(59).collect::<String>();
-        truncated.push('…');
-        truncated
-    }
 }
 
 #[cfg(test)]

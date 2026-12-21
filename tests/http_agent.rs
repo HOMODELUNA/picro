@@ -843,6 +843,32 @@ async fn a_session_created_through_the_api_appears_in_the_catalog() {
     assert!(ids.contains(&id), "{ids:?}");
 }
 
+/// The page polls the listing every five seconds; a session that nobody is
+/// talking to has to answer the same on every poll.
+#[tokio::test]
+async fn polling_the_catalog_over_an_unchanged_session_answers_the_same() {
+    let server = Server::start().await;
+    let id = server.write_session(server.cwd.path(), 2);
+
+    let (status, first) = server.get("/api/sessions").await;
+    assert_eq!(status, 200, "{first}");
+    let (status, second) = server.get("/api/sessions").await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(first, second, "an unchanged catalog answers the same");
+    assert_eq!(first["sessionListVersion"], second["sessionListVersion"]);
+    assert_eq!(
+        first["sessions"][0]["messageCount"],
+        json!(4),
+        "two user/assistant pairs"
+    );
+
+    // The session id still resolves through the same cached catalog.
+    let (status, detail) = server.get(&format!("/api/sessions/{id}")).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["info"]["id"], json!(id));
+    assert_eq!(detail["stats"]["totalMessages"], json!(4));
+}
+
 // --- Stream recovery and lease (ticket 06) ---
 
 #[tokio::test]

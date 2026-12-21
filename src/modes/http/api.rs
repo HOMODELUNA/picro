@@ -722,17 +722,18 @@ pub struct ContextQuery {
 /// `GET /api/sessions`: every session, grouped by project.
 ///
 /// Reading the catalog touches the filesystem for every session file, so it runs
-/// on the blocking pool rather than stalling the server's runtime.
+/// on the blocking pool rather than stalling the server's runtime. Files that
+/// have not changed since the last poll are answered from the cache: the page
+/// asks every five seconds, and a session file only changes when somebody talks
+/// to it.
 pub async fn sessions(
     State(state): State<AppState>,
     Query(query): Query<SessionsQuery>,
 ) -> Response {
-    let agent_dir = state.agent_dir.clone();
-    let extra = state.cli.session_dir.clone();
     let summary = query.wants_summary();
+    let scanning = state.clone();
 
-    let catalog =
-        tokio::task::spawn_blocking(move || catalog::scan(&agent_dir, extra.as_deref())).await;
+    let catalog = tokio::task::spawn_blocking(move || scanning.catalog()).await;
 
     let catalog = match catalog {
         Ok(catalog) => catalog,
@@ -983,7 +984,7 @@ struct Stored {
 
 /// Find a stored session by id, with the working directory its header records.
 fn resolve_stored(state: &AppState, id: &str, code: &'static str) -> Result<Stored, Response> {
-    let catalog = catalog::scan(&state.agent_dir, state.cli.session_dir.as_deref());
+    let catalog = state.catalog();
     if let Some(session) = catalog.sessions.iter().find(|session| session.id == id) {
         return Ok(Stored {
             path: session.path.clone(),

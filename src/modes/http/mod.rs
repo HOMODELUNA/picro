@@ -73,6 +73,25 @@ pub struct AppState {
     pub(crate) terminals: Arc<terminal_api::Terminals>,
     /// How long a terminal with no page watching is kept.
     pub(crate) terminal_grace: std::time::Duration,
+    /// What the last catalog scan read, so a poll over unchanged session
+    /// files does not read them again.
+    pub(crate) catalog: Arc<std::sync::Mutex<catalog::CatalogCache>>,
+}
+
+impl AppState {
+    /// The catalog for the agent directory, reusing every file that has not
+    /// changed since the last scan.
+    ///
+    /// Every route that needs the catalog goes through here: an id is resolved
+    /// to a path through it, so a route that scanned on its own would be a
+    /// second full read of every session file per request.
+    pub(crate) fn catalog(&self) -> catalog::Catalog {
+        let mut cache = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalog::scan_cached(&self.agent_dir, self.cli.session_dir.as_deref(), &mut cache)
+    }
 }
 
 /// Build the router with the default loopback host policy.
@@ -123,6 +142,7 @@ fn state_for(
         idle_timeout: session::IDLE_TIMEOUT,
         terminals: Arc::new(terminal_api::Terminals::new()),
         terminal_grace: terminal::RECONNECT_GRACE,
+        catalog: Arc::new(std::sync::Mutex::new(catalog::CatalogCache::default())),
     }
 }
 
@@ -268,6 +288,7 @@ async fn serve(
         idle_timeout: session::idle_timeout(),
         terminals: Arc::new(terminal_api::Terminals::new()),
         terminal_grace,
+        catalog: Arc::new(std::sync::Mutex::new(catalog::CatalogCache::default())),
     };
     let sessions = state.sessions.clone();
     let terminals = state.terminals.clone();

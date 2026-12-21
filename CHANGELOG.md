@@ -7,6 +7,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 会话列表改为单遍流式读取：catalog 与 `/resume` 只看一个会话文件里的 name / 首条用户消息 / 消息数，不再把整个文件解析成 `Vec<Entry>` 的 JSON 树；`read_header` 只读到第一行，不再整文件读入。`/api/sessions/:id` 用一次读取同时拿到 header 和 entries。
+- catalog 按 `(path, mtime, size)` 缓存 `SessionInfo`：文件没变时（前端每 5 秒轮询一次，19 个会话 17 MB）只做一次 `stat`，不重读；删除的文件会同时从缓存里移除。
+
 ### Fixed
 
 - 命令行 TUI 进入后不输入就退出也会留下会话文件（并打印恢复提示）：新会话现在只在第一条对话消息（`user`/`assistant`）到来时才创建文件，setup 条目（system prompt、模型、名称）此前只留在内存（与 pi 的 `_hasConversation` 规则一致）。空跑不再生成会话、不再打印 `To resume this session:`。

@@ -425,6 +425,14 @@ impl SessionMessage {
         }
     }
 
+    /// Whether this role is a message a transcript renders.
+    ///
+    /// A role picro cannot render is not a message a listing counts: the count
+    /// a listing shows and the history that opens have to agree.
+    pub fn counted(&self) -> bool {
+        !matches!(self, Self::System { .. } | Self::Unknown)
+    }
+
     /// Concatenated text of a user message or a text-block message.
     pub fn text(&self) -> Option<String> {
         match self {

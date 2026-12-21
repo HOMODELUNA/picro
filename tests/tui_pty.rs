@@ -709,9 +709,13 @@ fn session_ids(agent: &Path) -> Vec<String> {
 
 #[test]
 fn pty_prints_a_resume_hint_after_a_normal_quit() {
-    let fixture = Fixture::offline();
+    let fixture = Fixture::with_text(TEXT_FIXTURE);
     let mut pty = Pty::spawn(&fixture, 80, 24);
     pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
+    // A prompt: a new session writes no file until its first conversation
+    // message, and the hint needs a file to name.
+    pty.write("hi\r");
+    pty.wait_for("Hello, world", STEP_TIMEOUT);
 
     pty.write("/quit\r");
     let status = pty.wait_exit(STEP_TIMEOUT);
@@ -733,6 +737,29 @@ fn pty_prints_a_resume_hint_after_a_normal_quit() {
             .any(|id| output.contains(&format!("--session {id}"))),
         "the hint names a persisted session id {ids:?}\n--- output ---\n{}",
         tail(output.as_bytes())
+    );
+}
+
+#[test]
+fn pty_prints_no_resume_hint_when_nothing_was_said() {
+    // Opening the UI and quitting without a message leaves no session file, so
+    // there is nothing to resume and nothing to print.
+    let fixture = Fixture::offline();
+    let mut pty = Pty::spawn(&fixture, 80, 24);
+    pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
+
+    pty.write("/quit\r");
+    let status = pty.wait_exit(STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));
+
+    assert!(
+        session_ids(fixture.agent.path()).is_empty(),
+        "a run with no conversation writes no session file"
+    );
+    assert!(
+        !pty.raw().contains("To resume this session"),
+        "--- output ---\n{}",
+        tail(pty.raw().as_bytes())
     );
 }
 
@@ -760,13 +787,16 @@ fn pty_resume_hint_reopens_the_session() {
 
 #[test]
 fn pty_resume_hint_includes_a_custom_session_dir() {
-    let fixture = Fixture::offline();
+    let fixture = Fixture::with_text(TEXT_FIXTURE);
     let dir = fixture.agent.path().join("my sessions");
     std::fs::create_dir_all(&dir).expect("session dir");
     let dir = dir.to_str().expect("utf-8 path").to_string();
 
     let mut pty = Pty::spawn_with(&fixture, 80, 24, &["--session-dir", &dir]);
     pty.wait_for(STARTUP_MARKER, STEP_TIMEOUT);
+    // The hint names a file, so the session needs one conversation message.
+    pty.write("hi\r");
+    pty.wait_for("Hello, world", STEP_TIMEOUT);
     pty.write("/quit\r");
     let status = pty.wait_exit(STEP_TIMEOUT);
     assert_eq!(status.code(), Some(0), "output:\n{}", tail(&pty.output));

@@ -24,7 +24,10 @@ pub struct Opened {
 /// dropped, so a failure leaves the conversation usable.
 pub fn new_session(base: &mut PreparedBase) -> Result<Opened, String> {
     let cwd = base.context.cwd.clone();
-    let persisted = base.session.is_persisted();
+    // `persists` walks one step ahead of `is_persisted`: a new session writes
+    // no file until its first conversation message, so the current one may not
+    // be on disk yet and still be a session that should keep its directory.
+    let persisted = base.session.persists();
     let session_dir = base
         .session
         .file()

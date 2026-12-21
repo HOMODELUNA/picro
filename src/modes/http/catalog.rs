@@ -76,6 +76,26 @@ pub struct Catalog {
     pub broken: Vec<Broken>,
 }
 
+impl SessionInfo {
+    /// The entry for a live session that has not written its file yet.
+    ///
+    /// A new session writes nothing until its first conversation message, so
+    /// the file scan cannot see it; the sidebar still has to list it, with the
+    /// path it will have and its name from the actor.
+    pub fn live_unwritten(id: &str, path: PathBuf, cwd: &str, name: Option<&str>) -> Self {
+        Self {
+            id: id.to_string(),
+            path,
+            cwd: cwd.to_string(),
+            name: name.map(str::to_string),
+            created: String::new(),
+            modified: String::new(),
+            message_count: 0,
+            first_message: None,
+        }
+    }
+}
+
 impl Catalog {
     /// A value that changes whenever the list does, for change polling.
     ///

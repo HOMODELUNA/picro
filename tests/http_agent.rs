@@ -1071,11 +1071,12 @@ async fn an_idle_session_is_reaped_and_a_lease_keeps_it_alive() {
             .any(|session| session["id"] == json!(id) && session["live"] == json!(true));
         assert!(!still_live, "an idle session is reaped: {body}");
 
-        // The session is still on disk, and reopening it gives a live actor
-        // again: a reaped session is not a dead one.
+        // A session that never had a conversation has no file, so there is
+        // nothing to reopen once its actor is gone: it is simply a new session
+        // that was never used (pi's `_hasConversation` rule).
         let (status, body) = server.get(&format!("/api/agent/{id}")).await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["running"], json!(true), "{body}");
+        assert_eq!(body["running"], json!(false), "{body}");
     }
 }
 

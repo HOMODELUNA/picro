@@ -7,6 +7,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 命令行 TUI 进入后不输入就退出也会留下会话文件（并打印恢复提示）：新会话现在只在第一条对话消息（`user`/`assistant`）到来时才创建文件，setup 条目（system prompt、模型、名称）此前只留在内存（与 pi 的 `_hasConversation` 规则一致）。空跑不再生成会话、不再打印 `To resume this session:`。
+- `GET /api/sessions` 补上「有 live actor 但尚未落盘」的新会话（`transient: true`），Web UI 侧边栏仍能显示刚打开、还没发言的会话。
+
 ## [0.2.1] - 2026-12-19
 
 自 0.2.0 起的变更：TUI 的模型与会话选择改为菜单，Web UI 修两处交互问题。

@@ -26,6 +26,25 @@ fn open_session(options: &OpenOptions<'_>) -> (Session, Diagnostics) {
     (session, diagnostics)
 }
 
+/// `create_in` plus one user message.
+///
+/// A new session writes no file until its first conversation message, so a
+/// test that reads the file must give it something to write. `first_message` is
+/// the user text; the session id is used as the text when it is `""`.
+fn create_with_message(dir: &Path, cwd: &Path, id: &str) -> Session {
+    let mut session =
+        Session::create_in(dir, cwd, Some(id), &mut Diagnostics::new()).expect("create");
+    session.append_user("hi").expect("user");
+    session
+}
+
+/// [`open_session`] plus one user message, for a test that reads the file.
+fn open_with_message(options: &OpenOptions<'_>) -> Session {
+    let (mut session, _) = open_session(options);
+    session.append_user("hi").expect("user");
+    session
+}
+
 /// Reopen a session file, tolerating the short window in which a concurrently
 /// forked test child still shares the parent's exclusive lock descriptor.
 fn reopen_with(path: &Path, cwd: &Path, diagnostics: &mut Diagnostics) -> Session {
@@ -97,18 +116,26 @@ fn ids_follow_the_spec_pattern() {
 fn new_sessions_write_a_v3_header_and_a_named_file() {
     let root = temp();
     let options = open_options_session(root.path());
-    let (session, _) = open_session(&options);
+    let (mut session, _) = open_session(&options);
 
-    let file = session.file().expect("persisted session").to_path_buf();
-    assert!(session.is_persisted());
+    // A new session keeps its id and path in memory; the file appears at the
+    // first conversation message (pi's `_hasConversation` rule).
+    let file = session.file().expect("a session path").to_path_buf();
+    assert!(!file.exists(), "no file until the first message");
+    assert!(!session.is_persisted());
+    assert!(session.persists());
     let name = file.file_name().unwrap().to_string_lossy().to_string();
     assert!(name.ends_with(&format!("_{}.jsonl", session.id())));
     let timestamp = name.trim_end_matches(".jsonl");
     assert!(!timestamp.contains(':') && !timestamp.contains('.'));
     assert_eq!(name.matches('_').count(), 1);
 
+    session.append_user("hi").unwrap();
+    assert!(file.exists(), "the first message creates the file");
+    assert!(session.is_persisted());
     let lines = read_lines(&file);
-    assert_eq!(lines.len(), 1);
+    // header + the user message
+    assert_eq!(lines.len(), 2);
     assert_eq!(
         lines[0],
         json!({
@@ -257,7 +284,7 @@ fn message_entries_match_the_pi_shapes() {
 #[test]
 fn the_system_prompt_is_written_in_full_then_as_a_diff() {
     let root = temp();
-    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let mut session = open_with_message(&open_options_session(root.path()));
     let file = session.file().unwrap().to_path_buf();
 
     let read = declaration("read", "Read a file");
@@ -275,8 +302,9 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
     );
 
     let lines = read_lines(&file);
-    assert_eq!(lines.len(), 2);
-    let system = &lines[1];
+    // header, user message, system prompt
+    assert_eq!(lines.len(), 3);
+    let system = &lines[2];
     assert_eq!(system["type"], "message");
     assert_eq!(system["message"]["role"], "system");
     assert_eq!(system["message"]["content"], "");
@@ -314,7 +342,7 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
             .record_system_prompt(&first, std::slice::from_ref(&read))
             .unwrap()
     );
-    assert_eq!(read_lines(&file).len(), 2);
+    assert_eq!(read_lines(&file).len(), 3);
 
     // Only the changed section and the removed section are written.
     let second = sections(&[
@@ -327,7 +355,7 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
             .unwrap()
     );
     let lines = read_lines(&file);
-    let diff = &lines[2]["message"];
+    let diff = &lines[3]["message"];
     assert_eq!(
         diff["sections"],
         json!({ "cwd": null }),
@@ -341,7 +369,7 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
     let added = [read2.clone(), bash.clone()];
     assert!(session.record_system_prompt(&second, &added).unwrap());
     let lines = read_lines(&file);
-    let diff = &lines[3]["message"];
+    let diff = &lines[4]["message"];
     assert_eq!(diff["toolsAdded"][0]["name"], "read");
     assert_eq!(diff["toolsAdded"][0]["description"], "Read a file, v2");
     assert_eq!(diff["toolsAdded"][1]["name"], "bash");
@@ -354,7 +382,7 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
     );
     let lines = read_lines(&file);
     assert_eq!(
-        lines[4]["message"]["toolsRemoved"],
+        lines[5]["message"]["toolsRemoved"],
         json!([{ "name": "bash" }])
     );
 
@@ -376,7 +404,7 @@ fn the_system_prompt_is_written_in_full_then_as_a_diff() {
 #[test]
 fn usage_entries_match_the_pi_shape_and_add_up() {
     let root = temp();
-    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let mut session = open_with_message(&open_options_session(root.path()));
     let file = session.file().unwrap().to_path_buf();
     let cost = Cost {
         input: 3.0,
@@ -414,12 +442,13 @@ fn usage_entries_match_the_pi_shape_and_add_up() {
 
     let lines = read_lines(&file);
     assert_eq!(
-        lines[1],
+        lines[2],
         json!({
             "type": "usage",
-            "id": lines[1]["id"],
-            "parentId": null,
-            "timestamp": lines[1]["timestamp"],
+            "id": lines[2]["id"],
+            // The usage entry follows the user message the flush wrote first.
+            "parentId": lines[1]["id"],
+            "timestamp": lines[2]["timestamp"],
             "kind": "cache_warm",
             "provider": "faux",
             "model": "faux-1",
@@ -441,8 +470,8 @@ fn usage_entries_match_the_pi_shape_and_add_up() {
         })
     );
     // Each entry is incremental and the note is optional.
-    assert_eq!(lines[2]["usage"]["input"], 5);
-    assert!(lines[2].get("note").is_none());
+    assert_eq!(lines[3]["usage"]["input"], 5);
+    assert!(lines[3].get("note").is_none());
     assert_eq!(session.usage().input, 15);
     assert_eq!(session.usage().total_tokens, 28);
 
@@ -705,7 +734,7 @@ fn missing_tool_results_are_synthesized_before_the_next_message() {
 #[test]
 fn pending_assistants_are_skipped_and_unknown_types_warn_once() {
     let root = temp();
-    let (session, _) = open_session(&open_options_session(root.path()));
+    let session = open_with_message(&open_options_session(root.path()));
     let file = session.file().unwrap().to_path_buf();
     let id = session.id().to_string();
     drop(session);
@@ -816,14 +845,13 @@ fn continue_picks_the_most_recent_matching_session_without_sleeping() {
     let cwd = root.path().join("cwd");
     let other_cwd = root.path().join("other");
 
-    let older = Session::create_in(&dir, &cwd, Some("older-1"), &mut Diagnostics::new()).unwrap();
+    let older = create_with_message(&dir, &cwd, "older-1");
     let older_file = older.file().unwrap().to_path_buf();
     drop(older);
-    let newer = Session::create_in(&dir, &cwd, Some("newer-1"), &mut Diagnostics::new()).unwrap();
+    let newer = create_with_message(&dir, &cwd, "newer-1");
     let newer_file = newer.file().unwrap().to_path_buf();
     drop(newer);
-    let unrelated =
-        Session::create_in(&dir, &other_cwd, Some("other-1"), &mut Diagnostics::new()).unwrap();
+    let unrelated = create_with_message(&dir, &other_cwd, "other-1");
     let unrelated_file = unrelated.file().unwrap().to_path_buf();
     drop(unrelated);
 
@@ -855,10 +883,10 @@ fn continue_uses_the_file_name_to_break_mtime_ties() {
     let dir = root.path().join("sessions");
     let cwd = root.path().join("cwd");
 
-    let first = Session::create_in(&dir, &cwd, Some("tie-a"), &mut Diagnostics::new()).unwrap();
+    let first = create_with_message(&dir, &cwd, "tie-a");
     let first_file = first.file().unwrap().to_path_buf();
     drop(first);
-    let second = Session::create_in(&dir, &cwd, Some("tie-b"), &mut Diagnostics::new()).unwrap();
+    let second = create_with_message(&dir, &cwd, "tie-b");
     let second_file = second.file().unwrap().to_path_buf();
     drop(second);
 
@@ -909,7 +937,7 @@ fn session_looks_up_ids_by_path_full_prefix_and_reports_ambiguity() {
     let dir = root.path().join("sessions");
     let cwd = root.path().join("cwd");
 
-    let created = Session::create_in(&dir, &cwd, Some("abc-111"), &mut Diagnostics::new()).unwrap();
+    let created = create_with_message(&dir, &cwd, "abc-111");
     let created_file = created.file().unwrap().to_path_buf();
     drop(created);
 
@@ -928,7 +956,7 @@ fn session_looks_up_ids_by_path_full_prefix_and_reports_ambiguity() {
     drop(session);
 
     // Ambiguous prefix.
-    let second = Session::create_in(&dir, &cwd, Some("abc-222"), &mut Diagnostics::new()).unwrap();
+    let second = create_with_message(&dir, &cwd, "abc-222");
     drop(second);
     let err = open(&options, &mut Diagnostics::new()).unwrap_err();
     assert_eq!(err.exit_code(), 1);
@@ -939,8 +967,10 @@ fn session_looks_up_ids_by_path_full_prefix_and_reports_ambiguity() {
     // A prefix that matches nothing creates a session with that ID.
     let mut options = open_options_session(root.path());
     options.session = Some("zzz");
-    let (session, _) = open_session(&options);
+    let (mut session, _) = open_session(&options);
     assert_eq!(session.id(), "zzz");
+    // The file is created by the first message, not by naming the session.
+    session.append_user("hello").unwrap();
     assert!(session.file().unwrap().exists());
 }
 
@@ -951,8 +981,11 @@ fn session_paths_create_a_new_file_and_resolve_against_the_cwd() {
     let path = root.path().join("custom").join("s.jsonl");
     options.session = Some(path.to_str().unwrap());
 
-    let (session, _) = open_session(&options);
+    // The path is remembered; the file appears at the first message.
+    let (mut session, _) = open_session(&options);
     assert_eq!(session.file(), Some(path.as_path()));
+    assert!(!path.exists(), "no file for a session with no conversation");
+    session.append_user("hello").unwrap();
     assert!(path.exists());
     assert_eq!(read_lines(&path)[0]["type"], "session");
     assert_eq!(read_lines(&path)[0]["id"], session.id());
@@ -971,8 +1004,9 @@ fn session_id_opens_an_existing_file_or_creates_one() {
     let root = temp();
     let mut options = open_options_session(root.path());
     options.session_id = Some("fixed-1");
-    let (session, _) = open_session(&options);
+    let (mut session, _) = open_session(&options);
     let file = session.file().unwrap().to_path_buf();
+    session.append_user("hello").unwrap();
     drop(session);
 
     let (reopened, _) = open_session(&options);
@@ -988,14 +1022,68 @@ fn session_id_opens_an_existing_file_or_creates_one() {
 #[test]
 fn the_name_flag_writes_a_session_info_entry() {
     let root = temp();
-    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let mut session = open_with_message(&open_options_session(root.path()));
     let file = session.file().unwrap().to_path_buf();
     session.append_session_info("named\nsession").unwrap();
     drop(session);
 
     let lines = read_lines(&file);
-    assert_eq!(lines[1]["type"], "session_info");
-    assert_eq!(lines[1]["name"], "named session");
+    assert_eq!(lines[2]["type"], "session_info");
+    assert_eq!(lines[2]["name"], "named session");
+}
+
+#[test]
+fn a_new_session_writes_nothing_until_its_first_message() {
+    let root = temp();
+    let options = open_options_session(root.path());
+    let (mut session, _) = open_session(&options);
+    let file = session.file().expect("a path").to_path_buf();
+
+    // Setup entries alone (system prompt, model, thinking, name) stay in memory.
+    session
+        .record_system_prompt(&sections(&[("preamble", "hi")]), &[])
+        .unwrap();
+    session.append_model_change("faux", "faux-2").unwrap();
+    session.append_thinking_level_change("low").unwrap();
+    session.append_session_info("draft").unwrap();
+    drop(session);
+    assert!(!file.exists(), "no conversation, no file");
+
+    // The same file is still free for the next run: nothing was created, so
+    // `--continue` sees no session and the id is not on disk.
+    let mut options = open_options_session(root.path());
+    options.continue_session = true;
+    assert!(open(&options, &mut Diagnostics::new()).is_err());
+
+    // With a message, the setup entries are flushed ahead of it.
+    let mut session = open_with_message(&open_options_session(root.path()));
+    let file = session.file().unwrap().to_path_buf();
+    session.append_session_info("named").unwrap();
+    drop(session);
+    let lines = read_lines(&file);
+    assert_eq!(lines[0]["type"], "session");
+    assert_eq!(lines[1]["message"]["role"], "user");
+    assert_eq!(lines[2]["type"], "session_info");
+}
+
+#[test]
+fn a_tool_result_alone_does_not_create_the_file() {
+    // pi's rule names user and assistant only: a tool result is never the
+    // first thing a session legitimately holds, and flushing on it would let a
+    // stray record create a file with no conversation in it.
+    let root = temp();
+    let options = open_options_session(root.path());
+    let (mut session, _) = open_session(&options);
+    assert!(!session.is_persisted());
+    let call = ToolCall {
+        id: "call-1".to_string(),
+        name: "read".to_string(),
+        arguments: json!({}),
+    };
+    session
+        .append_tool_result(&call, "out", false, None)
+        .unwrap();
+    assert!(!session.is_persisted());
 }
 
 #[test]
@@ -1056,7 +1144,9 @@ fn the_default_session_directory_encodes_the_cwd() {
 #[test]
 fn a_second_session_on_the_same_file_fails() {
     let root = temp();
-    let (first, _) = open_session(&open_options_session(root.path()));
+    // The first session must have written its file: an unflushed session holds
+    // no lock yet, so there would be nothing for the second to fail on.
+    let first = open_with_message(&open_options_session(root.path()));
     let file = first.file().unwrap().to_path_buf();
 
     let mut options = open_options_session(root.path());
@@ -1088,7 +1178,7 @@ fn session_file_paths_are_absolute_even_with_relative_directories() {
 #[test]
 fn tool_result_details_are_persisted_for_the_ui() {
     let root = temp();
-    let (mut session, _) = open_session(&open_options_session(root.path()));
+    let mut session = open_with_message(&open_options_session(root.path()));
     let file = session.file().unwrap().to_path_buf();
     let call = ToolCall {
         id: "call-details".to_string(),
@@ -1106,10 +1196,10 @@ fn tool_result_details_are_persisted_for_the_ui() {
     drop(session);
 
     let lines = read_lines(&file);
-    assert_eq!(lines[1]["message"]["role"], "toolResult");
-    assert_eq!(lines[1]["message"]["details"]["firstChangedLine"], 1);
+    assert_eq!(lines[2]["message"]["role"], "toolResult");
+    assert_eq!(lines[2]["message"]["details"]["firstChangedLine"], 1);
     assert!(
-        lines[1]["message"]["details"]["patch"]
+        lines[2]["message"]["details"]["patch"]
             .as_str()
             .unwrap()
             .contains("@@")

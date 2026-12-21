@@ -941,7 +941,10 @@ mod tests {
         new_session(&mut base, &mut ui).unwrap();
 
         assert_ne!(base.session.id(), old_id);
-        assert!(base.session.is_persisted());
+        // A new session keeps its path and directory, and writes no file until
+        // the first conversation message lands.
+        assert!(base.session.persists());
+        assert!(!base.session.is_persisted());
         assert!(base.session.file().unwrap().starts_with(&base.session_dir));
         assert_eq!(base.request.messages.len(), 1);
         assert!(matches!(

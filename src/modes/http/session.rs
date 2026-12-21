@@ -157,6 +157,15 @@ pub struct SessionHandle {
     replay: Arc<Mutex<Replay>>,
     /// Cancelled by [`SessionHandle::close`], which ends the actor's loop.
     cancel: CancellationToken,
+    /// The file this session writes to once it has a conversation, and `None`
+    /// for `--no-session`.
+    ///
+    /// A new session is not on disk until its first message, so the catalog
+    /// needs this to list it — and to know the path it will have.
+    pub file: Option<PathBuf>,
+    /// The session's name at startup, so a live session the catalog has no file
+    /// for still paints its name.
+    pub name: Option<String>,
 }
 
 impl SessionHandle {
@@ -393,6 +402,13 @@ impl Registry {
     }
 }
 
+/// What the actor reports once it has prepared its session.
+struct Started {
+    id: String,
+    file: Option<PathBuf>,
+    name: Option<String>,
+}
+
 /// How a session should be prepared.
 pub struct Open<'a> {
     pub cli: &'a Cli,
@@ -464,6 +480,11 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
                     }
                 };
                 let id = base.session.id().to_string();
+                let started = Started {
+                    id: id.clone(),
+                    file: base.session.file().map(Path::to_path_buf),
+                    name: crate::session::latest_name(base.session.entries()).map(str::to_string),
+                };
                 let out = SessionOutput {
                     events: actor_events,
                     running: actor_running.clone(),
@@ -472,7 +493,7 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
                     pending: actor_pending.clone(),
                     replay: actor_replay.clone(),
                 };
-                let _ = ready.send(Ok(id.clone()));
+                let _ = ready.send(Ok(started));
 
                 let mut source = Requests {
                     rx,
@@ -510,8 +531,8 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
         )));
     }
 
-    let id = match started.await {
-        Ok(Ok(id)) => id,
+    let started = match started.await {
+        Ok(Ok(started)) => started,
         Ok(Err(err)) => return Err(err),
         Err(_) => {
             return Err(AppError::runtime(
@@ -521,7 +542,7 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
     };
 
     let handle = SessionHandle {
-        id,
+        id: started.id,
         cwd: handle_cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
         sender: commands,
         events,
@@ -531,6 +552,8 @@ pub async fn start(registry: &Registry, open: Open<'_>) -> Result<SessionHandle,
         evicted,
         replay,
         cancel,
+        file: started.file,
+        name: started.name,
     };
     registry.insert(handle.clone());
     Ok(handle)
@@ -736,6 +759,8 @@ mod tests {
             evicted: Arc::new(AtomicBool::new(false)),
             replay: Arc::new(Mutex::new(Replay::default())),
             cancel: CancellationToken::new(),
+            file: None,
+            name: None,
         }
     }
 

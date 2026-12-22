@@ -13,10 +13,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Preview } from "@/components/FilePanel";
+import { FileDocument } from "@/components/FileDocument";
 import { DiffPanel } from "@/components/GitPanel";
 import { TerminalPanel } from "@/components/TerminalPanel";
-import { MarkdownBody } from "@/components/MarkdownBody";
-import { highlight, isHighlighted } from "@/lib/highlight";
 import { resolveDocLink } from "@/lib/links";
 import type { DocTab, FileTree } from "@/hooks/useFileTree";
 import type { GitState } from "@/hooks/useGit";
@@ -29,9 +28,15 @@ function hasPreview(tree: FileTree): boolean {
 /** One linked document: the text of a file reached by following a link. */
 function LinkedDoc({
   doc,
+  cwd,
+  onMention,
   onFollow,
 }: {
   doc: DocTab;
+  /** The project the file belongs to, which is what a download names. */
+  cwd: string;
+  /** Write a file reference into the composer's draft. */
+  onMention?: (path: string, isDir: boolean) => void;
   /**
    * Follow a link the document contains, resolved against this document.
    * Returns true when the link was a file of the project and is being opened.
@@ -52,44 +57,20 @@ function LinkedDoc({
   if (!file) {
     return null;
   }
-  if (file.kind === "binary") {
-    return (
-      <p className="file-note">
-        {file.path} is a binary file ({file.size} bytes). picro shows text previews
-        only.
-      </p>
-    );
-  }
-  const text = file.text ?? "";
-  if (file.language === "markdown") {
-    return (
-      <div className="file-preview">
-        <MarkdownBody
-          text={text}
-          onFollowLink={(href) => {
-            // Only a link that names a file of this project is ours; an
-            // external address is left to the browser's new tab.
-            if (!resolveDocLink(doc.path, href)) {
-              return false;
-            }
-            return onFollow(doc.path, href);
-          }}
-        />
-      </div>
-    );
-  }
-  const language = file.language;
-  const html = language && isHighlighted(language) ? highlight(text, language) : null;
   return (
-    <div className="file-preview">
-      <pre className="file-code">
-        {html ? (
-          <code dangerouslySetInnerHTML={{ __html: html }} />
-        ) : (
-          <code>{text}</code>
-        )}
-      </pre>
-    </div>
+    <FileDocument
+      file={file}
+      cwd={cwd}
+      onMention={onMention}
+      onFollowLink={(href) => {
+        // Only a link that names a file of this project is ours; an external
+        // address is left to the browser's new tab.
+        if (!resolveDocLink(doc.path, href)) {
+          return false;
+        }
+        return onFollow(doc.path, href);
+      }}
+    />
   );
 }
 
@@ -109,6 +90,8 @@ type Tab = {
 
 export function RightPanel({
   tree,
+  cwd,
+  onMention,
   git,
   terminalCwd,
   terminalOpen,
@@ -116,6 +99,10 @@ export function RightPanel({
   width,
 }: {
   tree: FileTree;
+  /** The project the previewed files belong to, which is what a download names. */
+  cwd: string;
+  /** Write a file reference into the composer's draft. */
+  onMention?: (path: string, isDir: boolean) => void;
   /**
    * The Git state, whose selected file opens as a diff tab. A build without
    * Git passes a state whose `selected` never becomes a path, so no tab is
@@ -181,7 +168,7 @@ export function RightPanel({
       onClose: tree.closePreview,
       // The preview names the document it is showing, so the link resolves
       // against that path rather than a second guess at it.
-      content: <Preview tree={tree} onFollowLink={followLink} />,
+      content: <Preview tree={tree} cwd={cwd} onMention={onMention} onFollowLink={followLink} />,
     });
   }
   for (const doc of tree.docs) {
@@ -191,7 +178,7 @@ export function RightPanel({
       title: doc.path,
       close: "Close",
       onClose: () => tree.closeDoc(doc.path),
-      content: <LinkedDoc doc={doc} onFollow={followLink} />,
+      content: <LinkedDoc doc={doc} cwd={cwd} onMention={onMention} onFollow={followLink} />,
     });
   }
   if (git && diffPath) {

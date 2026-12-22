@@ -281,10 +281,16 @@ function Shell({
     catalog.refresh();
   }, [session.sessionId, active, catalog]);
 
-  // The two dividers. Each drag is a delta from where the handle was, clamped
-  // so neither pane can be dragged to nothing or push the chat off screen; the
-  // keyboard moves the same handle by whole steps. The stored sizes are clamped
-  // again on render, so a window that shrank cannot leave a pane off screen.
+  // Put a file reference in the composer, wherever the gesture came from: the
+  // tree's `@` button, or the same button in the preview's status bar.
+  const mentionFile = (path: string, isDir: boolean) => {
+    // The mention carries its own trailing space, so two references in a row are
+    // two tokens. The box then takes the keyboard, which is what makes the
+    // button usable without a second click.
+    box.insert(atMention(path, isDir));
+    box.focus();
+  };
+
   const filesEnabled = capabilities.supports("files");
   const rightOpen =
     Boolean(files.preview || files.previewError || files.loadingPreview) ||
@@ -297,6 +303,10 @@ function Shell({
   const rightWidth =
     layout.rightWidth === null ? null : clampRightWidth(layout.rightWidth, viewport.width);
 
+  // The two dividers. Each drag is a delta from where the handle was, clamped
+  // so neither pane can be dragged to nothing or push the chat off screen; the
+  // keyboard moves the same handle by whole steps. The stored sizes are clamped
+  // again on render, so a window that shrank cannot leave a pane off screen.
   const dragSessions = (value: number) => {
     layout.setSessionsHeight(clampSessionsHeight(value, viewport.height));
   };
@@ -350,13 +360,7 @@ function Shell({
           <FilePanel
             tree={files}
             cwd={project.cwd}
-            onMention={(path, isDir) => {
-              // The mention carries its own trailing space, so two references in
-              // a row are two tokens. The box then takes the keyboard, which is
-              // what makes the button usable without a second click.
-              box.insert(atMention(path, isDir));
-              box.focus();
-            }}
+            onMention={mentionFile}
           />
         ) : null}
         {gitEnabled ? <GitPanel git={git} /> : null}
@@ -407,6 +411,8 @@ function Shell({
       ) : null}
       <RightPanel
         tree={files}
+        cwd={project.cwd}
+        onMention={mentionFile}
         git={gitEnabled ? git : undefined}
         terminalCwd={project.cwd}
         terminalOpen={terminalOpen && terminalEnabled}

@@ -1929,6 +1929,55 @@ code {
   color: var(--error);
 }
 
+/* A file in the right panel: the status bar above, the document below. */
+
+.file-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+/* The bar above a preview: what the file is, and what to do with it. */
+
+.file-status {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 0.5rem;
+  padding: 0.3rem 0.5rem 0.3rem 0.9rem;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.file-status-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--foreground);
+  font-family: var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-status-meta {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* The actions sit at the far end of the bar, away from the name they act on. */
+.file-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin-left: auto;
+}
+
+.file-status-actions .file-action {
+  text-decoration: none;
+}
+
 .file-preview {
   flex: 1;
   min-height: 0;

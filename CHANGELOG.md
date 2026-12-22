@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Web UI 文件预览上方加一条状态栏（对齐 pi-web 的 `file-viewer-toolbar`）：显示文件路径、类型 / 行数 / 大小（二进制文件显示 `binary · 大小`），右侧是 `@` 引用按钮和下载按钮。`@` 把路径写入输入框并把光标交给输入框，下载直接链到 `/api/files/...?kind=download`，由浏览器自己存盘。链接打开的文档页签也有同一条栏。
+
 ### Changed
 
 - 会话列表改为单遍流式读取：catalog 与 `/resume` 只看一个会话文件里的 name / 首条用户消息 / 消息数，不再把整个文件解析成 `Vec<Entry>` 的 JSON 树；`read_header` 只读到第一行，不再整文件读入。`/api/sessions/:id` 用一次读取同时拿到 header 和 entries。

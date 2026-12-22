@@ -722,17 +722,18 @@ pub struct ContextQuery {
 /// `GET /api/sessions`: every session, grouped by project.
 ///
 /// Reading the catalog touches the filesystem for every session file, so it runs
-/// on the blocking pool rather than stalling the server's runtime.
+/// on the blocking pool rather than stalling the server's runtime. Files that
+/// have not changed since the last poll are answered from the cache: the page
+/// asks every five seconds, and a session file only changes when somebody talks
+/// to it.
 pub async fn sessions(
     State(state): State<AppState>,
     Query(query): Query<SessionsQuery>,
 ) -> Response {
-    let agent_dir = state.agent_dir.clone();
-    let extra = state.cli.session_dir.clone();
     let summary = query.wants_summary();
+    let scanning = state.clone();
 
-    let catalog =
-        tokio::task::spawn_blocking(move || catalog::scan(&agent_dir, extra.as_deref())).await;
+    let catalog = tokio::task::spawn_blocking(move || scanning.catalog()).await;
 
     let catalog = match catalog {
         Ok(catalog) => catalog,
@@ -744,13 +745,19 @@ pub async fn sessions(
         }
     };
 
-    // Sessions with a live actor are merged in: a session created through the
-    // API is on disk already, but this keeps a running one listed even if its
-    // file is momentarily unreadable.
+    // Sessions with a live actor are merged in. A new session writes no file
+    // until its first conversation message, so a live actor whose file is not
+    // on disk yet is listed from the handle: the sidebar still has to show the
+    // session the page just opened.
     let live = state.sessions.ids();
     let running = state.sessions.running();
+    let on_disk = catalog
+        .sessions
+        .iter()
+        .map(|session| session.id.clone())
+        .collect::<Vec<_>>();
 
-    let sessions = catalog
+    let mut sessions = catalog
         .sessions
         .iter()
         .map(|session| {
@@ -769,6 +776,33 @@ pub async fn sessions(
             value
         })
         .collect::<Vec<_>>();
+
+    for id in &live {
+        if on_disk.contains(id) {
+            continue;
+        }
+        let Some(handle) = state.sessions.get(id) else {
+            continue;
+        };
+        let info = catalog::SessionInfo::live_unwritten(
+            id,
+            handle.file.clone().unwrap_or_default(),
+            &handle.cwd.display().to_string(),
+            handle.name.as_deref(),
+        );
+        let mut value = if summary {
+            info.to_summary_json()
+        } else {
+            info.to_json()
+        };
+        if let Value::Object(map) = &mut value {
+            map.insert("running".to_string(), Value::Bool(running.contains(id)));
+            map.insert("live".to_string(), Value::Bool(true));
+            // Not on disk yet: the page knows the row is a session it opened.
+            map.insert("transient".to_string(), Value::Bool(true));
+        }
+        sessions.insert(0, value);
+    }
 
     let broken = catalog
         .broken
@@ -950,7 +984,7 @@ struct Stored {
 
 /// Find a stored session by id, with the working directory its header records.
 fn resolve_stored(state: &AppState, id: &str, code: &'static str) -> Result<Stored, Response> {
-    let catalog = catalog::scan(&state.agent_dir, state.cli.session_dir.as_deref());
+    let catalog = state.catalog();
     if let Some(session) = catalog.sessions.iter().find(|session| session.id == id) {
         return Ok(Stored {
             path: session.path.clone(),

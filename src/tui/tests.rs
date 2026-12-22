@@ -105,7 +105,7 @@ fn initial_view_has_startup_summary_empty_editor_and_status() {
     let (text, cursor) = snapshot(&ui, 80, 10);
     let rows = rows(&text);
 
-    assert!(text.contains("picro v0.2.1  openai/gpt-5.1  thinking=medium"));
+    assert!(text.contains("picro v0.2.2  openai/gpt-5.1  thinking=medium"));
     assert!(text.contains("cwd: /work"));
     assert!(text.contains("session: s1  in-memory"));
     assert!(text.contains("resources: AGENTS.md, 0 skills, 0 prompts"));
@@ -140,7 +140,7 @@ fn quiet_startup_true_keeps_only_the_header() {
         ui.push(LineKind::Startup, line);
     }
     let (text, _) = snapshot(&ui, 80, 10);
-    assert!(text.contains("picro v0.2.1  openai/gpt-5.1  thinking=medium"));
+    assert!(text.contains("picro v0.2.2  openai/gpt-5.1  thinking=medium"));
     assert!(!text.contains("cwd: /work"));
     assert!(!text.contains(SHORTCUT_HINT));
 }
@@ -163,7 +163,7 @@ fn quiet_startup_header_keeps_the_header_and_the_hint() {
         ui.push(LineKind::Startup, line);
     }
     let (text, _) = snapshot(&ui, 80, 10);
-    assert!(text.contains("picro v0.2.1  openai/gpt-5.1  thinking=medium"));
+    assert!(text.contains("picro v0.2.2  openai/gpt-5.1  thinking=medium"));
     assert!(!text.contains("cwd: /work"));
     assert!(text.contains("Ctrl+O"));
     assert!(text.contains("Ctrl+T"));
@@ -2034,7 +2034,7 @@ fn fullscreen_narrow_layout_keeps_the_header_footer_and_editor_apart() {
 
     let header = frame
         .iter()
-        .position(|row| row.starts_with("picro v0.2.1"))
+        .position(|row| row.starts_with("picro v0.2.2"))
         .expect("header is rendered");
     let editor_top = frame
         .iter()
@@ -2189,7 +2189,7 @@ fn fullscreen_header_and_resources_are_rendered_from_the_startup_info() {
     let mut ui = FullscreenScenario::Startup.state();
     let (text, _) = fullscreen_snapshot(&mut ui, 80, 24);
     let rows = rows(&text);
-    assert_eq!(rows[0], "picro v0.2.1  openai/gpt-5.1  thinking=medium");
+    assert_eq!(rows[0], "picro v0.2.2  openai/gpt-5.1  thinking=medium");
     assert_eq!(rows[1], startup::HEADER_HINT);
     assert_eq!(rows[2], "▸ resources: AGENTS.md, 2 skills, 3 prompts");
     // The header is part of the document and is separated from the dock.
@@ -2309,7 +2309,7 @@ fn startup_replay_shows_the_restored_history_of_an_existing_session() {
     replay_startup_history(&mut ui, &session);
 
     let text = fullscreen_text(&ui, 80);
-    assert!(text.contains("picro v0.2.1"), "the header is kept\n{text}");
+    assert!(text.contains("picro v0.2.2"), "the header is kept\n{text}");
     assert!(text.contains("List the files."), "{text}");
     assert!(text.contains("Running ls."), "{text}");
     assert!(
@@ -2353,7 +2353,7 @@ fn inline_replay_keeps_the_startup_lines_and_shows_the_tail_of_history() {
     assert_eq!(
         lines
             .iter()
-            .filter(|line| line.contains("picro v0.2.1"))
+            .filter(|line| line.contains("picro v0.2.2"))
             .count(),
         1,
         "the startup header is emitted once"

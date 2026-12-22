@@ -6,14 +6,15 @@
 //! the normal result of a crash in the middle of an append.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
+use serde_json::Value;
 
 use crate::error::AppError;
 
-use super::entry::{Entry, SessionHeader};
+use super::entry::{Entry, SessionHeader, SessionMessage};
 
 /// An exclusively locked session file opened for appending.
 #[derive(Debug)]
@@ -127,37 +128,248 @@ pub fn parse_entries(text: &str) -> Vec<Entry> {
 /// tolerance pi applies when reading.
 pub fn parse_header(text: &str) -> Option<SessionHeader> {
     for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
+        match classify_header_line(line) {
+            HeaderLine::Header(header) => return Some(header),
+            HeaderLine::Skip => continue,
+            HeaderLine::NotHeader => return None,
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value.get("type").and_then(|kind| kind.as_str()) != Some("session") {
-            return None;
-        }
-        return serde_json::from_value::<SessionHeader>(value)
-            .ok()
-            .filter(SessionHeader::is_valid);
     }
     None
 }
 
-/// Read a session file without locking; used for discovery.
-pub fn read_entries(path: &Path) -> Result<Vec<Entry>, AppError> {
-    let text = std::fs::read_to_string(path).map_err(|err| {
+/// Read a session file's header and entries in one pass.
+///
+/// A reader that needs both — the detail page needs the header for the listing
+/// facts and the entries for the window — must not read the file twice: the
+/// second read costs the whole file again for a header that was already in the
+/// first one.
+pub fn read_session(path: &Path) -> Result<(SessionHeader, Vec<Entry>), AppError> {
+    let text = read_text(path)?;
+    let header = parse_header(&text).ok_or_else(|| {
         AppError::runtime(format!(
-            "cannot read the session file {}: {err}",
+            "the file has no session header: {}",
             path.display()
         ))
     })?;
-    Ok(parse_entries(&text))
+    Ok((header, parse_entries(&text)))
 }
 
 /// Read a session header without locking; discovery is best effort.
+///
+/// Only as many lines as it takes to reach the header are read: everything
+/// after it is conversation, which says nothing about which session this is.
 pub fn read_header(path: &Path) -> Option<SessionHeader> {
-    let text = std::fs::read_to_string(path).ok()?;
-    parse_header(&text)
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        match classify_header_line(&line) {
+            HeaderLine::Header(header) => return Some(header),
+            HeaderLine::Skip => continue,
+            HeaderLine::NotHeader => return None,
+        }
+    }
+}
+
+/// A whole session file as text; the caller keeps the entries it parses.
+fn read_text(path: &Path) -> Result<String, AppError> {
+    std::fs::read_to_string(path).map_err(|err| unreadable(path, err))
+}
+
+fn unreadable(path: &Path, err: std::io::Error) -> AppError {
+    AppError::runtime(format!(
+        "cannot read the session file {}: {err}",
+        path.display()
+    ))
+}
+
+/// What one line of a session file says about being its header.
+enum HeaderLine {
+    /// The session header.
+    Header(SessionHeader),
+    /// Blank or malformed: a later line may still be the header.
+    Skip,
+    /// A JSON document that is not a session header.
+    NotHeader,
+}
+
+fn classify_header_line(line: &str) -> HeaderLine {
+    if line.trim().is_empty() {
+        return HeaderLine::Skip;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return HeaderLine::Skip;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("session") {
+        return HeaderLine::NotHeader;
+    }
+    match serde_json::from_value::<SessionHeader>(value)
+        .ok()
+        .filter(SessionHeader::is_valid)
+    {
+        Some(header) => HeaderLine::Header(header),
+        None => HeaderLine::NotHeader,
+    }
+}
+
+/// What a listing shows of a session file.
+///
+/// The Web UI's catalog and the terminal's `/resume` both show the newest name,
+/// the first user message and how many messages a session holds. A long session
+/// is tens of megabytes of message bodies, and none of them is shown twice, so
+/// the file is streamed line by line and only these facts survive it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOverview {
+    pub id: String,
+    pub cwd: String,
+    /// The header's timestamp: when the session started.
+    pub created: String,
+    /// Latest `session_info` name, when the session has one.
+    pub name: Option<String>,
+    /// First user message, flattened to one line and cut to `width` characters.
+    pub first_user_message: Option<String>,
+    pub message_count: usize,
+}
+
+impl SessionOverview {
+    /// Read `path` once, keeping only the facts a listing shows.
+    ///
+    /// Each line is parsed and dropped before the next one is read, so a pass
+    /// needs one line of memory rather than the whole file's entry tree.
+    pub fn read(path: &Path, width: usize) -> Result<Self, AppError> {
+        let file = File::open(path).map_err(|err| unreadable(path, err))?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut header = None;
+        let mut tally = Tally::new(width);
+        loop {
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|err| unreadable(path, err))?;
+            if read == 0 {
+                break;
+            }
+            if header.is_none() {
+                match classify_header_line(&line) {
+                    HeaderLine::Header(found) => header = Some(found),
+                    HeaderLine::Skip => {}
+                    HeaderLine::NotHeader => {
+                        return Err(AppError::runtime(format!(
+                            "the session header is not valid: {}",
+                            path.display()
+                        )));
+                    }
+                }
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<Entry>(&line) {
+                // A second header line is not an entry; `parse_entries` skips
+                // it too, so both reads of a file agree on what it holds.
+                if entry.entry_type != "session" {
+                    tally.push(&entry);
+                }
+            }
+        }
+        let header = header.ok_or_else(|| {
+            AppError::runtime(format!(
+                "the file has no session header: {}",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            id: header.id,
+            cwd: header.cwd,
+            created: header.timestamp,
+            name: tally.name,
+            first_user_message: tally.first_user_message,
+            message_count: tally.message_count,
+        })
+    }
+
+    /// Gather the same facts from entries that were parsed for another reason.
+    ///
+    /// The detail page reads a session file whole to cut a window out of it; it
+    /// takes the listing facts from that parse instead of reading the file again.
+    pub fn from_entries(header: &SessionHeader, entries: &[Entry], width: usize) -> Self {
+        let mut tally = Tally::new(width);
+        for entry in entries {
+            tally.push(entry);
+        }
+        Self {
+            id: header.id.clone(),
+            cwd: header.cwd.clone(),
+            created: header.timestamp.clone(),
+            name: tally.name,
+            first_user_message: tally.first_user_message,
+            message_count: tally.message_count,
+        }
+    }
+}
+
+/// Running total of the facts a listing shows, fed one entry at a time.
+struct Tally {
+    width: usize,
+    name: Option<String>,
+    first_user_message: Option<String>,
+    message_count: usize,
+}
+
+impl Tally {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            name: None,
+            first_user_message: None,
+            message_count: 0,
+        }
+    }
+
+    fn push(&mut self, entry: &Entry) {
+        // The newest name wins: renaming a session appends a `session_info`
+        // entry, so the first one is the stale one.
+        if entry.entry_type == "session_info" {
+            self.name = entry
+                .data
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        let Some(message) = entry.message() else {
+            return;
+        };
+        if message.counted() {
+            self.message_count += 1;
+        }
+        if self.first_user_message.is_none() {
+            if let SessionMessage::User { content, .. } = &message {
+                let text = flatten(&content.text(), self.width);
+                if !text.is_empty() {
+                    self.first_user_message = Some(text);
+                }
+            }
+        }
+    }
+}
+
+/// One line, trimmed, cut to `width` characters.
+fn flatten(text: &str, width: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= width {
+        text
+    } else {
+        let mut truncated = text
+            .chars()
+            .take(width.saturating_sub(1))
+            .collect::<String>();
+        truncated.push('…');
+        truncated
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +428,134 @@ mod tests {
     fn a_non_session_document_has_no_header() {
         assert!(parse_header(r#"{"type":"message","id":"1"}"#).is_none());
         assert!(parse_header("{ broken\n").is_none());
+    }
+
+    #[test]
+    fn a_header_is_read_from_the_top_of_the_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        // A long conversation below the header: the header is the first line,
+        // and nothing after it changes what `read_header` answers.
+        let mut text =
+            String::from(r#"{"type":"session","version":3,"id":"x","timestamp":"t","cwd":"/w"}"#);
+        text.push('\n');
+        text.push_str("{ broken\n");
+        for index in 0..100 {
+            text.push_str(&format!(
+                "{{\"type\":\"message\",\"id\":\"{index}\",\"parentId\":null,\"timestamp\":\"t\",\"message\":{{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}}}\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+
+        let header = read_header(&path).expect("a header");
+        assert_eq!(header.id, "x");
+        assert_eq!(header.cwd, "/w");
+    }
+
+    #[test]
+    fn the_overview_matches_a_full_parse_of_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut text =
+            String::from(r#"{"type":"session","version":3,"id":"x","timestamp":"t","cwd":"/w"}"#);
+        text.push('\n');
+        // Two names: the newer one wins, which is what the sidebar shows.
+        text.push_str(
+            "{\"type\":\"session_info\",\"id\":\"i1\",\"parentId\":null,\"timestamp\":\"t\",\"name\":\"old name\"}\n",
+        );
+        text.push_str(
+            "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"t\",\"message\":{\"role\":\"user\",\"content\":\"  first\\n  message \",\"timestamp\":1}}\n",
+        );
+        text.push_str(
+            "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":\"t\",\"message\":{\"role\":\"system\",\"content\":\"ignored\"}}\n",
+        );
+        text.push_str(
+            "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\",\"timestamp\":\"t\",\"message\":{\"role\":\"unknown-role\"}}\n",
+        );
+        text.push_str(
+            "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":\"m3\",\"timestamp\":\"t\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"timestamp\":2}}\n",
+        );
+        text.push_str(
+            "{\"type\":\"session_info\",\"id\":\"i2\",\"parentId\":\"m4\",\"timestamp\":\"t\",\"name\":\"new name\"}\n",
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let overview = SessionOverview::read(&path, 80).unwrap();
+        assert_eq!(overview.id, "x");
+        assert_eq!(overview.cwd, "/w");
+        assert_eq!(overview.created, "t");
+        assert_eq!(overview.name.as_deref(), Some("new name"));
+        assert_eq!(
+            overview.first_user_message.as_deref(),
+            Some("first message")
+        );
+        // The system message and the unknown role are not messages the
+        // transcript can render, so the count leaves them out.
+        assert_eq!(overview.message_count, 2);
+
+        // What the streaming pass found is what parsing the whole file finds.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let header = parse_header(&text).unwrap();
+        let entries = parse_entries(&text);
+        let parsed = SessionOverview::from_entries(&header, &entries, 80);
+        assert_eq!(parsed, overview);
+    }
+
+    #[test]
+    fn the_overview_cuts_a_long_first_message_to_the_label_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.jsonl");
+        let mut text =
+            String::from(r#"{"type":"session","version":3,"id":"x","timestamp":"t","cwd":"/w"}"#);
+        text.push('\n');
+        text.push_str(&format!(
+            "{{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"t\",\"message\":{{\"role\":\"user\",\"content\":\"{}\",\"timestamp\":1}}}}\n",
+            "x".repeat(300)
+        ));
+        std::fs::write(&path, text).unwrap();
+
+        let overview = SessionOverview::read(&path, 60).unwrap();
+        let first = overview.first_user_message.unwrap();
+        assert_eq!(first.chars().count(), 60);
+        assert!(first.ends_with('…'));
+    }
+
+    #[test]
+    fn an_unreadable_session_has_no_overview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.jsonl");
+        std::fs::write(&path, "not json\n").unwrap();
+        assert!(SessionOverview::read(&path, 80).is_err());
+
+        let path = dir.path().join("missing.jsonl");
+        assert!(SessionOverview::read(&path, 80).is_err());
+    }
+
+    #[test]
+    fn one_read_gives_both_the_header_and_the_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"session","version":3,"id":"x","timestamp":"t","cwd":"/w"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","parentId":null,"timestamp":"t","message":{"role":"user","content":"hi","timestamp":1}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let (header, entries) = read_session(&path).unwrap();
+        assert_eq!(header.id, "x");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "m1");
+
+        // A file without a header is an error that names what is missing.
+        let broken = dir.path().join("broken.jsonl");
+        std::fs::write(&broken, "not json\n").unwrap();
+        let error = read_session(&broken).unwrap_err().to_string();
+        assert!(error.contains("header"), "{error}");
     }
 
     #[test]

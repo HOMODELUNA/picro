@@ -981,9 +981,28 @@ fn new_session_and_switch_session_rebind_the_host() {
     let agent = agent_dir();
     let sessions = tempfile::tempdir().expect("session dir");
     let cli = persistent_cli(agent.path(), sessions.path());
-    let (result, records) = serve(
+    // One prompt, so the first session gets a file: a new session writes
+    // nothing until its first conversation message.
+    let provider = FauxProvider::new(vec![
+        StreamEvent::TextDelta {
+            index: 0,
+            delta: "hello back".to_string(),
+        },
+        StreamEvent::TextEnd {
+            index: 0,
+            text: "hello back".to_string(),
+        },
+        StreamEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: Usage::default(),
+            response_model: None,
+        },
+    ]);
+    let (result, records) = serve_with(
         &cli,
-        r#"{"id":"a","type":"get_state"}
+        &provider,
+        r#"{"id":"p","type":"prompt","message":"hello"}
+{"id":"a","type":"get_state"}
 {"id":"b","type":"new_session"}
 {"id":"c","type":"get_state"}
 {"id":"d","type":"set_session_name","name":"first"}
@@ -992,23 +1011,23 @@ fn new_session_and_switch_session_rebind_the_host() {
     );
     assert_eq!(result.expect("clean exit"), 0);
     let created = responses(&records);
-    let first_id = created[0]["data"]["sessionId"]
+    let first_id = created[1]["data"]["sessionId"]
         .as_str()
         .unwrap()
         .to_string();
-    let first_file = created[0]["data"]["sessionFile"]
+    let first_file = created[1]["data"]["sessionFile"]
         .as_str()
         .unwrap()
         .to_string();
 
-    assert_eq!(created[1]["success"], json!(true));
-    assert_eq!(created[1]["data"]["cancelled"], json!(false));
-    let second_id = created[2]["data"]["sessionId"]
+    assert_eq!(created[2]["success"], json!(true));
+    assert_eq!(created[2]["data"]["cancelled"], json!(false));
+    let second_id = created[3]["data"]["sessionId"]
         .as_str()
         .unwrap()
         .to_string();
     assert_ne!(first_id, second_id, "a new session has a new id");
-    assert_eq!(created[2]["data"]["messageCount"], json!(0));
+    assert_eq!(created[3]["data"]["messageCount"], json!(0));
 
     // The previous session is now switchable by path and by id.
     let provider = FauxProvider::new(Vec::new());
@@ -1026,7 +1045,8 @@ fn new_session_and_switch_session_rebind_the_host() {
     assert_eq!(switched[1]["data"]["sessionId"], json!(first_id));
     assert_eq!(switched[2]["success"], json!(true));
     assert_eq!(switched[2]["data"]["sessionId"], json!(first_id));
-    assert_eq!(switched[2]["data"]["totalMessages"], json!(0));
+    // The prompt and the reply the file was created with.
+    assert_eq!(switched[2]["data"]["totalMessages"], json!(2));
     assert!(switched[2]["data"]["contextUsage"]["contextWindow"].is_number());
 
     let _ = second_id;

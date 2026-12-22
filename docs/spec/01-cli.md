@@ -164,6 +164,7 @@ picro --mode http [--host 127.0.0.1] [--port 30141] [--webui-assets <dir>]
 - 每个会话一个独立 actor 任务，同一会话同时只运行一轮；多个 SSE 客户端都会收到事件。
 - 事件流以注释行开头，随后是 `connected`，空闲时每 30 秒一个 `heartbeat`。
 - 客户端断开 SSE 不取消正在运行的 turn；落后的客户端收到 `session_ended` 后重连。
+- `GET /api/sessions` 会补上「有 live actor 但尚未落盘」的新会话（`transient: true`、`messageCount: 0`），侧边栏因此能显示刚在页面打开、还没发消息的会话。
 - 事件带 `seq` 与 `sessionId`；pi-web 不消费的 `turn_start`、`turn_end`、`entry_appended` 不下发。
 - `!command` 的 `bash_execution_update` 在 SSE 上翻译为 pi-web 读取的 `bash_output`（`{command, output, exitCode, cancelled}`），输出是完整的一条，不做增量分块。
 - `prompt` 的 `message` 可以是 `/<name> [args]`：`/skill:<name>` 展开为 `SKILL.md` 全文（未知 skill 返回 `400` + `prompt_rejected`），已加载的 prompt template 按 9.8 的替换规则展开；其余以 `/` 开头、或含换行的消息按原样发送。展开在控制层完成，TUI、RPC 与 HTTP 得到同一条用户消息。

@@ -6,7 +6,7 @@
  * server declined must say why, not show an empty box.
  */
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -435,6 +435,70 @@ describe("the file panel", () => {
 
     const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
     expect(tabs.filter((label) => label === "docs/guide.md").length).toBe(1);
+  });
+
+  it("says what the previewed file is above it, with a mention and a download", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
+    await screen.findByRole("heading", { name: "Hello" });
+
+    // The bar sits above the document and names it: path, language, lines, size.
+    const panel = screen.getByRole("complementary", { name: "Panel" });
+    const bar = panel.querySelector(".file-status") as HTMLElement;
+    expect(bar).toBeTruthy();
+    expect(bar.textContent).toContain("README.md");
+    expect(bar.textContent).toContain("markdown");
+    expect(bar.textContent).toContain("5 lines");
+    expect(bar.textContent).toContain("26 B");
+    const preview = panel.querySelector(".file-preview") as HTMLElement;
+    expect(
+      bar.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // The download is a plain link into the file API, under the project the
+    // tree shows, so the browser saves the bytes itself. The tree row offers
+    // the same two actions, so the panel's own are the ones asked for here.
+    const download = within(panel).getByRole("link", { name: "Download README.md" });
+    expect(download.getAttribute("href")).toBe(
+      "/api/files/README.md?kind=download&cwd=%2Fwork%2Fproject",
+    );
+    expect(download.getAttribute("download")).toBe("README.md");
+
+    // The `@` button writes the path into the composer, which then has the
+    // keyboard: one press is the whole gesture.
+    await user.click(within(panel).getByRole("button", { name: "Mention README.md" }));
+    const box = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    expect(box.value).toBe("@README.md ");
+    expect(document.activeElement).toBe(box);
+  });
+
+  it("keeps the status bar over a binary file, which cannot be previewed", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "blob.bin" }));
+    await screen.findByText(/is a binary file \(4 bytes\)/);
+
+    const panel = screen.getByRole("complementary", { name: "Panel" });
+    const bar = panel.querySelector(".file-status") as HTMLElement;
+    expect(bar.textContent).toContain("binary · 4 B");
+    expect(within(panel).getByRole("link", { name: "Download blob.bin" })).toBeTruthy();
+  });
+
+  it("says a document opened from a link carries the same bar", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
+    await user.click(await screen.findByRole("link", { name: "the guide" }));
+    await screen.findByRole("heading", { name: "The guide" });
+
+    const download = screen.getByRole("link", { name: "Download docs/guide.md" });
+    expect(download.getAttribute("href")).toBe(
+      "/api/files/docs/guide.md?kind=download&cwd=%2Fwork%2Fproject",
+    );
   });
 
   it("does not exist when the build lacks the file explorer", async () => {

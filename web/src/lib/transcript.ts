@@ -413,20 +413,179 @@ export function toolCards(transcript: Transcript): Record<string, ToolCard> {
   return cards;
 }
 
-/** The ids of every tool call an assistant message names, in order. */
-export function calledToolIds(messages: AgentMessage[], streaming: AssistantMessage | null): string[] {
-  const ids: string[] = [];
-  for (const message of streaming ? [...messages, streaming] : messages) {
-    if (message.role !== "assistant") {
-      continue;
+/**
+ * One row of the transcript.
+ *
+ * A user message, a piece of the agent's thinking, a tool call, and a stretch of
+ * the agent's text are four different things that happened, so each is its own
+ * row at the same level as the others — not a block buried inside the assistant
+ * message that happened to carry it. A reply that thinks, calls a tool, reads
+ * the result and answers again therefore reads as four rows, and each can be
+ * styled, collapsed or copied on its own.
+ */
+export type Entry =
+  | { kind: "user"; key: string; text: string }
+  | { kind: "reply"; key: string; text: string; tail?: boolean }
+  | { kind: "thinking"; key: string; text: string; tail?: boolean }
+  | { kind: "tool"; key: string; card: ToolCard }
+  | {
+      kind: "bash";
+      key: string;
+      command: string;
+      output: string;
+      exitCode: number | null;
+      cancelled: boolean;
     }
-    for (const block of message.content) {
-      if (block.type === "toolCall" && block.id && !ids.includes(block.id)) {
-        ids.push(block.id);
+  | { kind: "note"; key: string; text: string; failed?: boolean; tail?: boolean }
+  | { kind: "cursor"; key: string };
+
+/**
+ * The card for one call: the live or stored card, with the call's own name and
+ * arguments filled in.
+ *
+ * A card built from a stored `toolResult` has the outcome but not what was
+ * asked, which is in the call itself; without this the reopened card would lose
+ * its summary line.
+ */
+function callCard(
+  cards: Record<string, ToolCard>,
+  call: Extract<ContentBlock, { type: "toolCall" }>,
+): ToolCard {
+  const known = cards[call.id];
+  return {
+    ...known,
+    toolCallId: call.id,
+    toolName: known?.toolName || call.name,
+    args: known?.args ?? call.arguments,
+    isError: known?.isError ?? false,
+    done: known?.done ?? false,
+  };
+}
+
+/**
+ * How an assistant message ended, when that is worth saying on its own.
+ *
+ * A reply with neither text nor a tool call is not nothing: it stopped, failed,
+ * or ended silently, and each of those has a sentence of its own.
+ */
+function replyNotes(message: AssistantMessage, streaming: boolean): string[] {
+  const content = Array.isArray(message.content) ? message.content : [];
+  const notes: string[] = [];
+  if (message.stopReason === "aborted") {
+    notes.push("The reply was stopped.");
+  } else if (message.stopReason === "error" || message.errorMessage) {
+    notes.push(message.errorMessage ?? "The provider returned an error.");
+  } else if (
+    !streaming &&
+    !content.some(
+      (block) => (block.type === "text" && block.text.trim()) || block.type === "toolCall",
+    )
+  ) {
+    notes.push("The reply ended without text.");
+  }
+  return notes;
+}
+
+/** Whether a note is a failure, which the page colours differently. */
+function noteFailed(message: AssistantMessage): boolean {
+  return (
+    message.stopReason !== "aborted" &&
+    (message.stopReason === "error" || Boolean(message.errorMessage))
+  );
+}
+
+/**
+ * Every row of the transcript, in the order the run produced them.
+ *
+ * The rows are flat: the transcript has no containing "assistant message" element
+ * for a thinking segment and a tool call to be bound into, because they are not
+ * one thing. A stored history and a live stream both come through here, so a
+ * reopened session reads in the same order as the run that produced it.
+ */
+export function transcriptEntries(transcript: Transcript): Entry[] {
+  const cards = toolCards(transcript);
+  const entries: Entry[] = [];
+  const named = new Set<string>();
+
+  const pushReply = (message: AssistantMessage, prefix: string, streaming: boolean) => {
+    const content = Array.isArray(message.content) ? message.content : [];
+    let tail: { kind: "reply" | "thinking" | "note"; tail?: boolean } | null = null;
+    content.forEach((block, index) => {
+      const key = `${prefix}-b${index}`;
+      if (block.type === "thinking" && block.thinking) {
+        const entry: Entry = { kind: "thinking", key, text: block.thinking };
+        entries.push(entry);
+        tail = entry;
+      } else if (block.type === "text" && block.text) {
+        const entry: Entry = { kind: "reply", key, text: block.text };
+        entries.push(entry);
+        tail = entry;
+      } else if (block.type === "toolCall" && block.id !== "") {
+        // A call is only renderable once its end named it; a card keyed by an
+        // empty id would be indistinguishable from the next one.
+        named.add(block.id);
+        entries.push({ kind: "tool", key: `${prefix}-c${index}`, card: callCard(cards, block) });
+        tail = null;
+      }
+    });
+    for (const [index, text] of replyNotes(message, streaming).entries()) {
+      const entry: Entry = {
+        kind: "note",
+        key: `${prefix}-n${index}`,
+        text,
+        failed: noteFailed(message),
+      };
+      entries.push(entry);
+      tail = entry;
+    }
+    if (streaming) {
+      // The caret sits on the last row of a reply that is still arriving. An
+      // empty start has no row of its own yet, so the caret gets one.
+      if (tail) {
+        tail.tail = true;
+      } else {
+        entries.push({ kind: "cursor", key: `${prefix}-cursor` });
       }
     }
+  };
+
+  transcript.messages.forEach((message, index) => {
+    const prefix = `m${index}`;
+    if (message.role === "user") {
+      entries.push({ kind: "user", key: prefix, text: message.content });
+    } else if (message.role === "assistant") {
+      pushReply(message, prefix, false);
+    } else if (message.role === "bashExecution") {
+      entries.push({
+        kind: "bash",
+        key: prefix,
+        command: message.command,
+        output: message.output,
+        exitCode: message.exitCode ?? null,
+        cancelled: message.cancelled ?? false,
+      });
+    }
+    // A `toolResult` is folded into its card's row above, so it is not a row of
+    // its own.
+  });
+
+  if (transcript.streaming) {
+    pushReply(transcript.streaming, "streaming", true);
   }
-  return ids;
+
+  // A call the stream reported whose reply has not named it yet: its row still
+  // belongs in the transcript, at the end where it happened.
+  for (const id of transcript.toolOrder) {
+    if (named.has(id)) {
+      continue;
+    }
+    const card = cards[id] ?? transcript.tools[id];
+    if (card) {
+      entries.push({ kind: "tool", key: `orphan-${id}`, card });
+    }
+  }
+
+  return entries;
 }
 
 /** Attach a tool result message's outcome to its card. */

@@ -322,11 +322,20 @@ pub struct AssistantRecord<'a> {
 }
 
 /// One open session: file-backed with an exclusive lock, or in memory.
+///
+/// A new session is not written to disk until its first conversation message
+/// arrives (`user` or `assistant`), mirroring pi's `_persist` / `_hasConversation`:
+/// opening the interactive UI and quitting without typing anything leaves no
+/// session file behind, and no resume hint to print.
 #[derive(Debug)]
 pub struct Session {
     id: String,
     cwd: PathBuf,
     header: SessionHeader,
+    /// The file this session writes to. `None` only for `--no-session`.
+    ///
+    /// While `store` is `None` and this is `Some`, the session is "unflushed":
+    /// its entries live in memory and the file does not exist yet.
     file: Option<PathBuf>,
     store: Option<Store>,
     entries: Vec<Entry>,
@@ -376,6 +385,29 @@ impl Session {
         diagnostics: &mut Diagnostics,
     ) -> Result<Self, AppError> {
         let path = paths::resolve_against(path, cwd);
+
+        // A path that does not exist yet is a new session: `Store::open` would
+        // create the file and write a header straight away, which is what makes
+        // an empty run leave a file. Keep it in memory until the first message.
+        if !path.exists() {
+            let id = match preferred_id {
+                Some(id) => {
+                    validate_id(id)?;
+                    id.to_string()
+                }
+                None => new_session_id(),
+            };
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    AppError::runtime(format!(
+                        "cannot create the session directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            return Self::new_at(&path, cwd, &id, diagnostics);
+        }
+
         let (mut store, text) = Store::open(&path)?;
 
         if text.is_empty() {
@@ -431,7 +463,11 @@ impl Session {
         ))
     }
 
-    /// Create a session file `<dir>/<timestamp>_<id>.jsonl`.
+    /// Create a session whose file is `<dir>/<timestamp>_<id>.jsonl`.
+    ///
+    /// The file itself is written on the first conversation message, not here:
+    /// a run that quits without chatting leaves nothing behind (pi's
+    /// `_hasConversation` rule).
     pub fn create_in(
         dir: &Path,
         cwd: &Path,
@@ -446,7 +482,7 @@ impl Session {
             None => new_session_id(),
         };
         let path = dir.join(session_file_name(&now_iso(), &id));
-        Self::open_file(&path, cwd, Some(&id), diagnostics)
+        Self::new_at(&path, cwd, &id, diagnostics)
     }
 
     fn from_entries(
@@ -557,12 +593,97 @@ impl Session {
     }
 
     /// Absolute session file path; `None` for in-memory sessions.
+    ///
+    /// A new session that has not been written yet still reports its path: the
+    /// file is where the first message will land, and `PI_SESSION_FILE` should
+    /// name the same file the tools will see. Use [`Self::is_persisted`] to ask
+    /// whether it exists on disk.
     pub fn file(&self) -> Option<&Path> {
         self.file.as_deref()
     }
 
+    /// Whether the session file exists on disk (as opposed to `--no-session` or
+    /// a new session with no conversation yet).
     pub fn is_persisted(&self) -> bool {
         self.store.is_some()
+    }
+
+    /// Whether this session will be written to disk once it has content.
+    ///
+    /// True for every session except `--no-session`: a new session has a path
+    /// and will create it on the first conversation message.
+    pub fn persists(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Whether the in-memory entries of a not-yet-written session contain a
+    /// conversation message.
+    ///
+    /// pi's rule: setup entries alone (model, thinking level, system prompt)
+    /// stay in memory; the file appears at the first user or assistant message.
+    /// Starting at the user message keeps the prompt on disk even when the
+    /// first turn never completes.
+    fn has_conversation(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry.message(),
+                Some(SessionMessage::User { .. }) | Some(SessionMessage::Assistant { .. })
+            )
+        })
+    }
+
+    /// Create the file and write the header plus every in-memory entry.
+    ///
+    /// Called when the first conversation message is appended to a session that
+    /// has not been flushed. Nothing is written until then, which is what keeps
+    /// a quit-without-chatting run from leaving a file behind.
+    fn flush_new_session(&mut self) -> Result<(), AppError> {
+        let Some(path) = self.file.clone() else {
+            return Ok(());
+        };
+        let (mut store, _existing) = Store::open(&path)?;
+        let header = serde_json::to_string(&self.header)
+            .map_err(|err| AppError::runtime(format!("cannot encode the session header: {err}")))?;
+        store.append_line(&header)?;
+        for entry in &self.entries {
+            let line = serde_json::to_string(entry).map_err(|err| {
+                AppError::runtime(format!("cannot encode the session entry: {err}"))
+            })?;
+            store.append_line(&line)?;
+        }
+        self.store = Some(store);
+        Ok(())
+    }
+
+    /// Open `path` for a session the user named but that does not exist yet.
+    ///
+    /// The file is not created here: `open_file` would write a header straight
+    /// away. Instead the path is remembered and the header stays in memory until
+    /// the first conversation message flushes it.
+    fn new_at(
+        path: &Path,
+        cwd: &Path,
+        id: &str,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Self, AppError> {
+        validate_id(id)?;
+        let header = SessionHeader::new(id, cwd.to_string_lossy(), now_iso());
+        let mut session = Self {
+            id: id.to_string(),
+            cwd: cwd.to_path_buf(),
+            header,
+            file: Some(path.to_path_buf()),
+            store: None,
+            entries: Vec::new(),
+            by_id: BTreeMap::new(),
+            leaf_id: None,
+            history: Vec::new(),
+            usage: SessionUsage::default(),
+            system_sections: BTreeMap::new(),
+            tools: BTreeMap::new(),
+        };
+        session.refresh_context(diagnostics);
+        Ok(session)
     }
 
     /// Provider messages restored before this run started.
@@ -625,17 +746,25 @@ impl Session {
             data,
         );
 
-        if let Some(store) = self.store.as_mut() {
-            let line = serde_json::to_string(&entry).map_err(|err| {
-                AppError::runtime(format!("cannot encode the session entry: {err}"))
-            })?;
-            store.append_line(&line)?;
-        }
-
         let id = entry.id.clone();
         self.by_id.insert(id.clone(), self.entries.len());
         self.leaf_id = Some(id.clone());
         self.entries.push(entry);
+
+        // A session that has a path but no store yet is not on disk. The first
+        // conversation message (`user` or `assistant`) creates the file and
+        // writes the header plus every entry accumulated so far; setup entries
+        // alone (system prompt, model change, name) never do, so a run that
+        // quits without chatting leaves no file behind.
+        if let Some(store) = self.store.as_mut() {
+            let last = self.entries.last().expect("the entry was just pushed");
+            let line = serde_json::to_string(last).map_err(|err| {
+                AppError::runtime(format!("cannot encode the session entry: {err}"))
+            })?;
+            store.append_line(&line)?;
+        } else if self.file.is_some() && self.has_conversation() {
+            self.flush_new_session()?;
+        }
         Ok(id)
     }
 

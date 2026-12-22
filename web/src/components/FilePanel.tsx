@@ -15,22 +15,30 @@
  * file reference, and a file (not a folder) also offers a download of its own
  * bytes. Both are hidden until hover or keyboard focus so the tree stays a tree,
  * and both are real buttons: a pointer is not the only way to reach them.
+ *
+ * The previewed file carries the same two actions in its own status bar (see
+ * `FileDocument`), because the file on screen is the one being named.
  */
 
 import { useState } from "react";
 
 import { fileDownloadUrl } from "@/api/client";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { FileDocument } from "@/components/FileDocument";
 import { describe } from "@/hooks/useAgentSession";
 import { nameOf, parentOf, type FileTree } from "@/hooks/useFileTree";
-import { highlight, isHighlighted } from "@/lib/highlight";
 
 /** Render the file being previewed the way its type deserves. */
 export function Preview({
   tree,
+  cwd,
+  onMention,
   onFollowLink,
 }: {
   tree: FileTree;
+  /** The project the file belongs to, which is what a download names. */
+  cwd: string;
+  /** Write a file reference into the composer's draft. */
+  onMention?: (path: string, isDir: boolean) => void;
   /**
    * Follow a link inside the document. A previewed README's `docs/guide.md` is
    * a file of the project: opening it here keeps the reader in the panel
@@ -53,43 +61,15 @@ export function Preview({
   if (!file) {
     return <p className="file-note">Choose a file to preview it.</p>;
   }
-  if (file.kind === "binary") {
-    return (
-      <p className="file-note">
-        {file.path} is a binary file ({file.size} bytes). picro shows text previews
-        only.
-      </p>
-    );
-  }
-
-  const text = file.text ?? "";
-  // Markdown is rendered; everything else keeps its whitespace, which is what a
-  // source file needs.
-  if (file.language === "markdown") {
-    return (
-      <div className="file-preview">
-        <MarkdownBody
-          text={text}
-          onFollowLink={
-            onFollowLink ? (href) => onFollowLink(file.path, href) : undefined
-          }
-        />
-      </div>
-    );
-  }
-
-  const language = file.language;
-  const html = language && isHighlighted(language) ? highlight(text, language) : null;
   return (
-    <div className="file-preview">
-      <pre className="file-code">
-        {html ? (
-          <code dangerouslySetInnerHTML={{ __html: html }} />
-        ) : (
-          <code>{text}</code>
-        )}
-      </pre>
-    </div>
+    <FileDocument
+      file={file}
+      cwd={cwd}
+      onMention={onMention}
+      onFollowLink={
+        onFollowLink ? (href) => onFollowLink(file.path, href) : undefined
+      }
+    />
   );
 }
 

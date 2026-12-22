@@ -34,9 +34,7 @@ pub struct Window {
 
 /// Read a session file and its window.
 pub fn load(path: &Path, before: Option<&str>, limit: usize) -> Result<Loaded, String> {
-    let header =
-        store::read_header(path).ok_or_else(|| "the file has no session header".to_string())?;
-    let entries = store::read_entries(path).map_err(|err| err.to_string())?;
+    let (header, entries) = store::read_session(path).map_err(|err| err.to_string())?;
     let info = catalog::info_from(path, &header, &entries);
     let window = window(&entries, before, limit);
     Ok(Loaded {

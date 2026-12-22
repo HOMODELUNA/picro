@@ -85,7 +85,8 @@ v1 必须读取并容忍、但不生成：
 ### 10.6 写入
 
 - 追加写：打开 `O_APPEND`，每条 entry 一次 `write_all`。
-- 启动时写 header。如果文件已存在，只追加。
+- 新会话启动时不落盘：header、system prompt、model/thinking 变更、名称等 setup 条目只留在内存，直到第一条对话消息（`user` 或 `assistant`）到来时才创建文件并把这些条目一次性写入（与 pi 的 `_hasConversation` 规则一致）。因此空跑一次 TUI（进入后不输入就退出）不产生会话文件，也就不会打印恢复提示；`--session`/`--session-id` 指定了尚不存在的路径/ID 时同样如此。`--no-session` 永不落盘。
+- 已存在的文件：只追加。
 - 崩溃恢复：忽略最后一行不完整 JSON。不要重写文件。
 - 并发：对同一会话文件使用独占文件锁（`flock`/`fs2`）。第二个进程必须返回错误并退出，避免交错写。
 - `/name` 写 `session_info`。

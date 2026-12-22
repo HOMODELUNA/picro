@@ -287,7 +287,7 @@ describe("the chat page", () => {
     SERVER.emit({ type: "message_end", message: { role: "user", content: "only once" } });
 
     await waitFor(() => expect(screen.getAllByText("only once").length).toBe(1));
-    expect(document.querySelectorAll(".message-user").length).toBe(1);
+    expect(document.querySelectorAll(".entry-user").length).toBe(1);
   });
 
   it("puts the session id in the URL so a refresh reopens it", async () => {
@@ -352,7 +352,7 @@ describe("the chat page", () => {
     expect(compact?.customInstructions).toBe("focus on the parser");
     // Nothing went to the model: a command is not a prompt.
     expect(sentCommands().some((body) => body.type === "prompt")).toBe(false);
-    expect(document.querySelectorAll(".message-user").length).toBe(0);
+    expect(document.querySelectorAll(".entry-user").length).toBe(0);
   });
 
   it("runs a !command as a shell command and shows its output", async () => {
@@ -371,7 +371,7 @@ describe("the chat page", () => {
 
     SERVER.emit({ type: "bash_output", command: "echo hello", output: "hello\n", exitCode: 0 });
     await waitFor(() => expect(screen.getByText("hello")).toBeTruthy());
-    expect(document.querySelector(".message-bash")?.textContent).toContain("$ echo hello");
+    expect(document.querySelector(".entry-bash")?.textContent).toContain("$ echo hello");
 
     // Two bangs are the same run without the context.
     await user.type(composer, "!!git status{Enter}");
@@ -527,6 +527,108 @@ describe("the chat page", () => {
     expect(screen.getByText("7 ms")).toBeTruthy();
   });
 
+  it("expands a multi-line command from the command itself", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "build it{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    // A command that is several lines: the header shows only its first line, and
+    // that short form is itself the control — no separate button on its own row.
+    const command = "for f in src/*.rs; do\n  echo $f\ndone";
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command },
+    });
+
+    const summary = await waitFor(() => {
+      const node = document.querySelector(".tool-summary-open") as HTMLElement;
+      if (!node) throw new Error("no command summary yet");
+      return node;
+    });
+    expect(summary.textContent).toBe("for f in src/*.rs; do …");
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    // Nothing of the command's later lines is on screen yet.
+    expect(screen.queryByText(/echo \$f/)).toBeNull();
+    // No button of its own on a separate row: the command is the only control
+    // for the command, beside the one that toggles the output.
+    const buttons = [...document.querySelectorAll(".tool-card button")];
+    expect(buttons.map((button) => button.className)).toEqual([
+      "tool-toggle",
+      "tool-summary tool-summary-open",
+    ]);
+
+    await user.click(summary);
+    expect(summary.getAttribute("aria-expanded")).toBe("true");
+    expect(summary.textContent).toBe(command);
+
+    await user.click(summary);
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    expect(summary.textContent).toBe("for f in src/*.rs; do …");
+  });
+
+  it("offers a one-line command that runs past the header line to expand", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "grep it{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    // One line, but longer than the header has room for: the header cuts it and
+    // the card offers the whole command, the same as for a multi-line one.
+    const command = `grep -n ${'"x"'.repeat(80)} src/main.rs`;
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command },
+    });
+
+    const summary = await waitFor(() => {
+      const node = document.querySelector(".tool-summary-open") as HTMLElement;
+      if (!node) throw new Error("no summary yet");
+      return node;
+    });
+    expect(summary.textContent?.endsWith("…")).toBe(true);
+    expect(summary.textContent).not.toBe(command);
+    // The whole command is one hover away even before it is opened.
+    expect(summary.getAttribute("title")).toBe(command);
+
+    await user.click(summary);
+    expect(summary.textContent).toBe(command);
+    expect(summary.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("does not offer a command disclosure for a one-line command", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "list it{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "ls -la" },
+    });
+
+    expect(await screen.findByText("ls -la")).toBeTruthy();
+    // The header already shows all of it, so there is nothing to disclose: it is
+    // plain text, not a control.
+    expect(document.querySelector(".tool-summary-open")).toBeNull();
+    expect(document.querySelector(".tool-summary")?.tagName).toBe("SPAN");
+  });
+
   it("shows tool output as plain text instead of rendering markdown", async () => {
     const user = userEvent.setup();
     render(<App />);
@@ -611,8 +713,12 @@ describe("the chat page", () => {
     const text = scroll.textContent ?? "";
     expect(text.indexOf("Before the call.")).toBeLessThan(text.indexOf("read"));
     expect(text.indexOf("read")).toBeLessThan(text.indexOf("After the call."));
-    expect(document.querySelectorAll(".message-assistant .tool-card").length).toBe(1);
-    expect(document.querySelector(".chat-scroll > .tool-cards")).toBeNull();
+    // The card is a row of its own, at the level of the replies around it, not
+    // a block hidden inside the assistant message that asked for it.
+    expect(document.querySelectorAll(".entry-tool .tool-card").length).toBe(1);
+    expect(document.querySelector(".entry-tool")?.parentElement?.className).toBe(
+      "chat-transcript",
+    );
   });
 
   it("keeps each tool card between the text blocks that surround it", async () => {
@@ -657,16 +763,62 @@ describe("the chat page", () => {
     }
 
     await screen.findByText("Second step.");
-    const body = document.querySelector(".message-assistant .message-body");
-    expect(body).toBeTruthy();
-    const textOf = (body as HTMLElement).textContent ?? "";
+    const transcript = document.querySelector(".chat-transcript") as HTMLElement;
+    expect(transcript).toBeTruthy();
+    // The four kinds of row are siblings: nothing is nested inside anything else.
+    expect([...transcript.children].map((row) => row.className)).toEqual([
+      "entry entry-thinking",
+      "entry entry-reply",
+      "entry entry-tool",
+      "entry entry-tool",
+      "entry entry-reply",
+    ]);
+    const textOf = transcript.textContent ?? "";
+    expect(textOf.indexOf("Show thinking")).toBeLessThan(textOf.indexOf("First step."));
     expect(textOf.indexOf("First step.")).toBeLessThan(textOf.indexOf("read"));
     expect(textOf.indexOf("read")).toBeLessThan(textOf.indexOf("bash"));
     expect(textOf.indexOf("bash")).toBeLessThan(textOf.indexOf("Second step."));
-    expect(textOf.indexOf("Show thinking")).toBeLessThan(textOf.indexOf("First step."));
-    // The cards are inside the reply, not in a separate pile below it.
-    expect(document.querySelectorAll(".message-assistant .tool-card").length).toBe(2);
-    expect(document.querySelector(".chat-scroll > .tool-cards")).toBeNull();
+    expect(document.querySelectorAll(".chat-transcript > * .tool-card").length).toBe(2);
+    expect(document.querySelectorAll(".entry-tool").length).toBe(2);
+  });
+
+  it("previews a collapsed thinking segment with its opening sentences", async () => {
+    const user = userEvent.setup();
+
+    // A stored session whose reply reasons before it answers.
+    const reasoning =
+      "The tests fail on the empty file. Let me read the manifest first. Then I will know which parser to use.";
+    SERVER.sessionMessages = [
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: reasoning },
+          { type: "text", text: "Here is the answer." },
+        ],
+        stopReason: "stop",
+      },
+    ];
+    window.history.replaceState(null, "", "/sessions/session-1");
+    render(<App />);
+
+    // The row is collapsed, and shows the first two sentences beside the button:
+    // a reader can tell whether this is the reasoning they want before opening it.
+    const head = await waitFor(() => {
+      const node = document.querySelector(".entry-thinking .thinking-head");
+      if (!node) throw new Error("no thinking row yet");
+      return node as HTMLElement;
+    });
+    expect(head.textContent).toBe(
+      "Show thinkingThe tests fail on the empty file. Let me read the manifest first.",
+    );
+    expect(head.getAttribute("aria-expanded")).toBe("false");
+    // The rest of the reasoning is not on screen until the row is opened.
+    expect(screen.queryByText(/which parser to use/)).toBeNull();
+
+    await user.click(head);
+    expect(head.getAttribute("aria-expanded")).toBe("true");
+    expect(head.textContent).toBe("Hide thinking");
+    expect(await screen.findByText(/which parser to use/)).toBeTruthy();
   });
 
   it("says when the event stream dropped and clears the warning once it reconnects", async () => {

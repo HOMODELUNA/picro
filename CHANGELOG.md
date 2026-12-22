@@ -7,6 +7,28 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
+自 0.2.1 起的变更：Web UI 聊天记录改成同级行、思考段预览、工具卡长命令展开，文件预览加状态栏，文件树与 Git 面板之间加分割线；会话列表流式读取与两个修复。
+
+### Added
+
+- Web UI 文件树与 Git 面板之间加可调节的水平分割线：Git 面板不再固定 `max-height: 40%`，默认按内容高度（不超 `defaultGitHeight`），拖动后高度存入 `localStorage` 的 `gitHeight`，与 sessions 分割线共用同一套上下限（三段各至少 96px）。
+- Web UI 文件预览上方加一条状态栏（对齐 pi-web 的 `file-viewer-toolbar`）：显示文件路径、类型 / 行数 / 大小（二进制文件显示 `binary · 大小`），右侧是 `@` 引用按钮和下载按钮。`@` 把路径写入输入框并把光标交给输入框，下载直接链到 `/api/files/...?kind=download`，由浏览器自己存盘。链接打开的文档页签也有同一条栏。
+
+### Changed
+
+- Web UI 工具卡片支持展开查看完整参数：当 `bash` 等工具的参数量超过卡片头部能显示的一行（多行命令，或单行超过 120 字符）时，头部只显示截断形式（加省略号，并带 `title`）；**截断后的命令本身就是开关**（不另占一行），点击展开成完整内容、再点收起；不超一行的参数是普通文本，不可点。参数摘要与截断判定抽到 `lib/tool-args.ts`。
+- Web UI 收起的思考行现在带预览：`Show thinking` 后面接该思考段前两句（`lib/thinking.ts` 的 `thinkingPreview`），单行截断，超长加省略号；展开后恢复为 `Hide thinking`。终端转义序列和控制换行会被压成一行。
+- Web UI 聊天记录改为扁平的同级行：用户输入、agent 思考、工具调用、agent 输出现在是 `.chat-transcript` 下四个同级的 `.entry-*` 行，不再包在一个 `.message-assistant` 里（之前思考段和工具卡片嵌在 assistant 消息体内）。`lib/transcript.ts` 新增 `transcriptEntries()`，把消息历史与流式内容统一展开成行（包括孤立的工具调用、停止/出错/空回复的提示行，以及流式光标所在的行）。
+- 会话列表改为单遍流式读取：catalog 与 `/resume` 只看一个会话文件里的 name / 首条用户消息 / 消息数，不再把整个文件解析成 `Vec<Entry>` 的 JSON 树；`read_header` 只读到第一行，不再整文件读入。`/api/sessions/:id` 用一次读取同时拿到 header 和 entries。
+- catalog 按 `(path, mtime, size)` 缓存 `SessionInfo`：文件没变时（前端每 5 秒轮询一次，19 个会话 17 MB）只做一次 `stat`，不重读；删除的文件会同时从缓存里移除。
+
+### Fixed
+
+- 命令行 TUI 进入后不输入就退出也会留下会话文件（并打印恢复提示）：新会话现在只在第一条对话消息（`user`/`assistant`）到来时才创建文件，setup 条目（system prompt、模型、名称）此前只留在内存（与 pi 的 `_hasConversation` 规则一致）。空跑不再生成会话、不再打印 `To resume this session:`。
+- `GET /api/sessions` 补上「有 live actor 但尚未落盘」的新会话（`transient: true`），Web UI 侧边栏仍能显示刚打开、还没发言的会话。
+
 ## [0.2.1] - 2026-12-19
 
 自 0.2.0 起的变更：TUI 的模型与会话选择改为菜单，Web UI 修两处交互问题。

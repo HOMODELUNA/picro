@@ -13,6 +13,7 @@
 
 import type { GitState } from "@/hooks/useGit";
 import type { WorktreeList } from "@/api/types";
+import type React from "react";
 
 /** The badge letter and a human label for a change's status. */
 const STATUS: Record<string, { letter: string; label: string }> = {
@@ -82,11 +83,28 @@ function Worktrees({
   );
 }
 
-export function GitPanel({ git }: { git: GitState }) {
+export function GitPanel({
+  git,
+  height,
+  ref,
+}: {
+  git: GitState;
+  /** The height the user dragged this pane to, or `null` for the CSS default. */
+  height?: number | null;
+  /** The element, for the divider above it to measure where the pane ends. */
+  ref?: React.Ref<HTMLElement>;
+}) {
   const status = git.status;
 
   return (
-    <section className="git-panel" aria-label="Git">
+    <section
+      className="git-panel"
+      aria-label="Git"
+      ref={ref}
+      // A dragged height wins over the CSS cap: the divider already clamped it
+      // against the panes that share the column.
+      style={height ? { height: `${height}px`, maxHeight: "none" } : undefined}
+    >
       <div className="git-panel-head">
         <h2>Git</h2>
         {status?.isGitRepository ? (

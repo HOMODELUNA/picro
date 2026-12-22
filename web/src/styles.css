@@ -321,39 +321,69 @@ code {
   color: var(--warn);
 }
 
-/* Messages */
+/* Transcript rows.
 
-.message {
-  margin: 0 0 1rem;
+   The user's messages, the agent's thinking, its tool calls and its answers are
+   four different events, so they are four sibling rows at the same level — no
+   row nests inside another. Each is a block of its own, spaced the same way, so
+   a turn reads as a stack rather than as a reply with things hidden inside it. */
+
+.chat-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.entry {
+  margin: 0;
   border-radius: 0.65rem;
 }
 
-.message-body {
+.entry-user {
   padding: 0.85rem 1rem;
-}
-
-.message-user {
-  background: var(--user-bg);
   border: 1px solid var(--accent-dim);
+  background: var(--user-bg);
 }
 
-.message-assistant {
-  background: var(--surface);
+/* The agent's answer is the only row that is not a container: it is a run of
+   Markdown, and a card around every paragraph would be noise. */
+.entry-reply {
+  padding: 0 0.15rem;
+}
+
+.entry-thinking {
+  padding: 0.35rem 0 0.35rem 0.75rem;
+  border-left: 2px solid var(--border);
+}
+
+.entry-tool {
   border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface-2);
+  overflow: hidden;
 }
 
-.message-aborted,
-.message-error {
-  border-color: #4a2a2e;
-}
-
-.message-bash {
+.entry-bash {
   padding: 0.6rem 0.85rem;
   border: 1px dashed var(--border);
   background: var(--surface-2);
 }
 
-.message-label {
+.entry-note {
+  padding: 0 0.15rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.entry-note-error {
+  color: var(--error);
+}
+
+.entry-cursor {
+  padding: 0 0.15rem;
+}
+
+.bash-command {
   color: var(--accent);
   font-family: var(--mono);
   font-size: 0.78rem;
@@ -366,16 +396,6 @@ code {
   font-family: var(--mono);
   font-size: 0.78rem;
   white-space: pre-wrap;
-}
-
-.message-note {
-  margin: 0.5rem 0 0;
-  color: var(--muted);
-  font-size: 0.82rem;
-}
-
-.message-note-error {
-  color: var(--error);
 }
 
 /* A streaming reply's caret, so a pause never looks like the end. */
@@ -398,22 +418,41 @@ code {
 
 /* Thinking */
 
-.thinking {
-  margin: 0 0 0.75rem;
-  border-left: 2px solid var(--border);
-  padding-left: 0.75rem;
-}
-
+/* The head is one line: the toggle, then the opening of the reasoning filling
+   whatever the row has left. A long preview is cut with an ellipsis rather than
+   wrapped, so every collapsed segment is the same height. */
 .thinking-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  width: 100%;
   padding: 0;
   border: 0;
   background: none;
   color: var(--muted);
   font-size: 0.78rem;
+  text-align: left;
 }
 
 .thinking-head:hover {
   color: var(--accent);
+}
+
+.thinking-label {
+  flex: none;
+}
+
+.thinking-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thinking-head:hover .thinking-preview {
+  color: inherit;
 }
 
 /* Markdown */
@@ -560,23 +599,17 @@ code {
 
 /* Tool cards */
 
-.tool-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  margin: 0 0 0.75rem;
-}
-
-/* A card inside a reply sits between the blocks that surround it. */
-.message-body .tool-cards:last-child {
-  margin-bottom: 0;
-}
-
 .tool-card {
   border: 1px solid var(--border);
   border-radius: 0.5rem;
   background: var(--surface-2);
   overflow: hidden;
+}
+
+/* A card is the whole of its row: the row's frame would be a second box. */
+.entry-tool .tool-card {
+  border: 0;
+  border-radius: 0;
 }
 
 .tool-failed {

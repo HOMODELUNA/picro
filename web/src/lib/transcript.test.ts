@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import type { AgentWireEvent, AssistantMessage } from "../api/types";
 import {
-  calledToolIds,
   emptyTranscript,
   isRenderable,
   normaliseMessage,
@@ -10,6 +9,7 @@ import {
   reduce,
   toolCards,
   toolOutputText,
+  transcriptEntries,
 } from "./transcript";
 
 function assistant(content: AssistantMessage["content"], stopReason = "stop"): AssistantMessage {
@@ -258,29 +258,173 @@ describe("toolCards", () => {
     expect(cards.c1.durationMs).toBe(5);
   });
 
-  it("names every call in the order the replies made them", () => {
-    const messages = [
-      {
+});
+
+describe("transcriptEntries", () => {
+  it("gives the four kinds of event one flat list of siblings", () => {
+    // A turn: the user asks, the agent thinks, calls a tool, and answers. The
+    // four are rows of one list — no row nests inside another.
+    const state = {
+      ...emptyTranscript(),
+      messages: [
+        { role: "user" as const, content: "what is in main?" },
+        {
+          role: "assistant" as const,
+          content: [
+            { type: "thinking" as const, thinking: "I should read it" },
+            { type: "toolCall" as const, id: "t1", name: "read", arguments: { path: "main.rs" } },
+          ],
+          stopReason: "toolUse",
+        },
+        {
+          role: "toolResult" as const,
+          toolCallId: "t1",
+          toolName: "read",
+          content: [{ type: "text", text: "fn main() {}" }],
+          isError: false,
+        },
+        {
+          role: "assistant" as const,
+          content: [{ type: "text" as const, text: "It is the entry point." }],
+          stopReason: "stop",
+        },
+      ],
+    };
+
+    const entries = transcriptEntries(state);
+    expect(entries.map((entry) => entry.kind)).toEqual([
+      "user",
+      "thinking",
+      "tool",
+      "reply",
+    ]);
+    // The tool row carries the call's outcome, folded in from its `toolResult`.
+    const tool = entries[2];
+    expect(tool.kind === "tool" && toolOutputText(tool.card.result)).toBe("fn main() {}");
+    expect(tool.kind === "tool" && tool.card.args).toEqual({ path: "main.rs" });
+  });
+
+  it("keeps one row per block, in the order the provider streamed them", () => {
+    const state = {
+      ...emptyTranscript(),
+      messages: [
+        {
+          role: "assistant" as const,
+          content: [
+            { type: "text" as const, text: "first" },
+            { type: "toolCall" as const, id: "c1", name: "read", arguments: {} },
+            { type: "thinking" as const, thinking: "hmm" },
+            { type: "text" as const, text: "second" },
+          ],
+          stopReason: "stop",
+        },
+      ],
+    };
+    expect(transcriptEntries(state).map((entry) => entry.kind)).toEqual([
+      "reply",
+      "tool",
+      "thinking",
+      "reply",
+    ]);
+  });
+
+  it("puts the caret on the last row of a reply still arriving", () => {
+    const streaming = {
+      ...emptyTranscript(),
+      streaming: {
         role: "assistant" as const,
         content: [
-          { type: "text" as const, text: "one" },
-          { type: "toolCall" as const, id: "a", name: "read", arguments: {} },
-          { type: "toolCall" as const, id: "b", name: "bash", arguments: {} },
+          { type: "thinking" as const, thinking: "weighing" },
+          { type: "text" as const, text: "half an" },
         ],
       },
-      {
-        role: "assistant" as const,
-        content: [{ type: "toolCall" as const, id: "c", name: "read", arguments: {} }],
-      },
-    ];
-    expect(calledToolIds(messages, null)).toEqual(["a", "b", "c"]);
-    // The streaming reply's own calls count too: their cards are already drawn.
-    expect(
-      calledToolIds(messages, {
+    };
+    const entries = transcriptEntries(streaming);
+    expect(entries.map((entry) => entry.kind)).toEqual(["thinking", "reply"]);
+    expect(entries[1].kind === "reply" && entries[1].tail).toBe(true);
+    expect(entries[0].kind === "thinking" && entries[0].tail).toBeUndefined();
+
+    // A stream that has produced no block yet still shows the caret.
+    const empty = transcriptEntries({
+      ...emptyTranscript(),
+      streaming: { role: "assistant", content: [] },
+    });
+    expect(empty.map((entry) => entry.kind)).toEqual(["cursor"]);
+  });
+
+  it("says how a reply ended when it produced nothing to read", () => {
+    const aborted = transcriptEntries({
+      ...emptyTranscript(),
+      messages: [{ role: "assistant", content: [], stopReason: "aborted" }],
+    });
+    expect(aborted).toEqual([
+      { kind: "note", key: "m0-n0", text: "The reply was stopped.", failed: false },
+    ]);
+
+    const failed = transcriptEntries({
+      ...emptyTranscript(),
+      messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "boom" }],
+    });
+    expect(failed).toEqual([
+      { kind: "note", key: "m0-n0", text: "boom", failed: true },
+    ]);
+
+    const silent = transcriptEntries({
+      ...emptyTranscript(),
+      messages: [{ role: "assistant", content: [], stopReason: "stop" }],
+    });
+    expect(silent).toEqual([
+      { kind: "note", key: "m0-n0", text: "The reply ended without text.", failed: false },
+    ]);
+  });
+
+  it("still shows a tool call whose reply has not named it yet", () => {
+    // The stream reports the execution before the message that carries the call.
+    let state = reduce(emptyTranscript(), {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "ls" },
+    });
+    expect(transcriptEntries(state).map((entry) => entry.kind)).toEqual(["tool"]);
+
+    // Once the reply names it, there is one row for the call, not two.
+    state = reduce(state, {
+      type: "message_end",
+      message: {
         role: "assistant",
-        content: [{ type: "toolCall", id: "d", name: "read", arguments: {} }],
-      }),
-    ).toEqual(["a", "b", "c", "d"]);
+        content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } }],
+        stopReason: "toolUse",
+      },
+    });
+    const entries = transcriptEntries(state);
+    expect(entries.map((entry) => entry.kind)).toEqual(["tool"]);
+    expect(entries[0].kind === "tool" && entries[0].card.toolName).toBe("bash");
+  });
+
+  it("gives a shell command its own row", () => {
+    const state = {
+      ...emptyTranscript(),
+      messages: [
+        {
+          role: "bashExecution" as const,
+          command: "echo hi",
+          output: "hi\n",
+          exitCode: 0,
+          cancelled: false,
+        },
+      ],
+    };
+    expect(transcriptEntries(state)).toEqual([
+      {
+        kind: "bash",
+        key: "m0",
+        command: "echo hi",
+        output: "hi\n",
+        exitCode: 0,
+        cancelled: false,
+      },
+    ]);
   });
 });
 

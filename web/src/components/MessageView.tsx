@@ -1,153 +1,101 @@
 /**
- * One message of the transcript.
+ * One row of the transcript.
  *
- * The shape follows pi-web's `MessageView`: a user message is a plain quoted
- * block, an assistant message carries collapsible thinking ahead of its answer,
- * and a failed or aborted reply says so instead of looking empty.
+ * Four things happen in a session — the user writes, the agent thinks, the agent
+ * calls a tool, the agent answers — and they are four different events, so they
+ * are four rows at the same level. Nothing is nested inside anything else: a
+ * thinking segment is not a child of the answer that follows it, and a tool card
+ * is not a child of the reply that asked for it. A turn that reasons, calls a
+ * tool, reads the result and answers again therefore reads as a stack of rows,
+ * each of which can be styled, collapsed or copied on its own.
  *
- * An assistant message's blocks render in the order the provider produced them,
- * tool calls included. A reply that reasons, calls a tool, reads the result and
- * answers again therefore reads as one reply — thinking, card, answer — instead
- * of one pile of thinking over one pile of cards.
+ * The rows themselves are decided by `transcriptEntries` in `lib/transcript`;
+ * this file only draws one of them.
  */
 
 import { useState } from "react";
 
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ToolCallCard } from "@/components/ToolCallCard";
-import type { AgentMessage, AssistantMessage, ContentBlock } from "@/api/types";
-import type { ToolCard } from "@/lib/transcript";
+import { thinkingPreview } from "@/lib/thinking";
+import type { Entry } from "@/lib/transcript";
 
 /**
- * The card for one call: the live or stored card, with the call's own name and
- * arguments filled in.
+ * A reasoning segment, collapsed until the reader asks for it.
  *
- * A card built from a stored `toolResult` has the outcome but not what was
- * asked, which is in the call itself; without this the reopened card would lose
- * its summary line.
+ * Collapsed, it still shows the first few sentences: a row that only says "show
+ * thinking" gives the reader nothing to decide with, while the opening of the
+ * reasoning is what tells them whether this is the segment they want open.
  */
-function cardFor(
-  cards: Record<string, ToolCard>,
-  call: Extract<ContentBlock, { type: "toolCall" }>,
-): ToolCard {
-  const known = cards[call.id];
-  return {
-    ...known,
-    toolCallId: call.id,
-    toolName: known?.toolName || call.name,
-    args: known?.args ?? call.arguments,
-    isError: known?.isError ?? false,
-    done: known?.done ?? false,
-  };
-}
-
-/** Whether a reply ended without producing anything the user can read. */
-function replyState(message: AssistantMessage): "ok" | "aborted" | "error" | "empty" {
-  if (message.stopReason === "aborted") {
-    return "aborted";
-  }
-  if (message.stopReason === "error" || message.errorMessage) {
-    return "error";
-  }
-  // A reply from a session file may carry no `content` at all (a role picro does
-  // not model, or a truncated record). Reaching for `.some` on it would take the
-  // whole page down, so the missing case reads as an empty reply.
-  const content = Array.isArray(message.content) ? message.content : [];
-  const hasText = content.some(
-    (block) => (block.type === "text" && block.text.trim()) || block.type === "toolCall",
-  );
-  return hasText ? "ok" : "empty";
-}
-
-/** The blocks of a reply, in order, with empty ones dropped. */
-function blocks(message: AssistantMessage): ContentBlock[] {
-  if (!Array.isArray(message.content)) {
-    return [];
-  }
-  return message.content.filter(
-    (block) =>
-      (block.type === "text" && block.text) ||
-      (block.type === "thinking" && block.thinking) ||
-      // A call is only renderable once its end named it; a card keyed by an
-      // empty id would be indistinguishable from the next one.
-      (block.type === "toolCall" && block.id !== ""),
-  );
-}
-
-function ThinkingBlock({ text }: { text: string }) {
+function ThinkingRow({ text, tail }: { text: string; tail?: boolean }) {
   const [open, setOpen] = useState(false);
+  const preview = thinkingPreview(text);
   return (
-    <div className="thinking">
-      <button type="button" className="thinking-head" onClick={() => setOpen((value) => !value)}>
-        {open ? "Hide thinking" : "Show thinking"}
+    <div className="entry entry-thinking">
+      <button
+        type="button"
+        className="thinking-head"
+        aria-expanded={open}
+        aria-label={preview ? `Thinking: ${preview}` : "Thinking"}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className="thinking-label">{open ? "Hide thinking" : "Show thinking"}</span>
+        {!open && preview ? <span className="thinking-preview">{preview}</span> : null}
       </button>
       {open ? <MarkdownBody text={text} compact /> : null}
+      {tail ? <span className="cursor" aria-hidden="true" /> : null}
     </div>
   );
 }
 
-export function MessageView({
-  message,
-  streaming,
-  cards = {},
-}: {
-  message: AgentMessage;
-  /** The reply is still arriving; its cursor is shown. */
-  streaming?: boolean;
-  /** Tool cards by call id, so a call renders where the reply made it. */
-  cards?: Record<string, ToolCard>;
-}) {
-  if (message.role === "user") {
-    return (
-      <article className="message message-user">
-        <div className="message-body">
-          <MarkdownBody text={message.content} />
+export function MessageView({ entry }: { entry: Entry }) {
+  switch (entry.kind) {
+    case "user":
+      return (
+        <article className="entry entry-user">
+          <MarkdownBody text={entry.text} />
+        </article>
+      );
+
+    case "reply":
+      return (
+        <article className="entry entry-reply">
+          <MarkdownBody text={entry.text} />
+          {entry.tail ? <span className="cursor" aria-hidden="true" /> : null}
+        </article>
+      );
+
+    case "thinking":
+      return <ThinkingRow text={entry.text} tail={entry.tail} />;
+
+    case "tool":
+      return (
+        <div className="entry entry-tool">
+          <ToolCallCard card={entry.card} />
         </div>
-      </article>
-    );
+      );
+
+    case "bash":
+      return (
+        <article className="entry entry-bash">
+          <div className="bash-command">$ {entry.command}</div>
+          <pre className="bash-output">{entry.output}</pre>
+        </article>
+      );
+
+    case "note":
+      return (
+        <p className={entry.failed ? "entry entry-note entry-note-error" : "entry entry-note"}>
+          {entry.text}
+          {entry.tail ? <span className="cursor" aria-hidden="true" /> : null}
+        </p>
+      );
+
+    case "cursor":
+      return (
+        <div className="entry entry-cursor">
+          <span className="cursor" aria-hidden="true" />
+        </div>
+      );
   }
-
-  if (message.role === "bashExecution") {
-    return (
-      <article className="message message-bash">
-        <div className="message-label">$ {message.command}</div>
-        <pre className="bash-output">{message.output}</pre>
-      </article>
-    );
-  }
-
-  if (message.role === "toolResult") {
-    // Tool results render as their card, which the transcript keeps separately.
-    return null;
-  }
-
-  const state = replyState(message);
-  return (
-    <article className={`message message-assistant message-${state}`}>
-      <div className="message-body">
-        {blocks(message).map((block, index) =>
-          block.type === "thinking" ? (
-            <ThinkingBlock key={index} text={block.thinking} />
-          ) : block.type === "toolCall" ? (
-            <div className="tool-cards" key={block.id || index}>
-              <ToolCallCard card={cardFor(cards, block)} />
-            </div>
-          ) : block.type === "text" ? (
-            <MarkdownBody key={index} text={block.text} />
-          ) : null,
-        )}
-
-        {state === "aborted" ? <p className="message-note">The reply was stopped.</p> : null}
-        {state === "error" ? (
-          <p className="message-note message-note-error">
-            {message.errorMessage ?? "The provider returned an error."}
-          </p>
-        ) : null}
-        {state === "empty" && !streaming ? (
-          <p className="message-note">The reply ended without text.</p>
-        ) : null}
-        {streaming ? <span className="cursor" aria-hidden="true" /> : null}
-      </div>
-    </article>
-  );
 }

@@ -14,6 +14,8 @@
 
 ### Changed
 
+- Web UI 收起的思考行现在带预览：`Show thinking` 后面接该思考段前两句（`lib/thinking.ts` 的 `thinkingPreview`），单行截断，超长加省略号；展开后恢复为 `Hide thinking`。终端转义序列和控制换行会被压成一行。
+- Web UI 聊天记录改为扁平的同级行：用户输入、agent 思考、工具调用、agent 输出现在是 `.chat-transcript` 下四个同级的 `.entry-*` 行，不再包在一个 `.message-assistant` 里（之前思考段和工具卡片嵌在 assistant 消息体内）。`lib/transcript.ts` 新增 `transcriptEntries()`，把消息历史与流式内容统一展开成行（包括孤立的工具调用、停止/出错/空回复的提示行，以及流式光标所在的行）。
 - 会话列表改为单遍流式读取：catalog 与 `/resume` 只看一个会话文件里的 name / 首条用户消息 / 消息数，不再把整个文件解析成 `Vec<Entry>` 的 JSON 树；`read_header` 只读到第一行，不再整文件读入。`/api/sessions/:id` 用一次读取同时拿到 header 和 entries。
 - catalog 按 `(path, mtime, size)` 缓存 `SessionInfo`：文件没变时（前端每 5 秒轮询一次，19 个会话 17 MB）只做一次 `stat`，不重读；删除的文件会同时从缓存里移除。
 

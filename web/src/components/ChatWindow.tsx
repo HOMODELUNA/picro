@@ -17,11 +17,10 @@ import { MessageView } from "@/components/MessageView";
 import { ProjectBar } from "@/components/ProjectBar";
 import { SettingsPanel, type PreferenceState } from "@/components/SettingsPanel";
 import { SettingsBar } from "@/components/SettingsBar";
-import { ToolCallCard } from "@/components/ToolCallCard";
 import type { SessionController } from "@/hooks/useAgentSession";
 import type { DraftStore } from "@/hooks/useDraft";
 import { slashMenu, type CompletionCandidate } from "@/lib/composer";
-import { calledToolIds, toolCards } from "@/lib/transcript";
+import { transcriptEntries } from "@/lib/transcript";
 import type { AppearanceStore } from "@/hooks/useAppearance";
 import type { Project } from "@/hooks/useProject";
 import type { Settings } from "@/hooks/useSessionSettings";
@@ -104,11 +103,11 @@ export function ChatWindow({
   }, [box.focusTicket]);
   const { transcript } = session;
   const end = useStickToBottom(transcript);
-  // A tool call renders inside the reply that made it, so a card only appears
-  // here when no message names it — a call whose reply has not arrived yet.
-  const cards = toolCards(transcript);
-  const named = new Set(calledToolIds(transcript.messages, transcript.streaming));
-  const orphans = transcript.toolOrder.filter((id) => !named.has(id));
+  // The transcript is a flat list of rows — the user's messages, the agent's
+  // thinking, its tool calls and its answers — in the order they happened. No
+  // row contains another: a thinking segment and a tool call are siblings of the
+  // answer rather than parts of it.
+  const entries = transcriptEntries(transcript);
 
   const menu = slashMenu(draft, session.commands);
   const candidates: CompletionCandidate[] = menu ?? [];
@@ -166,7 +165,7 @@ export function ChatWindow({
   };
 
   const empty =
-    transcript.messages.length === 0 && !transcript.streaming && transcript.toolOrder.length === 0;
+    entries.length === 0 && !session.loadingHistory;
 
   return (
     <section className="chat">
@@ -231,26 +230,16 @@ export function ChatWindow({
           </div>
         ) : null}
 
-        {transcript.messages.map((message, index) => (
-          <MessageView key={`${message.role}-${index}`} message={message} cards={cards} />
-        ))}
-
-        {transcript.streaming ? (
-          <MessageView message={transcript.streaming} streaming cards={cards} />
-        ) : null}
+        <div className="chat-transcript">
+          {entries.map((entry) => (
+            <MessageView key={entry.key} entry={entry} />
+          ))}
+        </div>
 
         {session.waiting && !transcript.streaming ? (
           <p className="chat-waiting" role="status">
             Waiting for the model…
           </p>
-        ) : null}
-
-        {orphans.length > 0 ? (
-          <div className="tool-cards">
-            {orphans.map((id) => (
-              <ToolCallCard key={id} card={cards[id] ?? transcript.tools[id]} />
-            ))}
-          </div>
         ) : null}
 
         <div ref={end} />

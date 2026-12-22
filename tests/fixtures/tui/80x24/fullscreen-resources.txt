@@ -1,4 +1,4 @@
-picro v0.2.1  openai/gpt-5.1  thinking=medium
+picro v0.2.2  openai/gpt-5.1  thinking=medium
 Enter send · Ctrl+J newline · Ctrl+O tools · Ctrl+T thinking · Esc abort
 ▾ resources
   context files: AGENTS.md

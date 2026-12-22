@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
+自 0.2.1 起的变更：Web UI 聊天记录改成同级行、思考段预览、工具卡长命令展开，文件预览加状态栏，文件树与 Git 面板之间加分割线；会话列表流式读取与两个修复。
+
 ### Added
 
 - Web UI 文件树与 Git 面板之间加可调节的水平分割线：Git 面板不再固定 `max-height: 40%`，默认按内容高度（不超 `defaultGitHeight`），拖动后高度存入 `localStorage` 的 `gitHeight`，与 sessions 分割线共用同一套上下限（三段各至少 96px）。

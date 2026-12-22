@@ -527,6 +527,108 @@ describe("the chat page", () => {
     expect(screen.getByText("7 ms")).toBeTruthy();
   });
 
+  it("expands a multi-line command from the command itself", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "build it{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    // A command that is several lines: the header shows only its first line, and
+    // that short form is itself the control — no separate button on its own row.
+    const command = "for f in src/*.rs; do\n  echo $f\ndone";
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command },
+    });
+
+    const summary = await waitFor(() => {
+      const node = document.querySelector(".tool-summary-open") as HTMLElement;
+      if (!node) throw new Error("no command summary yet");
+      return node;
+    });
+    expect(summary.textContent).toBe("for f in src/*.rs; do …");
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    // Nothing of the command's later lines is on screen yet.
+    expect(screen.queryByText(/echo \$f/)).toBeNull();
+    // No button of its own on a separate row: the command is the only control
+    // for the command, beside the one that toggles the output.
+    const buttons = [...document.querySelectorAll(".tool-card button")];
+    expect(buttons.map((button) => button.className)).toEqual([
+      "tool-toggle",
+      "tool-summary tool-summary-open",
+    ]);
+
+    await user.click(summary);
+    expect(summary.getAttribute("aria-expanded")).toBe("true");
+    expect(summary.textContent).toBe(command);
+
+    await user.click(summary);
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    expect(summary.textContent).toBe("for f in src/*.rs; do …");
+  });
+
+  it("offers a one-line command that runs past the header line to expand", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "grep it{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    // One line, but longer than the header has room for: the header cuts it and
+    // the card offers the whole command, the same as for a multi-line one.
+    const command = `grep -n ${'"x"'.repeat(80)} src/main.rs`;
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command },
+    });
+
+    const summary = await waitFor(() => {
+      const node = document.querySelector(".tool-summary-open") as HTMLElement;
+      if (!node) throw new Error("no summary yet");
+      return node;
+    });
+    expect(summary.textContent?.endsWith("…")).toBe(true);
+    expect(summary.textContent).not.toBe(command);
+    // The whole command is one hover away even before it is opened.
+    expect(summary.getAttribute("title")).toBe(command);
+
+    await user.click(summary);
+    expect(summary.textContent).toBe(command);
+    expect(summary.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("does not offer a command disclosure for a one-line command", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const composer = await screen.findByLabelText("Message");
+    await user.type(composer, "list it{Enter}");
+    await waitFor(() => expect(SERVER.streams).toBe(1));
+
+    SERVER.emit({ type: "agent_start" });
+    SERVER.emit({
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "ls -la" },
+    });
+
+    expect(await screen.findByText("ls -la")).toBeTruthy();
+    // The header already shows all of it, so there is nothing to disclose: it is
+    // plain text, not a control.
+    expect(document.querySelector(".tool-summary-open")).toBeNull();
+    expect(document.querySelector(".tool-summary")?.tagName).toBe("SPAN");
+  });
+
   it("shows tool output as plain text instead of rendering markdown", async () => {
     const user = userEvent.setup();
     render(<App />);

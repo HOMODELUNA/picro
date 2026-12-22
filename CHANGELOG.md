@@ -14,6 +14,7 @@
 
 ### Changed
 
+- Web UI 工具卡片支持展开查看完整参数：当 `bash` 等工具的参数量超过卡片头部能显示的一行（多行命令，或单行超过 120 字符）时，头部只显示截断形式（加省略号，并带 `title`）；**截断后的命令本身就是开关**（不另占一行），点击展开成完整内容、再点收起；不超一行的参数是普通文本，不可点。参数摘要与截断判定抽到 `lib/tool-args.ts`。
 - Web UI 收起的思考行现在带预览：`Show thinking` 后面接该思考段前两句（`lib/thinking.ts` 的 `thinkingPreview`），单行截断，超长加省略号；展开后恢复为 `Hide thinking`。终端转义序列和控制换行会被压成一行。
 - Web UI 聊天记录改为扁平的同级行：用户输入、agent 思考、工具调用、agent 输出现在是 `.chat-transcript` 下四个同级的 `.entry-*` 行，不再包在一个 `.message-assistant` 里（之前思考段和工具卡片嵌在 assistant 消息体内）。`lib/transcript.ts` 新增 `transcriptEntries()`，把消息历史与流式内容统一展开成行（包括孤立的工具调用、停止/出错/空回复的提示行，以及流式光标所在的行）。
 - 会话列表改为单遍流式读取：catalog 与 `/resume` 只看一个会话文件里的 name / 首条用户消息 / 消息数，不再把整个文件解析成 `Vec<Entry>` 的 JSON 树；`read_header` 只读到第一行，不再整文件读入。`/api/sessions/:id` 用一次读取同时拿到 header 和 entries。

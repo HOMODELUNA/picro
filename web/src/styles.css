@@ -616,19 +616,32 @@ code {
   border-color: #4a2a2e;
 }
 
+/* The header: a toggle for the output, the argument summary, and the timing.
+   The summary is its own control when the argument did not fit on the line, so
+   the header itself is not a button — a button inside a button is not clickable
+   in the way a reader expects. */
 .tool-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 0.5rem;
-  width: 100%;
   padding: 0.5rem 0.7rem;
+}
+
+.tool-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 0.5rem;
+  padding: 0;
   border: 0;
   background: none;
+  color: inherit;
+  font: inherit;
   text-align: left;
 }
 
-.tool-head:hover {
-  background: var(--surface);
+.tool-toggle:hover .tool-name {
+  color: var(--accent);
 }
 
 .tool-status {
@@ -673,6 +686,32 @@ code {
   font-size: 0.78rem;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* An argument that did not fit the line is its own toggle: clicking the short
+   form shows the whole of it. Open, it wraps rather than scrolling so a long
+   command can be read in full, and the header grows to hold it. */
+.tool-summary-open {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tool-summary-open:hover {
+  color: var(--accent);
+}
+
+.tool-summary-open[aria-expanded="true"] {
+  color: var(--foreground);
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12rem;
+  overflow-y: auto;
+  tab-size: 4;
 }
 
 .tool-meta {

@@ -23,10 +23,13 @@ import { useDraft } from "@/hooks/useDraft";
 import { useFileTree } from "@/hooks/useFileTree";
 import { useGit } from "@/hooks/useGit";
 import {
+  clampGitHeight,
   clampRightWidth,
   clampSessionsHeight,
+  defaultGitHeight,
   defaultRightWidth,
   defaultSessionsHeight,
+  useElementHeight,
   useLayoutSizes,
   useViewport,
 } from "@/hooks/useLayout";
@@ -296,23 +299,45 @@ function Shell({
     Boolean(files.preview || files.previewError || files.loadingPreview) ||
     Boolean(gitEnabled && git.selected) ||
     (terminalOpen && terminalEnabled);
+  // The left column stacks up to three panes. The file tree takes what the
+  // sessions and the Git panel leave, so each dragged height is clamped against
+  // the other one's height — the CSS default until the user drags it — and a
+  // build without Git reserves nothing for a panel it does not show.
+  const [gitRef, measuredGit] = useElementHeight<HTMLElement>();
+  const storedSessions = layout.sessionsHeight ?? defaultSessionsHeight(viewport.height);
+  const storedGit = layout.gitHeight ?? measuredGit ?? defaultGitHeight(viewport.height);
+  const reservedGit = gitEnabled ? storedGit : 0;
   const sessionsHeight =
     layout.sessionsHeight === null
       ? null
-      : clampSessionsHeight(layout.sessionsHeight, viewport.height);
+      : clampSessionsHeight(layout.sessionsHeight, viewport.height, reservedGit);
+  const gitHeight =
+    layout.gitHeight === null
+      ? null
+      : clampGitHeight(layout.gitHeight, viewport.height, storedSessions);
   const rightWidth =
     layout.rightWidth === null ? null : clampRightWidth(layout.rightWidth, viewport.width);
 
-  // The two dividers. Each drag is a delta from where the handle was, clamped
-  // so neither pane can be dragged to nothing or push the chat off screen; the
-  // keyboard moves the same handle by whole steps. The stored sizes are clamped
-  // again on render, so a window that shrank cannot leave a pane off screen.
+  // The dividers. Each drag is a delta from where the handle was, clamped so
+  // no pane can be dragged to nothing or push the chat off screen; the keyboard
+  // moves the same handle by whole steps. The stored sizes are clamped again on
+  // render, so a window that shrank cannot leave a pane off screen.
   const dragSessions = (value: number) => {
-    layout.setSessionsHeight(clampSessionsHeight(value, viewport.height));
+    layout.setSessionsHeight(
+      clampSessionsHeight(value, viewport.height, reservedGit),
+    );
+  };
+  const dragGit = (value: number) => {
+    layout.setGitHeight(clampGitHeight(value, viewport.height, storedSessions));
   };
   const dragRight = (value: number) => {
     layout.setRightWidth(clampRightWidth(value, viewport.width));
   };
+  // The Git divider is the file tree's bottom edge, so its position along the
+  // column is what the tree takes: the window less the Git pane, the way the
+  // right divider sits at the chat's edge rather than the panel's.
+  const gitPane = gitHeight ?? storedGit;
+  const gitDivider = viewport.height - gitPane;
 
   return (
     <div className="layout">
@@ -363,7 +388,19 @@ function Shell({
             onMention={mentionFile}
           />
         ) : null}
-        {gitEnabled ? <GitPanel git={git} /> : null}
+        {gitEnabled ? (
+          <Splitter
+            axis="horizontal"
+            label="Resize the file tree and the Git panel"
+            position={gitDivider}
+            min={0}
+            max={viewport.height}
+            onMove={(value) => dragGit(viewport.height - value)}
+            onStep={(delta) => dragGit(gitPane - delta)}
+            onEdge={(edge) => dragGit(edge === "start" ? viewport.height : 0)}
+          />
+        ) : null}
+        {gitEnabled ? <GitPanel git={git} height={gitHeight} ref={gitRef} /> : null}
       </aside>
       <div className="app">
         <ChatWindow

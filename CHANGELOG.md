@@ -9,6 +9,7 @@
 
 ### Added
 
+- Web UI 文件树与 Git 面板之间加可调节的水平分割线：Git 面板不再固定 `max-height: 40%`，默认按内容高度（不超 `defaultGitHeight`），拖动后高度存入 `localStorage` 的 `gitHeight`，与 sessions 分割线共用同一套上下限（三段各至少 96px）。
 - Web UI 文件预览上方加一条状态栏（对齐 pi-web 的 `file-viewer-toolbar`）：显示文件路径、类型 / 行数 / 大小（二进制文件显示 `binary · 大小`），右侧是 `@` 引用按钮和下载按钮。`@` 把路径写入输入框并把光标交给输入框，下载直接链到 `/api/files/...?kind=download`，由浏览器自己存盘。链接打开的文档页签也有同一条栏。
 
 ### Changed

@@ -1574,9 +1574,10 @@ code {
   overflow: hidden;
 }
 
-/* The Git half of the left column: a branch header, the changed files, and the
-   worktrees. It is a fixed-height block under the file tree, because the list of
-   changes is short and the file tree needs the rest of the column. */
+/* The Git third of the left column: a branch header, the changed files, and the
+   worktrees. It is as tall as its contents until the divider above it is
+   dragged; the dragged height arrives as an inline `height`, which this does
+   not fight. The file tree keeps the rest of the column. */
 
 .git-panel {
   display: flex;
@@ -1584,7 +1585,6 @@ code {
   flex: none;
   max-height: 40%;
   overflow: hidden;
-  border-top: 1px solid var(--border);
 }
 
 .git-panel-head {

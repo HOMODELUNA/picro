@@ -13,12 +13,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "@/App";
 import {
+  clampGitHeight,
   clampRightWidth,
   clampSessionsHeight,
+  defaultGitHeight,
   defaultRightWidth,
   defaultSessionsHeight,
   readLayout,
 } from "@/hooks/useLayout";
+
+/**
+ * Whether the build under test has the Git panel.
+ *
+ * Off by default: the session-list divider's arithmetic is about a column with
+ * two panes in it, and most of these tests are about that column. The tests
+ * that drag the Git divider turn it on and see the third pane.
+ */
+let SUPPORTS_GIT = false;
 
 function response(body: unknown, status = 200) {
   const text = JSON.stringify(body);
@@ -44,6 +55,7 @@ function install() {
           supported: [
             { key: "chat", description: "chat" },
             { key: "files", description: "files" },
+            ...(SUPPORTS_GIT ? [{ key: "git", description: "git" }] : []),
             { key: "terminal", description: "terminal" },
           ],
           unsupported: [],
@@ -144,6 +156,7 @@ function drag(element: Element, axis: "x" | "y", from: number, to: number) {
 
 beforeEach(() => {
   install();
+  SUPPORTS_GIT = false;
   window.localStorage.clear();
   window.history.replaceState(null, "", "/");
   // A window big enough for three columns: 1600x900.
@@ -177,6 +190,23 @@ describe("the size arithmetic", () => {
     expect(clampRightWidth(5000, 1600)).toBe(1600 - 272 - 384);
     expect(clampRightWidth(10, 1600)).toBe(320);
     expect(clampRightWidth(500, 1600)).toBe(500);
+  });
+
+  it("keeps the file tree's share of the column when the Git pane is dragged", () => {
+    // 900 tall, a 200px session list: the Git pane is clamped so the file tree
+    // between them keeps its minimum.
+    expect(clampGitHeight(5000, 900, 200)).toBe(900 - 96 - 200);
+    expect(clampGitHeight(10, 900, 200)).toBe(96);
+    expect(clampGitHeight(200, 900, 200)).toBe(200);
+    // A column too short for all three minimums gives the drag the minimum
+    // rather than a negative height.
+    expect(clampGitHeight(10, 200, 96)).toBe(96);
+  });
+
+  it("gives the Git pane a height of its own on a column never dragged", () => {
+    expect(defaultGitHeight(900)).toBe(252);
+    expect(defaultGitHeight(400)).toBe(140);
+    expect(defaultGitHeight(1600)).toBe(320);
   });
 });
 
@@ -256,6 +286,81 @@ describe("the dividers between the panes", () => {
     render(<App />);
     const sessions = await screen.findByRole("region", { name: "Sessions" });
     expect((sessions as HTMLElement).style.height).toBe("500px");
+  });
+
+  it("offers a drag line between the file tree and the Git panel", async () => {
+    SUPPORTS_GIT = true;
+    render(<App />);
+    await screen.findByRole("region", { name: "Git" });
+    const handle = await screen.findByRole("separator", {
+      name: "Resize the file tree and the Git panel",
+    });
+    expect(handle.getAttribute("aria-orientation")).toBe("horizontal");
+
+    // The divider is the tree's bottom edge: dragging it up hands the space to
+    // the Git panel, so the pane's height is what the window leaves below it.
+    const gitPane = screen.getByRole("region", { name: "Git" });
+    const start = defaultGitHeight(900);
+    drag(handle, "y", 900 - start, 900 - (start + 40));
+
+    await waitFor(() =>
+      expect((gitPane as HTMLElement).style.height).toBe(`${start + 40}px`),
+    );
+    // The other two panes are untouched: this divider moves one pane only.
+    expect(screen.getByRole("region", { name: "Files" })).toBeTruthy();
+  });
+
+  it("stops the Git divider where the file tree would be squeezed out", async () => {
+    SUPPORTS_GIT = true;
+    render(<App />);
+    await screen.findByRole("region", { name: "Git" });
+    const handle = await screen.findByRole("separator", {
+      name: "Resize the file tree and the Git panel",
+    });
+    const gitPane = screen.getByRole("region", { name: "Git" });
+    const sessions = screen.getByRole("region", { name: "Sessions" });
+    // The session list is at its CSS default, which is the height the divider
+    // has to respect even though no inline size was ever set on it.
+    const sessionsHeight = defaultSessionsHeight(900);
+    expect((sessions as HTMLElement).style.height).toBe("");
+
+    // Dragged far past the end of the column: the tree keeps its 96 pixels and
+    // the sessions keep the height they have, so the Git panel stops there.
+    const start = defaultGitHeight(900);
+    drag(handle, "y", 900 - start, 0);
+
+    await waitFor(() =>
+      expect((gitPane as HTMLElement).style.height).toBe(
+        `${900 - 96 - sessionsHeight}px`,
+      ),
+    );
+    // The session list was not dragged and did not move.
+    expect((sessions as HTMLElement).style.height).toBe("");
+  });
+
+  it("moves the Git divider with the keyboard and remembers the height", async () => {
+    SUPPORTS_GIT = true;
+    const user = userEvent.setup();
+    const first = render(<App />);
+    await screen.findByRole("region", { name: "Git" });
+    const handle = await screen.findByRole("separator", {
+      name: "Resize the file tree and the Git panel",
+    });
+    const gitPane = screen.getByRole("region", { name: "Git" });
+
+    handle.focus();
+    // ArrowUp moves the line up, which grows the pane below it.
+    await user.keyboard("{ArrowUp}");
+    const grown = defaultGitHeight(900) + 24;
+    await waitFor(() =>
+      expect((gitPane as HTMLElement).style.height).toBe(`${grown}px`),
+    );
+    await waitFor(() => expect(readLayout().gitHeight).toBe(grown));
+    first.unmount();
+
+    render(<App />);
+    const reloaded = await screen.findByRole("region", { name: "Git" });
+    expect((reloaded as HTMLElement).style.height).toBe(`${grown}px`);
   });
 
   it("keeps a dragged pane usable when the window shrinks", async () => {
